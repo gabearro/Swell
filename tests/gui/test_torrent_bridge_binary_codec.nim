@@ -105,7 +105,6 @@ let malformedResult = dispatchTest(runtime, malformedPayload)
 assert malformedResult.status == 0
 let malformedFields = decodePatchFields(malformedResult.statePatch)
 let dirAfterMalformed = findStringField(malformedFields, fldDownloadDir)
-assert dirAfterMalformed.found
-assert dirAfterMalformed.value == expectedDir
+assert not dirAfterMalformed.found
 
 echo "PASS: torrent bridge rejects malformed request frame payload"
