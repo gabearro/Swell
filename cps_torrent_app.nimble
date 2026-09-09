@@ -1,5 +1,5 @@
 version = "1.0.0"
-author = "Gabriel Arroyo"
+author = "Gabriel Arrouye"
 description = "Native BitTorrent application built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"
 srcDir = "."
