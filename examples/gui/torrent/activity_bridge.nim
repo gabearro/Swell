@@ -1,0 +1,264 @@
+## Compact monitoring. Collect bounded scalar history for each running
+## transfer, rendering JSON only for the selected Overview. Detailed piece
+## maps and request records are produced only while Pieces is visible.
+const
+  ActivityLimit = 120
+  EventLimit = 64
+  AvailabilityAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+type
+  RequestRecord = object
+    index, count, received, total: int
+    peers, contributors: seq[string]
+    checked: bool
+    verifyMs: float
+  RequestSnapshot = object
+    availability: string
+    entries: seq[RequestRecord]
+
+func matchesSelection(ts: TorrentState, selected: openArray[bool]): bool =
+  ## An older asynchronous scan can finish after an edit or a second start.
+  ## A matching folder and byte count alone cannot identify the chosen files.
+  if selected.len > 0 and selected.len != ts.fileInfo.len: return false
+  for i, priority in ts.filePriorities:
+    let wanted = selected.len == 0 or (i < selected.len and selected[i])
+    if wanted != (priority != "skip"): return false
+  for i in ts.filePriorities.len ..< selected.len:
+    if not selected[i]: return false
+  true
+
+proc allocationRevision(tc: TorrentClient): uint64 =
+  when declared(selectionRevision):
+    if tc.storageMgr != nil: return tc.storageMgr.selectionRevision
+
+when declared(allocatedForSelection):
+  proc measureAllocation(id: int, tc: TorrentClient, mask: seq[bool]): CpsVoidFuture {.cps.} =
+    let sm = tc.storageMgr
+    let volume = tc.config.expectedVolumeId
+    try:
+      let bytes = await spawnBlocking(proc(): int64 {.gcsafe.} =
+        sm.allocatedForSelection(mask, volume))
+      if not gClosingNetwork and gClients.getOrDefault(id) == tc:
+        pushEvent(UiEvent(kind: uiAllocation, torrentId: id,
+          downloadDir: tc.config.downloadDir, intParam: bytes.int, allocationMask: mask))
+    except CatchableError as err:
+      logBridge "[DISK] Allocation estimate unavailable: " & err.msg
+
+  proc refreshAllocation(id: int, tc: TorrentClient): CpsVoidFuture =
+    # Called on the reactor under tc.mtx. Give the worker its own mask and
+    # immutable layout. Do not retain client.mtx for the filesystem scan.
+    var mask: seq[bool]
+    if tc.filePriorities.len > 0 or tc.selectedFiles.len > 0:
+      mask = newSeq[bool](tc.metainfo.info.files.len)
+      for i in 0 ..< mask.len: mask[i] = tc.effectiveFilePriority(i) != "skip"
+    measureAllocation(id, tc, mask)
+else:
+  proc refreshAllocation(id: int, tc: TorrentClient): CpsVoidFuture = completedVoidFuture()
+
+proc captureMetrics(tc: TorrentClient): ActivityMetrics =
+  result.available = true
+  when declared(requestStats):
+    let stats = tc.requestStats()
+    result.requests = stats.pendingRequests
+    result.requestTarget = stats.targetRequests
+    result.spacing = stats.sampleSpacing
+    result.sampled = stats.sampleRequests
+    result.sampledBytes = stats.sampledBytes
+    result.duplicateBytes = stats.duplicateBytes
+  when declared(diskStats):
+    let disk = tc.diskStats()
+    result.queueDepth = disk.queueDepth
+    result.queueBytes = disk.queueBytes
+    result.queueLimit = disk.queueLimit
+    result.hashRate = disk.hashBytesPerSec
+    result.readRate = disk.readBytesPerSec
+    result.writeRate = disk.writeBytesPerSec
+    result.waitMs = disk.waitMs
+  when declared(resumeStats):
+    if tc.storageMgr != nil:
+      let scan = tc.storageMgr.resumeStats()
+      result.resumeHits = scan.hits
+      result.resumeMisses = scan.misses
+      when compiles(scan.fallbackReason):
+        result.resumeReason = scan.fallbackReason
+
+proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
+  if tc.pieceMgr == nil or states.len == 0: return
+  when compiles(tc.availability):
+    if tc.availability.len == states.len:
+      result.availability = newString(states.len)
+      for i, count in tc.availability:
+        result.availability[i] = AvailabilityAlphabet[clamp(count, 0, 63)]
+  when declared(pieceRequests):
+    var positions: Table[int, int]
+    var snapshot: seq[RequestRecord]
+    template includePiece(pi: int) =
+      let index = pi
+      if index in 0 ..< states.len and index notin positions:
+        positions[index] = snapshot.len
+        let stats = tc.pieceRequests(index)
+        snapshot.add(RequestRecord(index: index, count: stats.requestCount,
+          received: stats.receivedBlocks, total: stats.totalBlocks, peers: stats.peers))
+    for peer in tc.activePeers:
+      for active in peer.activeRequests:
+        if positions.len >= 1024: break
+        includePiece(active.pieceIdx)
+    # A piece might be between requests or waiting for the storage worker.
+    for i, state in states:
+      if positions.len >= 1024: break
+      if state in {'1', '2', '5'}: includePiece(i)
+    when declared(recentVerifications):
+      for check in tc.recentVerifications(128):
+        let index = check.pieceIndex
+        if index notin 0 ..< states.len: continue
+        if index notin positions:
+          positions[index] = snapshot.len
+          snapshot.add(RequestRecord(index: index))
+        let item = addr snapshot[positions[index]]
+        if not item.checked:
+          item.checked = true
+          item.verifyMs = check.hashMs + check.writeMs
+          item.contributors = check.contributors
+    result.entries = move snapshot
+
+proc encodeRequests(snapshot: RequestSnapshot): string =
+  template labels(values: seq[string]) =
+    for i, label in values:
+      if i > 0: result.add('|')
+      result.add(encodeUrl(label, usePlus = false))
+  for record in snapshot.entries:
+    if result.len > 0: result.add(',')
+    result.addInt(record.index)
+    result.add(':')
+    result.addInt(record.count)
+    result.add(':')
+    if record.total > 0: result.addInt(record.received)
+    result.add(':')
+    if record.total > 0: result.addInt(record.total)
+    result.add(':')
+    labels(record.peers)
+    result.add(':')
+    if record.checked: result.addFloat(record.verifyMs)
+    result.add(':')
+    labels(record.contributors)
+
+proc captureTrackers(tc: TorrentClient, last: var Table[string, string]): seq[tuple[host, status: string]] =
+  # Never include paths, queries, tracker identities or private passkeys in
+  # the diagnostic history. Record transitions, not every heartbeat.
+  var changed: seq[(string, string)]
+  withSpinLock(tc.trackerLock):
+    for url, tr in tc.trackerRuntime:
+      let status = if tr.errorText.len > 0: "error" else: tr.status
+      if last.getOrDefault(url) != status:
+        last[url] = status
+        if status in ["working", "error", "disabled"] and changed.len < 12:
+          changed.add((url, status))
+  for (url, status) in changed:
+    let host = trackerDomains(@[url])
+    result.add(((if host.len == 0: "Tracker" else: host), status))
+
+proc addHistory(entries: var seq[JsonNode], kind, message: string, level = "info") =
+  if message.len == 0: return
+  if entries.len >= EventLimit: entries.delete(0)
+  entries.add(%*{"time": epochTime(), "kind": kind, "message": message, "level": level})
+
+proc activityEvent(ts: var TorrentState, kind, message: string, level = "info") =
+  if ts.history == nil: ts.history = ActivityHistory()
+  ts.history.events.addHistory(kind, message, level)
+  if ts.id == gSelectedTorrentId and gDetailTab == 0: markDirty(dmActivity)
+
+proc networkEvent(kind, message: string, level = "info") =
+  gRuntime.networkEvents.addHistory(kind, message, level)
+  if gDetailTab == 0 and gSelectedTorrentId >= 0: markDirty(dmActivity)
+
+proc recordLocalDiscovery(ts: var TorrentState, current: ProtocolSnapshot) =
+  # Record transitions once, without filling the log on every multicast.
+  if current.isPrivate or not current.lsdEnabled: return
+  if current.lsdLastError.len > 0:
+    if current.lsdLastError != ts.protocol.lsdLastError:
+      ts.activityEvent("lsd", "Local discovery failed. " & current.lsdLastError, "warning")
+  elif current.lsdAnnounces > ts.protocol.lsdAnnounces and
+      (ts.protocol.lsdAnnounces == 0 or ts.protocol.lsdLastError.len > 0):
+    ts.activityEvent("lsd", "Sent a local discovery announcement")
+  if current.lsdPeers > 0 and ts.protocol.lsdPeers == 0:
+    ts.activityEvent("lsd", "Found a peer through local discovery")
+
+func discoveryHint(ts: TorrentState): string =
+  if ts.trackerCount == 0 and ts.announceUrls.len == 0 and ts.trackerHosts.len == 0 and
+      ts.trackerStates.len == 0 and ts.pieceCount > 0:
+    if ts.protocol.isPrivate:
+      return "This private torrent has no trackers. Waiting for an incoming peer."
+    if ts.protocol.lsdEnabled and ts.protocol.lsdLastError.len > 0:
+      return "Local discovery failed. " & ts.protocol.lsdLastError
+    if ts.protocol.dhtEnabled and ts.protocol.lsdEnabled:
+      return "No trackers are listed. Looking for peers through DHT and local discovery."
+    if ts.protocol.dhtEnabled: return "No trackers are listed. Looking for peers through DHT."
+    if ts.protocol.lsdEnabled: return "No trackers are listed. Looking for peers on the local network."
+    return "No trackers are listed. DHT and local discovery are off."
+  if ts.protocol.isPrivate: return "No connected peers. Check this private torrent’s trackers."
+  "Looking for peers. Check discovery and tracker status."
+
+proc transferDiagnosis(ts: TorrentState, metrics: ActivityMetrics): string =
+  if ts.pausePending: return "Finishing pending writes before pausing."
+  if ts.location != nil: return "Changing the download folder."
+  case ts.status
+  of tsWaiting: return "Reconnect the original drive to continue."
+  of tsQueued: return "Waiting for a download slot. Choose Finish First to move up."
+  of tsChecking:
+    if ts.recheckPending or ts.scan.total > 0: return "Checking the existing files on disk."
+    if ts.downloadDir.startsWith("/Volumes/"):
+      return "Opening files on the external drive. If this takes a while, check for a macOS request to access the drive."
+    return "Opening the download folder and preparing files."
+  of tsPaused:
+    if ts.policy.seedGoalMet: return "Seeding target reached. Resume to continue sharing."
+    return "Paused."
+  of tsError: return ts.errorText
+  of tsIdle: return "Choose files to download in Files."
+  of tsSelected: return "All selected files have been verified."
+  of tsSeeding:
+    return if ts.peerCount == 0: "Seeding. Waiting for interested peers." else: "All files are verified and available to peers."
+  of tsDownloading: discard
+  if ts.openingSource: return "Reading the torrent and checking the download folder."
+  if ts.metadataPending: return "Waiting for peers to send file metadata."
+  if metrics.queueLimit > 0 and metrics.queueBytes.float >= metrics.queueLimit.float * 0.9:
+    return "Disk queue is nearly full. Peer requests slow down until writes finish."
+  # Rates are smoothed. A high sample can outlive the last useful peer by
+  # several seconds. Prefer current work and availability when diagnosing it.
+  if metrics.available and metrics.requests == 0:
+    if metrics.queueDepth > 0: return "Verifying and writing received pieces."
+    if ts.protocol.webSeedActiveUrl.len > 0: return "Fetching data from a web seed."
+    if ts.peerCount == 0: return ts.discoveryHint
+    if metrics.interested == 0: return "Connected peers have none of the remaining pieces."
+    if metrics.choked == metrics.interested:
+      return "Peers have useful pieces but have not granted an upload slot."
+  if ts.policy.downloadLimit > 0 and ts.downloadRate >= ts.policy.downloadLimit.float * 1024 * 0.93:
+    return "Close to this torrent’s download limit."
+  if ts.downloadRate > 0:
+    if metrics.requests > 0: return "Downloading from peers."
+    return "Receiving data and verifying pieces."
+  if ts.peerCount == 0: return ts.discoveryHint
+  if metrics.requests > 0: return "Waiting for requested blocks to arrive."
+  "Waiting for transfer activity."
+
+proc recordActivity(ts: var TorrentState, evt: UiEvent) =
+  if not evt.metrics.available: return
+  let stamp = if evt.peerSnapshotTime > 0: evt.peerSnapshotTime else: epochTime()
+  if ts.history == nil: ts.history = ActivityHistory()
+  let h = ts.history
+  let dt = stamp - h.lastSample
+  for change in evt.trackerChanges:
+    let failed = change.status == "error"
+    ts.activityEvent("tracker", change.host & (if failed: " failed to announce" else: " · " & change.status),
+                     if failed: "warning" else: "info")
+  if dt >= 0 and dt < 0.8: return
+  let verified = round(ts.totalSize * ts.progress)
+  let rate = if h.lastSample > 0 and dt > 0 and dt < 5: max(0.0, (verified - h.lastStored) / dt) else: 0.0
+  let point = ActivityPoint(time: stamp, down: ts.downloadRate, up: ts.uploadRate, verified: rate,
+    received: evt.transfer.received, verifiedBytes: verified, peers: ts.peerCount,
+    pending: ts.agreement.pending, metrics: evt.metrics)
+  if h.samples.len < ActivityLimit: h.samples.add(point)
+  else: h.samples[h.cursor] = point
+  h.cursor = (h.cursor + 1) mod ActivityLimit
+  h.lastSample = stamp
+  h.lastStored = verified
+  if ts.id == gSelectedTorrentId and gDetailTab == 0: markDirty(dmActivity)

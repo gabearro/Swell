@@ -1,0 +1,905 @@
+## In-memory command, queue, schedule and UI bridge coverage. No listeners.
+import std/tempfiles
+include ../../examples/gui/torrent/bridge
+when declared(MagnetLink): import ./v2_fixture
+include "bridge_actions.nim.inc"
+
+proc reset() =
+  bridgeResetForTest()
+  gEventLoopRunning = true
+  gRuntime.shuttingDown = false
+  gRuntime.portMappingEnabled = false
+  gRuntime.workerError = ""
+  gRuntime.scheduleMinute = -1
+  gShutdownComplete.store(false)
+
+proc delivery(event: sink UiEvent) =
+  doAssert injectEvent(gRuntime, move event)
+  discard processUiEvents()
+
+proc serviceSeeding(nowSeconds: float): bool =
+  var rows: seq[int]
+  serviceSeeding(nowSeconds, rows)
+
+proc periodicCheckpoints() =
+  reset()
+  proc tick(expected: bool) =
+    let revision = gNextRevision
+    gLastSaveTime = getMonoTime().ticks.float / 1e9 - 31
+    issue(tagPoll)
+    doAssert gNextRevision == revision + expected.uint64
+  for i in 0 ..< 20:
+    let name = "idle-" & $i
+    doAssert registerTorrent(name, "", true, @[], torrentPath = name & ".torrent") == i
+  saveSession()
+  for i in 0 ..< 5: tick(false)
+  let id = registerTorrent("live", "", false, @[], torrentPath = "live.torrent")
+  discard gCommandQueue.drainAll()
+  delivery(UiEvent(kind: uiProgress, torrentId: id, totalPieces: 8, pieceLength: 4096,
+                   floatParam6: 32768, wantedBytes: 32768, wantedRemaining: 32768))
+  saveSession()
+  tick(false)
+  proc sample(sent: float, pieces: int, rate: float = 0) =
+    delivery(UiEvent(kind: uiProgress, torrentId: id, totalPieces: 8, pieceLength: 4096,
+      floatParam6: 32768, wantedBytes: 32768, intParam3: pieces, intParam2: 4,
+      wantedRemaining: (8 - pieces).float * 4096, floatParam5: pieces.float / 8,
+      floatParam2: rate, transfer: TransferSample(valid: true, sent: sent)))
+  sample(0, 0, 100)
+  tick(false)
+  sample(1024, 0, 100)
+  let activity = gTorrents[id].lastActivity
+  doAssert activity > 0
+  tick(true)
+  sample(1024, 0, 20)
+  doAssert gTorrents[id].lastActivity == activity
+  tick(false)
+  sample(1024, 1)
+  tick(true)
+  let saved = parseJson(gPendingSessionSave.drainAll()[0].data)["torrents"][id]
+  doAssert saved["verifiedPieces"].getInt == 1 and saved["uploaded"].getFloat == 1024
+  delivery(UiEvent(kind: uiAllocation, torrentId: id,
+    downloadDir: gTorrents[id].downloadDir, intParam: 4096))
+  tick(true)
+  tick(false)
+  delivery(UiEvent(kind: uiSessionWrite, text: "Disk full"))
+  tick(true)
+  delivery(UiEvent(kind: uiSessionWrite))
+  tick(false)
+  echo "PASS: unchanged libraries skip checkpoints, new counters, allocations and failed saves retry"
+
+proc overviewTransitions() =
+  reset()
+  gRuntime.maxConcurrent = "1"
+  for i in 0 .. 1:
+    doAssert registerTorrent("item", "", false, @[], torrentPath = "item" & $i & ".torrent") == i
+  doAssert gTorrents[1].status == tsQueued
+  gTorrents[1].history = ActivityHistory()
+  proc diagnosis(patch: BridgeDispatchTestResult): string =
+    parseJson(patch.stringValue(fldTransferActivity))["diagnosis"].getStr
+  proc selected(): string =
+    issue(tagSelectTorrent, [input(fldSelectedTorrentId, 1)]).diagnosis
+  proc edit(operation, value: string): string =
+    issue(tagLibraryCommand, [input(fldLibraryIds, "1"), input(fldLibraryOperation, operation),
+                              input(fldLibraryValue, value)]).diagnosis
+  doAssert "slot" in selected()
+  doAssert edit("pause", "") == "Paused."
+  doAssert "slot" in edit("resume", "")
+  doAssert issue(tagPauseTorrent, [input(fldActionTorrentId, 1)]).diagnosis == "Paused."
+  gTorrents[1].policy.seedMinutes = 1
+  gTorrents[1].policy.seedGoalMet = true
+  doAssert "target reached" in selected()
+  doAssert edit("limits", """{"seedMinutes":0}""") == "Paused."
+  echo "PASS: selection, slot waits, synchronous pause and seed goals update Overview in the same patch"
+
+proc quietSeeds() =
+  reset()
+  for i in 0 ..< 4:
+    let name = "seed-" & $i
+    doAssert registerTorrent(name, "", false, @[], torrentPath = name & ".torrent") == i
+    gTorrents[i].status = tsSeeding
+  discard gCommandQueue.drainAll()
+  gRuntime.publishedCount = gTorrents.len
+  gTorrents[1].policy.seedMinutes = 10
+  gTorrents[1].policy.seededSeconds = 59
+  gTorrents[1].lastSeedTick = 100
+  gDirtyMask = 0
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiAllocation, torrentId: 3,
+    downloadDir: gTorrents[3].downloadDir, intParam: 1024))
+  doAssert processUiEvents(true, 101).changedRows == @[1, 3]
+  doAssert gTorrents[1].policy.seededSeconds == 60 and (gDirtyMask and dmTorrents) != 0
+  saveSession()
+  doAssert not gRuntime.checkpointPending
+  gDirtyMask = 0
+  doAssert processUiEvents(true, 102).changedRows.len == 0
+  doAssert gRuntime.checkpointPending
+  doAssert (gDirtyMask and dmTorrents) == 0
+  gTorrents[1].policy.seedGoalMet = true
+  doAssert processUiEvents(true, 103).changedRows == @[1]
+  doAssert not gTorrents[1].policy.seedGoalMet
+  gDirtyMask = 0
+  gTorrents[1].policy.seededSeconds = 599
+  doAssert processUiEvents(true, 104).changedRows == @[1]
+  doAssert gTorrents[1].pausePending and gTorrents[1].policy.seedGoalMet
+  echo "PASS: quiet seed minutes, goal resets and automatic stops share indexed updates"
+
+proc policyTests() =
+  let rules = parseSchedules("""[
+    {"name":"Evening","days":64,"start":1200,"end":120,"download":1024,"upload":0},
+    {"name":"Day","days":1,"start":60,"end":180,"download":0,"upload":5},
+    {"name":"All day","days":4,"start":120,"end":120,"download":2,"upload":10}
+  ]""")
+  doAssert rules[0].matches(6, 1200) and rules[0].matches(0, 119)
+  doAssert not rules[0].matches(0, 120) and not rules[0].matches(0, 1200)
+  doAssert rules[2].matches(2, 120) and rules[2].matches(3, 119)
+  doAssert not rules[2].matches(3, 120)
+  let fixed = dateTime(2026, mDec, 21, 1, 15, 0, 0, utc())
+  doAssert currentProfile(rules, fixed).name == "Evening"
+  for invalid in ["{}", "false", """[{"days":128,"name":"X"}]""",
+      """[{"name":"Invalid","days":1,"start":0,"end":2,"download":1.5,"upload":0}]"""]:
+    var rejected = false
+    try: discard parseSchedules(invalid)
+    except ValueError: rejected = true
+    doAssert rejected
+  reset()
+  gRuntime.schedules = rules
+  gDownloadBandwidth = "3"
+  gDownloadBandwidthUnit = "MiB"
+  scheduleTick(fixed)
+  let start = gCommandQueue.drainAll()
+  doAssert start.len == 1 and start[0].kind == cmdSaveSettings
+  doAssert start[0].config.bandwidthPercent == 100
+  doAssert start[0].config.downloadBandwidth == 1_048_576
+  scheduleTick(fixed)
+  doAssert gCommandQueue.drainAll().len == 0
+  scheduleTick(fixed + initDuration(hours = 3))
+  let endCommands = gCommandQueue.drainAll()
+  doAssert endCommands.len == 1 and endCommands[0].config.downloadBandwidth == 3 * 1_048_576
+  doAssert gRuntime.activeProfile.name.len == 0 and gDownloadBandwidth == "3"
+  issue(tagSaveSettings, [input(fldMaxConcurrent, "-1"), input(fldScheduleRules, "[]")])
+  doAssert gRuntime.settingsError.len > 0 and downloadSlots() == 0
+  issue(tagSaveSettings, [input(fldMaxConcurrent, "2"), input(fldScheduleRules, "[]")])
+  doAssert gRuntime.settingsError.len == 0 and downloadSlots() == 2
+  doAssert updateTags("Work,Été", "work,été,New") == "Work,Été,New"
+  doAssert updateTags("Work,New", "WORK", true) == "New"
+  var atLimit: seq[string]
+  for i in 0..<128: atLimit.add("Tag" & $i)
+  let full = atLimit.join(",")
+  doAssert updateTags(full, "Absent", true) == full
+  doAssert updateTags(full, "Absent,TAG127,tag127,Tag0", true) == atLimit[1..126].join(",")
+  doAssertRaises(ValueError): discard updateTags(full, "Extra")
+  echo "PASS: local schedules, midnight rollover, priority, validation and baseline restore"
+
+proc queueTests() =
+  reset()
+  gRuntime.maxConcurrent = "2"
+  for i in 0..3:
+    doAssert registerTorrent("item " & $i, "", false, @[], torrentPath = "test" & $i & ".torrent") == i
+  doAssert gTorrents[0].clientActive and gTorrents[1].clientActive
+  doAssert gTorrents[2].status == tsQueued and gTorrents[3].status == tsQueued
+  doAssert gCommandQueue.drainAll().len == 2
+  library("3", "priority", "first")
+  doAssert queueOrder() == @[3, 0, 1, 2]
+  let pause = gCommandQueue.drainAll()
+  doAssert pause.len == 1 and pause[0].pauseIds == @[1]
+  doAssert not parseJson(buildSessionJson())["torrents"][1]["paused"].getBool
+  doAssert gTorrents[3].status == tsQueued
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 1))
+  let started = gCommandQueue.drainAll()
+  doAssert started.len == 1 and started[0].intParam == 3
+  doAssert started[0].policy.transferWeight == 12
+  doAssert gTorrents[1].status == tsQueued and not gTorrents[1].paused
+  library("0,2", "addTag", "Linux,Ubuntu")
+  library("0,2", "removeTag", "LINUX")
+  library("0", "limits", """{"downloadLimit":50,"uploadLimit":10}""")
+  library("0,2", "limits", """{"seedRatio":1.25,"seedMinutes":10}""")
+  library("0,2", "limits", """{"seedRatio":-1,"uploadLimit":500}""")
+  doAssert gTorrents[0].policy.uploadLimit == 10 and gTorrents[2].policy.uploadLimit == 0
+  doAssert gTorrents[0].policy.seedMinutes == 10 and gTorrents[2].policy.seedRatio == 1.25
+  doAssert gTorrents[2].policy.tags == "Ubuntu"
+  doAssert gCommandQueue.drainAll().len == 1
+  library("1,2", "pause")
+  doAssert gTorrents[1].paused and gTorrents[2].paused
+  library("2", "resume")
+  doAssert not gTorrents[2].paused and gTorrents[2].status == tsQueued
+  let saved = parseJson(buildSessionJson())
+  reset()
+  doAssert restoreSessionFromJson(saved) == 0
+  doAssert queueOrder() == @[3, 0, 1, 2]
+  let restored = gCommandQueue.drainAll()
+  doAssert restored.len == 2 and restored[0].intParam == 3 and restored[1].intParam == 0
+  doAssert gTorrents[1].status == tsPaused and gTorrents[2].status == tsQueued
+  delivery(UiEvent(kind: uiCompleted, torrentId: 0))
+  doAssert gTorrents[0].status == tsSeeding and gTorrents[2].clientActive
+  doAssert gCommandQueue.drainAll()[0].intParam == 2
+  library("2", "before", "3")
+  doAssert queueOrder() == @[2, 3, 0, 1] and findTorrentIdx(2) == 2
+  gTorrents[0].policy.seededSeconds = 599
+  doAssert not serviceSeeding(100)
+  doAssert not serviceSeeding(800)
+  doAssert serviceSeeding(801)
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[0]
+  gTorrents[2].status = tsSelected
+  gTorrents[2].uploaded = 125
+  gTorrents[2].wantedBytes = 100
+  gTorrents[2].wantedProgress = 1
+  doAssert gTorrents[2].ratio == 1.25
+  doAssert serviceSeeding(802)
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[2]
+  echo "PASS: stable queue preemption and restore, bulk edits, slot release, seeding goals and sleep gaps"
+
+proc seedExistingFiles() =
+  reset()
+  discard registerTorrent("Existing", "", false, @[], torrentPath = "disk.torrent",
+    policy = TransferPolicy(priority: "normal", seedRatio: 1.25))
+  discard gCommandQueue.drainAll()
+  gTorrents[0].totalSize = 100
+  delivery(UiEvent(kind: uiCompleted, torrentId: 0,
+    transfer: TransferSample(valid: true, sent: 125, stored: 100)))
+  doAssert gTorrents[0].ratio == 1.25
+  doAssert serviceSeeding(1000)
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[0]
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 0))
+  doAssert "Resume" in transferDiagnosis(gTorrents[0], ActivityMetrics())
+  var pending = TorrentState(status: tsChecking, downloadDir: "/Volumes/Fixture/Torrents")
+  doAssert "macOS" in transferDiagnosis(pending, ActivityMetrics())
+  pending.scan = (0, 3)
+  doAssert "Checking" in transferDiagnosis(pending, ActivityMetrics())
+  var stoppedFlow = TorrentState(status: tsDownloading, peerCount: 2, downloadRate: 8388608)
+  let noPieces = ActivityMetrics(available: true)
+  doAssert "none of the remaining" in transferDiagnosis(stoppedFlow, noPieces)
+  doAssert "Verifying" in transferDiagnosis(stoppedFlow, ActivityMetrics(available: true, queueDepth: 1))
+  doAssert "upload slot" in transferDiagnosis(stoppedFlow,
+    ActivityMetrics(available: true, interested: 2, choked: 2))
+  stoppedFlow.peerCount = 0
+  doAssert "Looking for peers" in transferDiagnosis(stoppedFlow, noPieces)
+  stoppedFlow.pieceCount = 128
+  doAssert "discovery are off" in transferDiagnosis(stoppedFlow, noPieces)
+  stoppedFlow.protocol.dhtEnabled = true
+  doAssert "through DHT" in transferDiagnosis(stoppedFlow, noPieces)
+  stoppedFlow.protocol = ProtocolSnapshot(isPrivate: true)
+  doAssert "private torrent has no trackers" in transferDiagnosis(stoppedFlow, noPieces)
+  stoppedFlow.trackerCount = 1
+  doAssert "Check this private torrent" in transferDiagnosis(stoppedFlow, noPieces)
+  stoppedFlow.protocol.webSeedActiveUrl = "https://example.invalid/"
+  doAssert "web seed" in transferDiagnosis(stoppedFlow, noPieces)
+  let saved = parseJson(buildSessionJson())
+  reset()
+  doAssert restoreSessionFromJson(saved) == 0
+  doAssert gTorrents[0].ratio == 1.25 and gTorrents[0].policy.seedGoalMet
+  library("0", "resume")
+  discard gCommandQueue.drainAll()
+  delivery(UiEvent(kind: uiCompleted, torrentId: 0))
+  library("0", "limits", """{"seedRatio":1.25,"uploadLimit":50}""")
+  doAssert not serviceSeeding(1001)
+  doAssert not gTorrents[0].pausePending and gTorrents[0].policy.seedGoalMet
+  library("0", "limits", """{"seedRatio":1.5}""")
+  doAssert not gTorrents[0].policy.seedGoalMet
+  doAssert not serviceSeeding(1002)
+  gTorrents[0].downloaded = 50
+  doAssert gTorrents[0].ratio == 2.5
+  doAssert serviceSeeding(1003)
+  echo "PASS: existing-file ratio, auto-pause, saved manual override and goal edits"
+
+proc sessionFields() =
+  reset()
+  let title = "Multiple\nlines \"inside\" a name — ☁️"
+  let path = "/Test/Folder\\name/One\tTwo.torrent"
+  let policy = TransferPolicy(priority: "first", seedRatio: 1.75, seedMinutes: 45,
+    seededSeconds: 127.625, tags: "Café,\"quotes\"", downloadLimit: 256, uploadLimit: 64)
+  discard registerTorrent(title, "", true, @["high", "skip"], torrentPath = path, policy = policy)
+  gTorrents[0].allocatedBytes = 9_007_199_254_740_993'i64
+  gTorrents[0].lastActivity = Inf
+  let saved = parseJson(buildSessionJson())
+  let row = saved["torrents"][0]
+  doAssert row["lastActivity"].getFloat == 0
+  doAssert row["allocatedBytes"].getBiggestInt == gTorrents[0].allocatedBytes
+  doAssert row["name"].getStr == title and row["path"].getStr == path
+  reset()
+  doAssert restoreSessionFromJson(saved) == 0
+  doAssert gTorrents[0].filePriorities == @["high", "skip"] and gTorrents[0].policy == policy
+  doAssert gTorrents[0].allocatedBytes == 9_007_199_254_740_993'i64
+  echo "PASS: session snapshots round-trip large integers, Unicode, escaped paths and full transfer policy"
+
+proc originalSeeds() =
+  reset()
+  let path = "/Test/seed.torrent"
+  let fields = [input(fldAddTorrentPath, path), input(fldAddPaused, true),
+                input(fldAddDownloadDir, "/Test"), input(fldAddSeedSource, "file")]
+  issue(tagAddTorrentFromFile, fields)
+  doAssert gTorrents.len == 0 and gRuntime.addError.len > 0
+  gRuntime.addPreviewSource = path
+  gRuntime.previewHash = repeat("3a", 32)
+  let reply = issue(tagAddTorrentFromFile, fields)
+  when declared(SeedSourceKind):
+    doAssert gTorrents.len == 1 and gTorrents[0].seedSource == "file"
+    doAssert parseJson(reply.stringValue(fldTorrents))[0]["seedSource"].getStr == "file"
+    library("0", "move", "/Test/Target")
+    doAssert gTorrents[0].location == nil and "read-only" in gStatusText
+    doAssert registerTorrent("original", "", true, @["skip"], torrentPath = "folder.torrent",
+      infoHash = repeat("17", 20), downloadDir = "/Test", seedSource = "folder") == 1
+    let saved = parseJson(buildSessionJson())
+    let seed = saved["torrents"][0]
+    doAssert seed["seedTorrentPath"].getStr == path and not seed.hasKey("path")
+    reset()
+    doAssert restoreSessionFromJson(saved) == 0
+    doAssert gTorrents.len == 2 and gTorrents[1].filePriorities.len == 0
+    doAssert startCommand(gTorrents[0], true).config.seedSource == sskFile
+    doAssert startCommand(gTorrents[1]).config.seedSource == sskFolder
+    gTorrents[0].status = tsQueued
+    doAssert not needsDownloadSlot(gTorrents[0])
+    reset()
+    seed.delete("seedSource")
+    doAssert not restoreTorrentEntry(seed)
+    seed["seedSource"] = %"broken"
+    doAssert not restoreTorrentEntry(seed)
+    seed["seedSource"] = %"file"
+    seed["path"] = %path
+    doAssert not restoreTorrentEntry(seed)
+    doAssert gTorrents.len == 0
+  else:
+    doAssert reply.status == 0 and gTorrents.len == 0
+  echo "PASS: reviewed originals remain read-only across admission, location changes and restart"
+
+proc restoredAliases() =
+  let v1 = "af".repeat(20)
+  let v2 = "b9".repeat(32)
+  let primary = %*{"path": "dual.torrent", "infoHash": v1, "paused": true,
+    "hashV1": v1, "hashV2": v2, "format": "Hybrid"}
+  let alias = %*{"magnetUri": "magnet:?xt=urn:btmh:1220" & v2, "paused": true}
+  when declared(MagnetLink):
+    for order in [@[primary, alias], @[alias, primary]]:
+      reset()
+      doAssert restoreSessionFromJson(%*{"torrents": order}) == 1
+      doAssert gTorrents.len == 1 and gNextTorrentId == 1
+      doAssert findExistingTorrentIdx("", v2.toUpperAscii) == 0
+      if order[0] == primary:
+        doAssert findExistingTorrentIdx("dual.torrent", "") == 0
+        doAssert findExistingTorrentIdx("", v1) == 0
+      else:
+        # A failed claim must never reserve its other identity or path.
+        doAssert findExistingTorrentIdx("dual.torrent", v1) == -1
+      forgetTorrent(0)
+      doAssert findExistingTorrentIdx("dual.torrent", v2) == -1
+      doAssert gHashOwners.len == 0 and gOwnerKeys.len == 0
+      doAssert restoreTorrentEntry(primary)
+      doAssert findExistingTorrentIdx("", v1) == 0 and findExistingTorrentIdx("", v2) == 0
+    echo "PASS: atomic hybrid aliases, duplicate restoration, name and ID reuse"
+
+proc restoredSeeds() =
+  reset()
+  gRuntime.maxConcurrent = "1"
+  for i in 0 .. 4:
+    discard registerTorrent("job " & $i, "", i == 4, @[], torrentPath = "x" & $i)
+    let ts = addr gTorrents[i]
+    ts.pieceCount = 10
+    ts.totalSize = 100
+    ts.progress = if i < 2: 0.1 elif i == 3: 0.5 else: 1.0
+    ts.wantedBytes = if i == 3: 50 else: 100
+    ts.wantedProgress = if i < 2: 0.1 else: 1.0
+    ts.wantedRemaining = if i < 2: 90 else: 0
+  let saved = parseJson(buildSessionJson())
+  reset()
+  doAssert restoreSessionFromJson(saved) == 0
+  let starts = gCommandQueue.drainAll()
+  doAssert starts.len == 3
+  doAssert gTorrents[0].clientActive and gTorrents[1].status == tsQueued
+  doAssert gTorrents[2].clientActive and gTorrents[3].clientActive and gTorrents[4].paused
+  delivery(UiEvent(kind: uiProgress, torrentId: 3, totalPieces: 10, floatParam5: 0.5,
+    wantedBytes: 50, wantedProgress: 1))
+  doAssert gTorrents[3].status == tsSelected and gCommandQueue.drainAll().len == 0
+  # File changes while the app was closed can invalidate a seed's checkpoint.
+  delivery(UiEvent(kind: uiProgress, torrentId: 2, totalPieces: 10, floatParam5: 0.9,
+    wantedBytes: 100, wantedRemaining: 10, wantedProgress: 0.9))
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[2]
+  # Lifting the cap while a stop is pending must not strand that job.
+  gRuntime.maxConcurrent = "0"
+  reconcileQueue()
+  doAssert gCommandQueue.drainAll()[0].intParam == 1
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 2))
+  doAssert gCommandQueue.drainAll()[0].intParam == 2
+  doAssert gTorrents[2].clientActive and gTorrents[4].paused
+  echo "PASS: seed and selection startup, changed storage and pending stop with limit lifted"
+
+proc drivesAndSources() =
+  reset()
+  for i in 0..1:
+    discard registerTorrent("drive", "", i == 1, @[], torrentPath = "drive" & $i,
+      downloadDir = "/Volumes/One/Files", volumeId = "AAAA")
+  discard gCommandQueue.drainAll()
+  library("0,1", "unmount", "/Volumes/One")
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[0]
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 0))
+  doAssert gTorrents[0].status == tsWaiting and not gTorrents[0].paused
+  library("0,1", "mount", "/Volumes/Other")
+  doAssert gCommandQueue.drainAll().len == 0
+  library("0,1", "mount", "/Volumes/One")
+  let starts = gCommandQueue.drainAll()
+  doAssert starts.len == 1 and starts[0].intParam == 0 and gTorrents[1].paused
+  when declared(storageVolumeId): doAssert starts[0].config.expectedVolumeId == "AAAA"
+  library("0,1", "unmount", "/Volumes/One")
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[0]
+  library("0,1", "mount", "/Volumes/One")
+  doAssert gCommandQueue.drainAll().len == 0
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 0))
+  let replugged = gCommandQueue.drainAll()
+  doAssert replugged.len == 1 and replugged[0].intParam == 0 and gTorrents[1].paused
+  when declared(storageVolumeId): doAssert replugged[0].config.expectedVolumeId == "AAAA"
+  # A cached read can fail before the notification reaches the GUI.
+  delivery(UiEvent(kind: uiError, torrentId: 0,
+    text: "Could not read verified piece 0 — No drive is mounted at /Volumes/One. Reconnect it and retry."))
+  delivery(UiEvent(kind: uiStopped, torrentId: 0))
+  doAssert gTorrents[0].status == tsWaiting and not gTorrents[0].paused
+  library("0,1", "mount", "/Volumes/One")
+  let recovered = gCommandQueue.drainAll()
+  doAssert recovered.len == 1 and recovered[0].intParam == 0 and gTorrents[1].paused
+  when declared(storageVolumeId): doAssert recovered[0].config.expectedVolumeId == "AAAA"
+  doAssert not gTorrents[0].mountFailure("short read at piece 0 offset 128")
+  doAssert not gTorrents[0].mountFailure("flush failed for piece 128")
+  delivery(UiEvent(kind: uiClientError, torrentId: 0, text: "Cannot confirm the original drive."))
+  doAssert gTorrents[0].status == tsWaiting
+  library("0", "pause")
+  library("0", "mount", "/Volumes/One")
+  doAssert gCommandQueue.drainAll().len == 0 and gTorrents[0].paused
+  gSelectedTorrentId = 1
+  gDetailTab = 3
+  let source = "magnet:?xt=urn:btih:" & repeat("ab", 20)
+  let fields = [input(fldImportFolder, getTempDir()), input(fldImportSources, $(%*[source, source])),
+                input(fldImportPolicy, """{"tags":"ISO,Testing","paused":true}""")]
+  let reply = parseJson(issue(tagImportTransfers, fields).stringValue(fldImportResult))
+  doAssert reply["outcomes"] == %*["accepted", "duplicate"]
+  doAssert gSelectedTorrentId == 1 and gDetailTab == 3
+  doAssert gTorrents[^1].paused and gTorrents[^1].policy.tags == "ISO,Testing"
+  issue(tagSelectTorrent, [input(fldSelectedTorrentId, 2)])
+  doAssert gDetailTab == 3
+  issue(tagSelectTorrent, [input(fldSelectedTorrentId, -1)])
+  doAssert gDetailTab == 0
+  echo "PASS: mount path, original UUID, manual pause, background imports and detail continuity"
+
+proc appendPatches() =
+  reset()
+  for i in 0..2:
+    doAssert registerTorrent("base " & $i, "", true, @[], torrentPath = "item" & $i & ".torrent") == i
+  markDirty(dmTorrents)
+  let initial = issue(tagPoll, capabilities = 3)
+  doAssert parseJson(initial.stringValue(fldTorrents, bridgeTypeJson)).len == 3
+  gRuntime.maxConcurrent = "2"
+  let folder = getTempDir()
+  rememberImports(ImportBatch(token: "abc", items: @[
+    ImportItem(source: "one.torrent", expectedHash: repeat("ab", 20)),
+    ImportItem(source: "two.torrent", expectedHash: repeat("cd", 20)),
+    ImportItem(source: "one.torrent", expectedHash: repeat("ab", 20))]))
+  let fields = [input(fldImportFolder, folder),
+    input(fldImportSources, """{"token":"abc"}"""),
+    input(fldImportPolicy, """{"tags":"New","paused":true}""")]
+  let appended = issue(tagImportTransfers, fields, 3)
+  let delta = parseJson(appended.stringValue(fldTorrents, bridgeTypeArrayUpdate))
+  doAssert delta["previousCount"].getInt == 3 and delta["removeFirst"].getInt == 0
+  doAssert delta["items"].len == 2 and delta["items"][0]["id"].getInt == 3
+  doAssert delta["items"][1]["id"].getInt == 4 and gRuntime.publishedCount == 5
+  let metadata = UiEvent(kind: uiPausedMetadata, torrentId: 3, text2: "Contents",
+    text3: repeat("ab", 20), intParam: 1, totalPieces: 1, pieceLength: 16384, floatParam: 123.0)
+  doAssert injectEvent(gRuntime, metadata)
+  let refreshed = issue(tagPoll, capabilities = 3)
+  let single = parseJson(refreshed.stringValue(fldTorrents, bridgeTypeIndexedUpdate))
+  doAssert single["indices"] == %*[3] and single["items"][0]["name"].getStr == "Contents"
+  let edited = issue(tagLibraryCommand, [input(fldLibraryIds, "4,1"),
+    input(fldLibraryOperation, "addTag"), input(fldLibraryValue, "Reviewed")], 3)
+  let tags = parseJson(edited.stringValue(fldTorrents, bridgeTypeIndexedUpdate))
+  doAssert tags["indices"] == %*[1,4] and tags["previousCount"].getInt == 5
+  doAssert tags["items"][0]["tags"].getStr == "Reviewed"
+  proc addPaused(name: string, flags: uint16): BridgeDispatchTestResult =
+    issue(tagAddTorrentFromFile, [input(fldAddTorrentPath, name), input(fldAddPaused, true),
+        input(fldAddDownloadDir, folder)], flags)
+  doAssert parseJson(addPaused("three.torrent", 1).stringValue(fldTorrents,
+    bridgeTypeArrayUpdate))["previousCount"].getInt == 5
+  doAssert parseJson(addPaused("four.torrent", 2).stringValue(fldTorrents, bridgeTypeJson)).len == 7
+  markDirty(dmTorrents)
+  doAssert parseJson(addPaused("five.torrent", 3).stringValue(fldTorrents, bridgeTypeJson)).len == 8
+  # Ordinary queue reconciliation can change other rows and requires a full publish.
+  let active = issue(tagAddTorrentFromFile, [input(fldAddTorrentPath, "six.torrent"),
+    input(fldAddPaused, false), input(fldAddDownloadDir, folder)], 3)
+  doAssert parseJson(active.stringValue(fldTorrents, bridgeTypeJson)).len == 9
+  echo "PASS: negotiated single and batch appends, metadata updates, sorted edits and full fallbacks"
+
+proc dropBatch() =
+  reset()
+  gRuntime.maxConcurrent = "1"
+  gDownloadDir = getTempDir()
+  discard registerTorrent("active", "", false, @[], torrentPath = "busy.torrent")
+  doAssert gCommandQueue.drainAll().len == 1
+  markDirty(dmTorrents)
+  issue(tagPoll, capabilities = 3)
+  let first = gNextRevision
+  let queue = gRuntime.queueRevision
+  let magnet = "magnet:?xt=urn:btih:" & repeat("ee", 20)
+  let items = %*["one.torrent", magnet, "bad.txt", "two.torrent", "one.torrent"]
+  let update = issue(tagDropTorrents, [input(fldImportSources, $items)], 3)
+  let patch = parseJson(update.stringValue(fldTorrents, bridgeTypeArrayUpdate))
+  doAssert patch["previousCount"].getInt == 1 and patch["items"].len == 3
+  doAssert gTorrents.len == 4 and gSelectedTorrentId == 1
+  doAssert gNextRevision == first + 1 and gRuntime.queueRevision == queue
+  doAssert gStatusText.contains("1 already in library") and gStatusText.contains("1 skipped")
+  for i in 1 .. 3:
+    doAssert gTorrents[i].status == tsQueued and not gTorrents[i].paused
+    doAssert gTorrents[i].policy.position == i
+  let reads = gCommandQueue.drainAll()
+  doAssert reads.len == 1 and reads[0].kind == cmdReadMetadata and reads[0].intParam == 1
+  gRuntime.maxConcurrent = "3"
+  discard issue(tagDropTorrents, [input(fldImportSources, $(%*["three.torrent", "four.torrent"]))], 3)
+  doAssert gTorrents.len == 6 and gRuntime.queueRevision == queue + 1
+  doAssert gNextRevision == first + 2 and gTorrents[1].clientActive and gTorrents[2].clientActive
+  doAssert gTorrents[^1].status == tsQueued
+  gTorrents[2].removalPending = true
+  discard issue(tagDropTorrents, [input(fldImportSources, $(%*[magnet]))], 3)
+  doAssert "being removed" in gStatusText and "1 skipped" in gStatusText
+  issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, magnet)])
+  doAssert gShowAddTorrent and "being removed" in gRuntime.addError
+  delivery(UiEvent(kind: uiTorrentRemoved, torrentId: 2))
+  issue(tagDropTorrents, [input(fldImportSources, $(%*[magnet]))], 3)
+  doAssert gTorrents.len == 6 and gTorrents[^1].magnetUri == magnet
+  echo "PASS: batched drops persist once, preserve queue order and append waiting transfers"
+
+proc batchPressure() =
+  reset()
+  gRuntime.maxConcurrent = "2"
+  for i in 0..3:
+    let name = "pressure-" & $i
+    doAssert registerTorrent(name, "", false, @[], torrentPath = name & ".torrent") == i
+  discard gCommandQueue.drainAll()
+  for _ in 1..<MailboxMaxCapacity:
+    doAssert gCommandQueue.send(BridgeCommand(kind: cmdReadMetadata))
+  library("0,1,2", "limits", """{"downloadLimit":50,"uploadLimit":10}""")
+  doAssert gCommandQueue.count.load() == MailboxMaxCapacity
+  for i in 0..2: doAssert gTorrents[i].policy.downloadLimit == 50
+  let saved = gNextRevision
+  library("0,1,2", "limits", """{"downloadLimit":22,"uploadLimit":8}""")
+  library("1,2", "priority", "first")
+  doAssert gNextRevision == saved and queueOrder() == @[0, 1, 2, 3]
+  for i in 0..2:
+    doAssert gTorrents[i].policy.uploadLimit == 10 and gTorrents[i].policy.priority != "first"
+  let commands = gCommandQueue.drainAll()
+  doAssert commands[^1].kind == cmdTransferPolicy and commands[^1].policies.len == 2
+  for i in 0..1:
+    let update = commands[^1].policies[i]
+    doAssert update.id == i and update.policy.downloadLimit == 50
+  for _ in 1..<MailboxMaxCapacity:
+    doAssert gCommandQueue.send(BridgeCommand(kind: cmdReadMetadata))
+  library("1,2", "priority", "first")
+  doAssert queueOrder() == @[1, 2, 0, 3] and gRuntime.queueRetry
+  doAssert not gTorrents[0].pausePending
+  doAssert gCommandQueue.drainAll()[^1].policies.len == 1
+  discard processUiEvents()
+  doAssert not gRuntime.queueRetry and gTorrents[0].pausePending
+  doAssert gCommandQueue.drainAll()[0].pauseIds == @[0]
+  delivery(UiEvent(kind: uiTorrentPaused, torrentId: 0))
+  let starts = gCommandQueue.drainAll()
+  doAssert starts.len == 1 and starts[0].intParam == 2
+  doAssert starts[0].policy.priority == "first" and starts[0].policy.uploadLimit == 10
+  echo "PASS: atomic live limit and priority batches, preemption retries after mailbox pressure"
+
+proc unlimitedPressure() =
+  reset()
+  doAssert downloadSlots() == 0
+  for _ in 1 ..< MailboxMaxCapacity:
+    doAssert gCommandQueue.send(BridgeCommand(kind: cmdReadMetadata))
+  let saved = %*{"torrents": [
+    {"path":"late.torrent", "policy":{"position":1}},
+    {"path":"first.torrent", "policy":{"position":0}},
+    {"path":"manual.torrent", "paused":true}]}
+  doAssert restoreSessionFromJson(saved) == 0
+  doAssert gRuntime.queueRetry and gTorrents[1].clientActive
+  doAssert gTorrents[0].status == tsQueued and not gTorrents[0].clientActive
+  doAssert registerTorrent("direct", "", false, @[], torrentPath = "direct.torrent") == 3
+  doAssert gTorrents[3].status == tsQueued and not gTorrents[3].paused
+  doAssert gCommandQueue.drainAll()[^1].intParam == 1
+  discard processUiEvents()
+  let launched = gCommandQueue.drainAll()
+  doAssert launched.len == 2 and launched[0].intParam == 0 and launched[1].intParam == 3
+  doAssert gTorrents[0].clientActive and gTorrents[3].clientActive
+  doAssert gTorrents[2].paused and not gTorrents[2].clientActive and not gRuntime.queueRetry
+  discard processUiEvents()
+  doAssert gCommandQueue.drainAll().len == 0
+  echo "PASS: unlimited restore and direct adds retain their start intent under mailbox pressure"
+
+proc magnetHosts() =
+  reset()
+  let uri = "magnet:?xt=urn:btih:" & "12".repeat(20) &
+    "&tr=https%3A%2F%2Ftracker.Example.org%2Fannounce"
+  doAssert addSource(uri, true, getTempDir(), paused = true, background = true)
+  doAssert gTorrents[0].trackerHosts == "tracker.example.org"
+  doAssert gTorrents[0].trackerCount == 1 and gCommandQueue.drainAll().len == 0
+  let session = parseJson(buildSessionJson())
+  session["torrents"][0].delete("trackerHosts")
+  reset()
+  doAssert restoreSessionFromJson(session) == 0
+  doAssert gTorrents[0].trackerHosts == "tracker.example.org"
+  doAssert gTorrents[0].trackerCount == 1 and gTorrents[0].paused
+  doAssert gCommandQueue.drainAll().len == 0
+  echo "PASS: paused magnet tracker rules work before metadata and after restoring older sessions"
+
+proc sourceValidation() =
+  reset()
+  let home = createTempDir("cps-source-checks-", "")
+  defer: removeDir(home)
+  let path = home / "enclosure.torrent"
+  writeFile(path, "d4:infodee")
+  let magnet = "magnet:?xt=urn:btih:" & repeat("12", 20)
+  proc begin(token: string): ImportBatch =
+    issue(tagValidateImports, [input(fldImportSources, $(%*[path, magnet])),
+                              input(fldImportPolicy, token)])
+    let start = gCommandQueue.drainAll()
+    doAssert start.len == 1 and start[0].kind == cmdValidateImports
+    result = start[0].imports
+    doAssert result.token == token and result.items.len == 2
+  proc consume(token: string): JsonNode =
+    let request = $(%*{"token":token})
+    let response = issue(tagImportTransfers, [input(fldImportSources, request),
+      input(fldImportFolder, home), input(fldImportPolicy, """{"paused":true}""")])
+    parseJson(response.stringValue(fldImportResult))
+  let broken = inspectImports(begin("abe1"))
+  doAssert broken.imports.items[0].error.len > 0
+  doAssert broken.imports.items[1].error.len == 0
+  writeFile(path, "d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:" & repeat("a", 20) & "ee")
+  let checked = inspectImports(begin("abe2"))
+  let hash = checked.imports.items[0].expectedHash
+  doAssert hash.len == 40
+  # Out of order completions may share a single poll.
+  doAssert injectEvent(gRuntime, checked)
+  doAssert injectEvent(gRuntime, broken)
+  let tokens = issue(tagPoll).stringValue(fldCheckedImports).split(",")
+  doAssert tokens.len == 2 and "abe1" in tokens and "abe2" in tokens and gTorrents.len == 0
+  let first = consume("abe1")
+  doAssert "invalid" in first["outcomes"][0].getStr and first["outcomes"][1].getStr == "accepted"
+  doAssert gTorrents.len == 1 and gTorrents[0].magnetUri == magnet
+  doAssert consume("abe1").hasKey("error")
+  let second = consume("abe2")
+  doAssert second["outcomes"] == %*["accepted", "duplicate"]
+  doAssert gTorrents.len == 2 and gTorrents[1].infoHash == hash
+  let opened = gCommandQueue.drainAll()
+  doAssert opened.len == 1 and opened[0].expectedHash == hash
+  for i in 1..16: rememberImports(ImportBatch(token: $i))
+  doAssert gRuntime.checkedImports.len == 8
+  doAssert consume("1").hasKey("error")
+  echo "PASS: invalid feed files stay retryable and checked batches are bounded, ordered and single use"
+
+when declared(MagnetLink):
+  proc hybridSource() =
+    reset()
+    let home = createTempDir("cps-hybrid-source-", "")
+    defer: removeDir(home)
+    let path = home / "release.torrent"
+    let meta = v2Fixture(true)
+    writeFile(path, "d4:info" & meta.rawInfoDict & "12:piece layers" & meta.rawPieceLayers & "e")
+    let v1 = bytesToHex(meta.info.infoHashV1)
+    let v2 = bytesToHex(meta.info.infoHashV2)
+    let magnet = "magnet:?xt=urn:btmh:1220" & v2
+    let batch = ImportBatch(token: "abc", items: sourceItems(%*[path, magnet]))
+    let checked = inspectImports(batch)
+    doAssert checked.imports.items[0].aliases == (v1, v2)
+    delivery(checked)
+    let response = issue(tagImportTransfers, [input(fldImportSources, """{"token":"abc"}"""),
+      input(fldImportFolder, home), input(fldImportPolicy, """{"paused":true}""")])
+    doAssert parseJson(response.stringValue(fldImportResult))["outcomes"] == %*["accepted", "duplicate"]
+    doAssert gTorrents.len == 1 and gTorrents[0].torrentFilePath == path
+    doAssert gTorrents[0].hashV1 == v1 and gTorrents[0].hashV2 == v2
+    doAssert findExistingTorrentIdx("", v1) == 0 and findExistingTorrentIdx("", v2) == 0
+    doAssert gCommandQueue.drainAll().len == 1
+    let prior = parseJson(buildSessionJson())
+    reset()
+    doAssert restoreSessionFromJson(prior) == 0 and findExistingTorrentIdx("", v2) == 0
+    reset()
+    let other = "magnet:?xt=urn:btih:" & repeat("4e", 20)
+    let reversed = inspectImports(ImportBatch(token: "fed",
+      items: sourceItems(%*[magnet, other, path, "magnet:?xt=urn:btih:" & v1])))
+    doAssert importOrder(reversed.imports.items) == @[2, 0, 1, 3]
+    delivery(reversed)
+    let paired = issue(tagImportTransfers, [input(fldImportSources, """{"token":"fed"}"""),
+      input(fldImportFolder, home), input(fldImportPolicy, """{"paused":true}""")])
+    doAssert parseJson(paired.stringValue(fldImportResult))["outcomes"] ==
+      %*["duplicate", "accepted", "accepted", "duplicate"]
+    doAssert gTorrents.len == 2 and gTorrents[0].torrentFilePath == path and gTorrents[1].magnetUri == other
+    doAssert gTorrents[0].policy.position == 0 and gTorrents[1].policy.position == 1
+    let selected = inspectImports(ImportBatch(items: sourceItems(%*[magnet & "&so=0", path])))
+    doAssert importOrder(selected.imports.items) == @[0, 1]
+    reset()
+    gRuntime.previewGeneration = 3
+    delivery(UiEvent(kind: uiPreview, metadataGeneration: 3, text: path,
+              expectedLayout: v1, hashV1: v1, hashV2: v2))
+    issue(tagAddTorrentFromFile, [input(fldAddTorrentPath, path), input(fldAddPaused, true),
+                                  input(fldAddDownloadDir, home)])
+    issue(tagDropTorrents, [input(fldImportSources, $(%*[magnet]))])
+    doAssert gTorrents.len == 1 and gTorrents[0].torrentFilePath == path
+    doAssert findExistingTorrentIdx("", v2) == 0
+    echo "PASS: checked and reviewed hybrids reserve both topics before paused file reads"
+
+proc sourceReceipts() =
+  reset()
+  let oldHome = getEnv("HOME")
+  let home = createTempDir("cps-imports-", "")
+  putEnv("HOME", home)
+  defer:
+    putEnv("HOME", oldHome)
+    removeDir(home)
+  let path = sessionFile.expandTilde.normalizedPath
+  doAssert path.startsWith(home & DirSep)
+  var entries = newJArray()
+  for i in 1..8:
+    entries.add %("magnet:?xt=urn:btih:" & repeat($i, 40))
+  let fields = [input(fldImportFolder, home), input(fldImportSources, $entries),
+                input(fldImportPolicy, """{"paused":true}""")]
+  let first = gNextRevision
+  gRuntime.sessionWriteBlocked = true
+  doAssert parseJson(issue(tagImportTransfers, fields).stringValue(fldImportResult)).hasKey("error")
+  gRuntime.sessionWriteBlocked = false
+  gRuntime.sessionSaveError = "save failed"
+  doAssert parseJson(issue(tagImportTransfers, fields).stringValue(fldImportResult)).hasKey("error")
+  doAssert gTorrents.len == 0 and gNextRevision == first
+  gRuntime.sessionSaveError = ""
+  let batch = issue(tagImportTransfers, fields)
+  let receipt = parseJson(batch.stringValue(fldImportResult))
+  let revision = receipt["revision"].getBiggestInt.uint64
+  doAssert revision == first + 1 and gNextRevision == revision and gTorrents.len == 8
+  doAssert receipt["outcomes"].len == 8
+  for status in receipt["outcomes"]: doAssert status.getStr == "accepted"
+  doAssert gRuntime.importRevision == revision and gSavedRevision.load() < revision
+  doAssert batch.stringValue(fldTorrents).len > 0
+  # A failed write cannot acknowledge the batch. Retrying in the same process
+  # sees duplicates, which must still be included in the replacement snapshot.
+  createDir(path.parentDir)
+  createDir(path)
+  doAssert flushSessionSave().len > 0 and gSavedRevision.load() < revision
+  removeDir(path)
+  let retry = parseJson(issue(tagImportTransfers, fields).stringValue(fldImportResult))
+  for status in retry["outcomes"]: doAssert status.getStr == "duplicate"
+  doAssert gTorrents.len == 8 and gNextRevision == first + 2
+  let newer = queueSessionSave()
+  doAssert flushSessionSave() == "" and parseFile(path)["torrents"].len == 8
+  doAssert gRuntime.importRevision < newer.revision
+  let ack = issue(tagPoll)
+  let bytes = bytesFromString(ack.stringValue(fldImportSavedRevision, bridgeTypeInt64))
+  doAssert decodeInt64Bytes(bytes).uint64 == newer.revision and gRuntime.importRevision == 0
+  doAssert issue(tagPoll).stringValue(fldImportSavedRevision).len == 0
+  let stable = parseJson(issue(tagImportTransfers, fields).stringValue(fldImportResult))
+  doAssert stable["revision"].getBiggestInt.uint64 == newer.revision
+  doAssert gNextRevision == newer.revision and gPendingSessionSave.count.load() == 0
+  let key = repeat("ab", 32) & ".torrent"
+  let cached = home / "Sources" / key
+  doAssert registerTorrent("Cached", "", true, @[], torrentPath = cached) >= 0
+  saveSession()
+  doAssert flushSessionSave() == ""
+  reset()
+  loadSession()
+  doAssert gRuntime.sessionWarning.len == 0
+  let restored = issue(tagPoll)
+  doAssert parseJson(restored.stringValue(fldSourceCacheKeys)) == %*[key]
+  doAssert issue(tagPoll).stringValue(fldSourceCacheKeys).len == 0
+  reset()
+  writeFile(path, "incomplete")
+  loadSession()
+  doAssert gRuntime.sessionWarning.len > 0
+  doAssert issue(tagPoll).stringValue(fldSourceCacheKeys).len == 0
+  echo "PASS: one snapshot per import batch, failed save retry and durable coalesced receipts"
+
+when declared(DownloadReservation):
+  proc batchLocations() =
+    reset()
+    const count = 1000
+    var ids: seq[string]
+    for i in 0 ..< count:
+      ids.add($i)
+      let name = "torrent-" & $i
+      discard registerTorrent(name, "", true, @[], torrentPath = name & ".torrent",
+        downloadDir = "/tmp/before", infoHash = i.toHex(16) & repeat('0', 24))
+    discard gCommandQueue.drainAll()
+    library(ids.join(","), "move", "/tmp/after")
+    let first = gCommandQueue.drainAll()
+    doAssert first.len == LocationSlots and gRuntime.activeLocations.len == LocationSlots
+    doAssert gRuntime.waitingLocations.len == count - LocationSlots
+    for i, cmd in first:
+      doAssert cmd.kind == cmdChangeLocation and cmd.intParam == i
+      doAssert cmd.location.occupied.len >= count - 1
+    for i in LocationSlots ..< count:
+      let change = gTorrents[i].location
+      doAssert change != nil and change.phase == "queued" and change.pending != nil
+      doAssert change.pending.occupied.len == 0
+    # A failure releases one slot. New owners, including pending locations,
+    # must be checked when a queued transfer begins, not before.
+    discard registerTorrent("late", "", true, @[], torrentPath = "late.torrent",
+      downloadDir = "/tmp/late")
+    discard gCommandQueue.drainAll()
+    delivery(UiEvent(kind: uiLocationFinished, torrentId: 1, text: "unavailable"))
+    let next = gCommandQueue.drainAll()
+    doAssert next.len == 1 and next[0].intParam == LocationSlots
+    doAssert "/tmp/late/late" in next[0].location.occupied
+    doAssert "/tmp/after/torrent-0" in next[0].location.occupied
+    doAssert gTorrents[1].location == nil and gTorrents[1].downloadDir == "/tmp/before"
+    reportWorkerFailure("test shutdown")
+    doAssert gRuntime.waitingLocations.len == 0 and gRuntime.activeLocations.len == 0
+    for row in gTorrents: doAssert row.location == nil and row.paused
+    reset()
+    for i in 0..3:
+      discard registerTorrent("batch-" & $i, "", false, @[], torrentPath = $i & ".torrent",
+        downloadDir = "/tmp/before", infoHash = i.toHex(16) & repeat('b', 24))
+    discard gCommandQueue.drainAll()
+    library("0,1,2,3", "move", "/tmp/after")
+    let jobs = gCommandQueue.drainAll()
+    doAssert jobs.len == 3 and jobs[^1].kind == cmdPauseTorrent and jobs[^1].pauseIds == @[2, 3]
+    delivery(UiEvent(kind: uiTorrentPaused, torrentId: 2))
+    doAssert gTorrents[2].location.resume
+    let saved = parseJson(buildSessionJson())["torrents"][2]
+    doAssert not saved["paused"].getBool and saved["downloadDir"].getStr == "/tmp/before"
+    echo "PASS: bounded batch moves, late conflicts, shutdown, queued stops and resume intent"
+
+proc testActivity() =
+  reset()
+  discard registerTorrent("demo", "", false, @[], torrentPath = "demo.torrent")
+  gSelectedTorrentId = 0
+  for i in 0 ..< 135:
+    delivery(UiEvent(kind: uiProgress, torrentId: 0, totalPieces: 256, floatParam6: 256,
+      intParam2: 3, floatParam: 1024, floatParam5: i.float / 256, wantedBytes: 256,
+      wantedRemaining: 256 - i.float, peerSnapshotTime: 1000.0 + i.float,
+      transfer: TransferSample(valid: true, received: i.float),
+      metrics: ActivityMetrics(available: true, requests: 4, queueLimit: 32768,
+        resumeReason: "No stable drive ID. Files require verification.",
+        queueBytes: 8192, readRate: 42, writeRate: 12, waitMs: 120, duplicateBytes: 5)))
+  let json = parseJson(activityJSON(addr gTorrents[0]))
+  doAssert json["resumeReason"].getStr == "No stable drive ID. Files require verification."
+  doAssert json["samples"].len == 120
+  doAssert json["samples"][0]["time"].getFloat == 1015
+  doAssert json["samples"][119]["time"].getFloat == 1134
+  doAssert json["samples"][119]["verified"].getFloat == 1
+  doAssert json["samples"][0]["read"].getFloat == 42
+  for i in 0 ..< 72: gTorrents[0].activityEvent("network", $i)
+  let trace = parseJson(issue(tagSetDetailTab, [input(fldDetailTab, 0)]).stringValue(fldTransferActivity))
+  doAssert trace["events"].len == EventLimit and trace["events"][0]["message"].getStr == "8"
+  doAssert trackerDomains(@["https://a.example/secret", "http://a.example/token"]) == "a.example"
+  delivery(UiEvent(kind: uiPreview, metadataGeneration: 3, text: "stale", text2: "old"))
+  doAssert gRuntime.addPreviewSource.len == 0
+  gTorrents[0].fileInfo = @[("one", 3'i64), ("two", 3'i64)]
+  gTorrents[0].filePads = @[1'i64, 1'i64]
+  gTorrents[0].pieceCount = 2
+  gTorrents[0].pieceLength = 4
+  gTorrents[0].totalSize = 6
+  gTorrents[0].filePriorities = @["skip", "normal"]
+  gTorrents[0].pieceMapData = "03"
+  gTorrents[0].refreshPausedSelection()
+  doAssert gTorrents[0].wantedBytes == 3 and gTorrents[0].wantedRemaining == 0
+  let files = parseJson(issue(tagSetDetailTab, [input(fldDetailTab, 4)]).stringValue(fldFiles))
+  doAssert files.len == 2 and files[0]["padLength"].getFloat == 1
+  # A v1 alignment gap can be preceded by a piece spanning multiple files.
+  gTorrents[0].fileInfo = @[("one", 1'i64), ("two", 2'i64), ("three", 17'i64), ("four", 1'i64)]
+  gTorrents[0].filePads = @[0'i64, 1'i64, 0'i64, 0'i64]
+  gTorrents[0].pieceCount = 6
+  gTorrents[0].totalSize = 21
+  gTorrents[0].filePriorities = @["normal", "skip", "skip", "high"]
+  gTorrents[0].pieceMapData = "300000"
+  gTorrents[0].refreshPausedSelection()
+  doAssert gTorrents[0].wantedBytes == 5 and gTorrents[0].wantedRemaining == 2
+  gTorrents[0].filePriorities = @["skip", "high", "high", "skip"]
+  gTorrents[0].refreshPausedSelection()
+  doAssert gTorrents[0].wantedBytes == 21 and gTorrents[0].wantedRemaining == 18
+  echo "PASS: bounded graph and event history, verification deltas, stale preview and v2 file mapping"
+
+ensureInit()
+policyTests()
+queueTests()
+periodicCheckpoints()
+overviewTransitions()
+quietSeeds()
+seedExistingFiles()
+sessionFields()
+originalSeeds()
+restoredAliases()
+restoredSeeds()
+drivesAndSources()
+appendPatches()
+dropBatch()
+batchPressure()
+unlimitedPressure()
+magnetHosts()
+sourceValidation()
+when declared(MagnetLink): hybridSource()
+sourceReceipts()
+when declared(DownloadReservation): batchLocations()
+testActivity()
+gEventLoopRunning = false

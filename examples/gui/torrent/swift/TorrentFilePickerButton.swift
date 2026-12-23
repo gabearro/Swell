@@ -1,48 +1,66 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
-/// A button that opens an NSOpenPanel for selecting .torrent files.
-/// When a file is selected, dispatches the TorrentFileSelected action with the path.
+/// Present file panels from the Add sheet's own window. The library may be
+/// receiving progress updates while the user is in an open or save panel.
+@MainActor
+final class TorrentPanels: ObservableObject {
+    weak var anchor: NSView?
+
+    func present(_ panel: NSSavePanel, completion: @escaping @MainActor (URL) -> Void) {
+        guard let window = anchor?.window, window.attachedSheet == nil else { return }
+        panel.beginSheetModal(for: window) { [weak panel] response in
+            let url = panel?.url
+            panel?.orderOut(nil)
+            guard response == .OK, let url else { return }
+            DispatchQueue.main.async { completion(url) }
+        }
+    }
+
+    static var torrentType: UTType { UTType(filenameExtension: "torrent") ?? .data }
+}
+
+struct TorrentPanelAnchor: NSViewRepresentable {
+    let panels: TorrentPanels
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        panels.anchor = view
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) { panels.anchor = view }
+}
+
 struct TorrentFilePickerButton: View {
     @ObservedObject var store: GUIStore
     let selectedPath: String
+    let didChoose: (String) -> Void
+    @EnvironmentObject private var panels: TorrentPanels
 
     var body: some View {
-        Button(action: openPanel) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.badge.plus")
-                    .font(.system(size: 12))
-                Text(selectedPath.isEmpty ? "Choose File..." : "Change File...")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .foregroundColor(.white)
-            .padding(.vertical, 6)
-            .padding(.horizontal, 14)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color(red: 0.039, green: 0.518, blue: 1.0))
-            )
+        Button(action: choose) {
+            Label(selectedPath.isEmpty ? "Choose File…" : "Change File…", systemImage: "doc.badge.plus")
         }
-        .buttonStyle(.borderless)
+        .fixedSize()
+        .help("Choose a .torrent file and preview its contents")
     }
 
-    private func openPanel() {
+    private func choose() {
         let panel = NSOpenPanel()
         panel.title = "Select Torrent File"
-        panel.allowedContentTypes = [
-            .init(filenameExtension: "torrent") ?? .data
-        ]
-        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [TorrentPanels.torrentType]
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-
-        if panel.runModal() == .OK, let url = panel.url {
+        panel.allowsMultipleSelection = false
+        panels.present(panel) { url in
             store.send(.torrentFileSelected(path: url.path))
+            didChoose(url.path)
         }
     }
 }
 
-/// Extract the last path component from a file path string.
 func lastPathComponent(_ path: String) -> String {
-    return (path as NSString).lastPathComponent
+    (path as NSString).lastPathComponent
 }

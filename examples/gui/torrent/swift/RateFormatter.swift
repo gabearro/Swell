@@ -1,46 +1,74 @@
 import Foundation
 import SwiftUI
 
-/// Format a byte rate (bytes/sec) to a human-readable string.
+/// Use the same binary units as the speed limits in Settings.
 func formatRate(_ bytesPerSec: Double) -> String {
-    if bytesPerSec < 1 {
-        return "0 B/s"
-    } else if bytesPerSec < 1024 {
-        return String(format: "%.0f B/s", bytesPerSec)
-    } else if bytesPerSec < 1024 * 1024 {
-        return String(format: "%.1f KB/s", bytesPerSec / 1024)
-    } else if bytesPerSec < 1024 * 1024 * 1024 {
-        return String(format: "%.1f MB/s", bytesPerSec / (1024 * 1024))
-    } else {
-        return String(format: "%.2f GB/s", bytesPerSec / (1024 * 1024 * 1024))
-    }
+    guard bytesPerSec.isFinite else { return "—" }
+    return bytesPerSec < 1 ? "0 B/s" : formatBytes(bytesPerSec) + "/s"
 }
 
-/// Format a byte count to a human-readable string.
 func formatBytes(_ bytes: Double) -> String {
-    if bytes < 0 {
+    guard bytes.isFinite else { return "—" }
+    if bytes <= 0 {
         return "0 B"
     } else if bytes < 1024 {
         return String(format: "%.0f B", bytes)
     } else if bytes < 1024 * 1024 {
-        return String(format: "%.1f KB", bytes / 1024)
+        return String(format: "%.1f KiB", bytes / 1024)
     } else if bytes < 1024 * 1024 * 1024 {
-        return String(format: "%.1f MB", bytes / (1024 * 1024))
+        return String(format: "%.1f MiB", bytes / (1024 * 1024))
     } else if bytes < 1024 * 1024 * 1024 * 1024 {
-        return String(format: "%.2f GB", bytes / (1024 * 1024 * 1024))
+        return String(format: "%.2f GiB", bytes / (1024 * 1024 * 1024))
     } else {
-        return String(format: "%.2f TB", bytes / (1024 * 1024 * 1024 * 1024))
+        return String(format: "%.2f TiB", bytes / (1024 * 1024 * 1024 * 1024))
     }
 }
 
 /// Format a progress percentage (0.0 - 1.0) to a string like "73.2%"
 func formatPercent(_ progress: Double) -> String {
+    guard progress.isFinite else { return "—" }
     if progress >= 1.0 {
         return "100%"
     } else if progress <= 0.0 {
         return "0%"
     } else {
-        return String(format: "%.1f%%", progress * 100)
+        // Rounding must never indicate completion before every piece verifies.
+        return String(format: "%.1f%%", min(99.9, progress * 100))
+    }
+}
+
+extension PeerInfo {
+    // formatPeerAddr brackets IPv6 and canonicalizes IPv4-mapped addresses.
+    var usesIPv6: Bool { address.first == "[" }
+    var sourceLabel: String {
+        guard source == "Incoming" else { return source }
+        return usesIPv6 ? "Incoming IPv6" : "Incoming IPv4"
+    }
+
+    var holepunched: Bool { source == "Holepunch" }
+    var relayed: Bool { source == "Relayed" }
+
+    // Keep an address and its statistics in one VoiceOver row. Otherwise
+    // the flags tooltip is repeated for each icon and both rate labels.
+    var accessibilityTitle: String {
+        [address, client, transport, sourceLabel].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    var accessibilityStatus: String {
+        var attributes = [formatPercent(progress) + " complete",
+                          "Download " + formatRate(downloadRate),
+                          "Upload " + formatRate(uploadRate)]
+        if flags.contains("S") { attributes.append("Seed") }
+        if flags.contains("d") { attributes.append("Download choked") }
+        if flags.contains("u") { attributes.append("Upload choked") }
+        if flags.contains("O") { attributes.append("Upload only") }
+        if holepunched { attributes.append("Connected through a hole punch") }
+        else if relayed { attributes.append("Introduced a direct uTP connection") }
+        if flags.contains("H") { attributes.append("Hole punching supported") }
+        if flags.contains("P") { attributes.append("Peer exchange supported") }
+        if flags.contains("X") { attributes.append("Tracker exchange advertised") }
+        attributes.append(flags.contains("E") ? "Encrypted" : "Unencrypted")
+        return attributes.joined(separator: ", ")
     }
 }
 
@@ -50,30 +78,500 @@ func formatEta(_ eta: String) -> String {
     return eta
 }
 
+func gatewayDetected(_ name: String) -> Bool {
+    switch name {
+    case "", "Disabled", "Closing...", "Discovering...", "Not available", "No NAT": return false
+    default: return true
+    }
+}
+
+enum PortMappingStatus {
+    case disabled, cleanupWarning, closing, discovering, unavailable, pending, inactive, partial, complete
+
+    var label: String {
+        switch self {
+        case .disabled, .cleanupWarning: return "Mapping off"
+        case .closing: return "Removing mappings…"
+        case .discovering: return "Finding gateway…"
+        case .unavailable: return "Mapping unavailable"
+        case .pending: return "Mapping ports…"
+        case .inactive: return "No ports mapped"
+        case .partial: return "Partly mapped"
+        case .complete: return "Ports mapped"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .disabled: return "minus"
+        case .closing: return "hourglass"
+        case .discovering, .pending: return "antenna.radiowaves.left.and.right"
+        case .complete: return "checkmark"
+        case .cleanupWarning, .unavailable, .inactive, .partial: return "exclamationmark.triangle"
+        }
+    }
+
+    func color(_ dark: Bool) -> Color {
+        switch self {
+        case .disabled: return transferSecondaryColor(dark)
+        case .closing, .discovering, .pending: return transferLabelColor("downloading", dark)
+        case .cleanupWarning, .unavailable, .partial: return transferLabelColor("updating", dark)
+        case .inactive: return transferLabelColor("error", dark)
+        case .complete: return transferLabelColor("working", dark)
+        }
+    }
+}
+
+extension GUIState {
+    var holepunchNotice: String {
+        if !utpEnabled { return "Enable uTP in BitTorrent settings to use hole punching." }
+        if !pexEnabled { return "Enable PEX to request introductions. Peers can still introduce you to others." }
+        return "Use relay peers to connect through NAT. Private torrents are excluded."
+    }
+
+    // The toggle edits a draft until Save. Cleanup can also be in progress
+    // while a saved request to enable mapping again is queued.
+    var mappingPreferenceHint: String {
+        switch mappingStatus {
+        case .disabled, .cleanupWarning:
+            if portMappingEnabled { return "Save to request mappings for the current listening ports." }
+        case .closing:
+            break
+        default:
+            if !portMappingEnabled {
+                return "Save to stop renewals and ask the router to remove this app’s mappings."
+            }
+        }
+        return "Ask the router to map the current listening ports. Changes apply when you save."
+    }
+
+    // Only the live gateway snapshot describes this session.
+    var mappingStatus: PortMappingStatus {
+        if natProtocol == "Disabled" { return natDetail.isEmpty ? .disabled : .cleanupWarning }
+        if natProtocol == "Closing..." { return .closing }
+        if natProtocol == "Discovering..." { return .discovering }
+        guard gatewayDetected(natProtocol) else { return .unavailable }
+        if natActiveMappings > 0 {
+            return natPortsForwarded ? .complete : .partial
+        }
+        return natTcpMapping == "Pending" || natUdpMapping == "Pending" ? .pending : .inactive
+    }
+
+    var mappingLabel: String {
+        let prefix = gatewayDetected(natProtocol) && natDoubleNat ? "2× NAT · " : ""
+        return prefix + mappingStatus.label
+    }
+
+    var mappingNotice: String {
+        if !natDetail.isEmpty { return natDetail }
+        switch mappingStatus {
+        case .disabled, .cleanupWarning: return "Automatic port mapping is off."
+        case .closing: return "Asking the router to remove this app’s previous mappings."
+        case .discovering: return "Looking for a compatible router on this network."
+        case .unavailable: return "Couldn’t find a compatible router on this network."
+        case .pending: return "Waiting for the router to respond."
+        case .inactive: return "The router has no active mappings for this app."
+        case .partial: return "Some requested port mappings are missing."
+        case .complete: return "The router reports all requested mappings."
+        }
+    }
+
+    var mappingHelp: String {
+        guard gatewayDetected(natProtocol) else { return mappingLabel + "\n" + mappingNotice }
+        var lines = [mappingLabel + " · " + natProtocol, mappingNotice]
+        if !natTcpMapping.isEmpty { lines.append("TCP " + natTcpMapping) }
+        if !natUdpMapping.isEmpty { lines.append("UDP " + natUdpMapping) }
+        return lines.joined(separator: "\n")
+    }
+}
+
+extension Torrent {
+    var hasMetadata: Bool { pieceCount > 0 && totalSize > 0 }
+    var changingLocation: Bool { state == "moving" }
+    var measuringLocation: Bool {
+        changingLocation && (locationPhase == "copying" || locationPhase == "checking" ||
+                             locationPhase == "comparing")
+    }
+
+    var activityLabel: String {
+        if state == "queued" { return "Queued · #\(queuePosition + 1)" }
+        if showsMetadataStage { return metadataStage }
+        if openingFiles { return "Opening files" }
+        if changingLocation {
+            switch locationPhase {
+            case "queued": return "Waiting to change folder…"
+            case "preparing": return "Preparing the new folder…"
+            case "copying": return "Copying and comparing files…"
+            case "checking": return "Checking the new location…"
+            case "saving": return "Saving the new location…"
+            case "comparing": return "Comparing files before removing originals…"
+            default: break
+            }
+        }
+        return stateLabel(state)
+    }
+
+    var overallProgressLabel: String {
+        hasMetadata || progress > 0 ? formatPercent(progress) : "—"
+    }
+
+    var displayProgress: Double {
+        if measuringLocation { return min(1, max(0, locationProgress)) }
+        guard state == "checking" else { return progress }
+        guard piecesToCheck > 0 else { return 0 }
+        return min(1, max(0, Double(checkedPieces) / Double(piecesToCheck)))
+    }
+
+    var displayProgressLabel: String {
+        if measuringLocation { return formatPercent(displayProgress) }
+        guard state == "checking" else { return overallProgressLabel }
+        return piecesToCheck > 0 ? formatPercent(displayProgress) : "…"
+    }
+
+    var openingFiles: Bool { state == "checking" && piecesToCheck == 0 }
+
+    private var checkNotice: String {
+        openingFiles ? "Opening the download folder…" : "Checking the torrent files…"
+    }
+
+    var progressDescription: String {
+        if changingLocation { return activityLabel }
+        if openingFiles { return "Opening files" }
+        return state == "checking" ? "Disk check" : "Entire torrent"
+    }
+
+    var ringCaption: String {
+        if measuringLocation {
+            if locationPhase == "comparing" { return "Compare" }
+            return locationPhase == "checking" ? "Disk check" : "Copy"
+        }
+        if state == "checking" { return progressDescription }
+        if showsSelectionProgress { return "All files" }
+        return state == "downloading" && !showsMetadataStage ? eta : ""
+    }
+
+    var selectionETA: String {
+        state == "downloading" && !showsMetadataStage && showsSelectionProgress && wantedRemaining > 0
+            ? eta : ""
+    }
+
+    // The ETA describes the requested bytes. Use that same scope in the
+    // sidebar while the Overview continues to show the entire torrent.
+    var sidebarShowsSelection: Bool {
+        !changingLocation && state != "checking" && hasMetadata && wantedBytes > 0 && wantedBytes < totalSize
+    }
+
+    var sidebarProgress: Double {
+        if awaitingMetadata { return metadataProgress }
+        return sidebarShowsSelection ? wantedProgress : displayProgress
+    }
+
+    var sidebarLabel: String {
+        if changingLocation { return measuringLocation ? displayProgressLabel : "" }
+        if awaitingMetadata {
+            return metadataPieces > 0 ? "\(metadataReceived) of \(metadataPieces)" : "—"
+        }
+        guard sidebarShowsSelection else { return displayProgressLabel }
+        return formatPercent(wantedProgress) + (state == "selected" ? "" : " selected")
+    }
+
+    var emptyPeerNotice: String {
+        if let queueNotice { return queueNotice }
+        if changingLocation { return "Changing the download folder…" }
+        if openingSource { return "Opening the torrent…" }
+        switch state {
+        case "paused": return "Resume this transfer to connect to peers."
+        case "error": return "Retry this transfer to connect to peers."
+        case "checking": return checkNotice
+        default:
+            if protocolPrivate && hasNoTrackers { return "No trackers are listed. Waiting for incoming peers." }
+            return "Waiting for peer connections"
+        }
+    }
+
+    var hasNoTrackers: Bool {
+        hasMetadata && !openingSource && trackerCount == 0 && trackerHosts.isEmpty
+    }
+
+    var emptyTrackerNotice: String {
+        if changingLocation { return "Changing the download folder…" }
+        if openingSource { return "Opening the torrent…" }
+        if state == "error" && !errorText.isEmpty { return errorText }
+        if hasNoTrackers {
+            if protocolPrivate {
+                return "DHT, peer exchange and local discovery are disabled for private torrents."
+            }
+            return "This torrent lists no tracker URLs."
+        }
+        if let queueNotice { return queueNotice }
+        if state == "paused" { return "Resume this transfer to check its trackers." }
+        return "Waiting for tracker information…"
+    }
+
+    var hasTransferTotals: Bool {
+        downloaded > 0 || uploaded > 0 || (hasMetadata && canPause)
+    }
+
+    var awaitingMetadata: Bool { state == "downloading" && !hasMetadata }
+    var showsMetadataStage: Bool { awaitingMetadata || (openingSource && canPause) }
+
+    var metadataStage: String {
+        if openingSource { return "Opening torrent" }
+        if metadataPieces > 0 { return "Receiving metadata" }
+        return peerCount > 0 ? "Requesting metadata" : "Finding peers"
+    }
+
+    var metadataProgress: Double {
+        guard metadataPieces > 0 else { return 0 }
+        return min(1, max(0, Double(metadataReceived) / Double(metadataPieces)))
+    }
+
+    var pieceMapNotice: String {
+        if let queueNotice { return queueNotice }
+        if !canPause && !openingSource { return "Piece map unavailable" }
+        if state == "checking" { return checkNotice }
+        return hasMetadata ? "Loading piece map…" : "Waiting for torrent information"
+    }
+
+    var pieceMapHint: String {
+        if !errorText.isEmpty { return errorText }
+        if hasMetadata && state == "paused" {
+            return "Resume to check the files and rebuild the piece map."
+        }
+        return fileListNotice
+    }
+
+    var optimisticSummary: String? {
+        guard optimisticAccepted > 0 else { return nil }
+        // Canceled checks leave the queue without a verification or rejection.
+        var counts = ["Optimistic checks this run", "\(optimisticAccepted.formatted()) accepted",
+                      "\(optimisticConfirmed.formatted()) verified", "\(optimisticPending.formatted()) pending",
+                      "\(optimisticRejected.formatted()) rejected"]
+        let recent = recentCheckIndices(recentChecks, pieceCount: pieceCount).count
+        if recent > 0 { counts.append("\(recent) recent in amber") }
+        return counts.joined(separator: " · ")
+    }
+
+    var optimisticHelp: String {
+        "Solid amber pieces are pending. Teal pieces passed the full hash check and disk write after peers agreed. An amber outline marks a check started in the last two seconds. Canceled checks don’t count as rejections."
+    }
+
+    var metadataNotice: String {
+        if let queueNotice { return queueNotice }
+        if changingLocation { return "Changing the download folder…" }
+        if openingSource { return "Reading the file list from disk…" }
+        switch state {
+        case "paused": return "Resume this transfer to load the file list."
+        case "error": return "Retry this transfer to load the file list."
+        case "checking": return checkNotice
+        default:
+            if metadataPieces > 0 {
+                return "Received \(metadataReceived) of \(metadataPieces) metadata blocks"
+            }
+            return peerCount == 0 ? "Finding peers with the file list…" : "Waiting for peers to send the file list…"
+        }
+    }
+
+    var fileListNotice: String {
+        if let queueNotice { return queueNotice }
+        if changingLocation { return "Changing the download folder…" }
+        if !errorText.isEmpty { return errorText }
+        if openingSource || state == "paused" || state == "error" || awaitingMetadata { return metadataNotice }
+        return "Reading file information…"
+    }
+
+    // The bridge includes an encryption mode with every live protocol snapshot.
+    // The previous snapshot can remain in memory after a transfer stops.
+    var hasProtocolDetails: Bool { canPause && queueNotice == nil && !protocolEncryptionMode.isEmpty }
+
+    private var queueNotice: String? {
+        switch state {
+        case "queued": "Waiting for a transfer slot. Position \(queuePosition + 1) in the queue."
+        case "waiting": "Reconnect the download drive or choose another download folder."
+        default: nil
+        }
+    }
+
+    var protocolNotice: String {
+        if let queueNotice { return queueNotice }
+        switch state {
+        case "moving": return "Changing the download folder…"
+        case "paused": return "Resume this transfer to see live protocol details."
+        case "error": return "Protocol details are unavailable while the transfer is stopped."
+        default: return "Waiting for protocol details…"
+        }
+    }
+
+    var enabledProtocolsLabel: String {
+        var names: [String] = []
+        if protocolDhtEnabled { names.append("DHT") }
+        if protocolPexEnabled { names.append("PEX") }
+        if protocolLsdEnabled { names.append("LSD") }
+        if protocolUtpEnabled { names.append("uTP") }
+        if protocolWebSeedEnabled { names.append("Web seeds") }
+        if protocolScrapeEnabled { names.append("Scrape") }
+        if protocolHolepunchEnabled { names.append("Hole punching") }
+        return names.isEmpty ? "None" : names.joined(separator: " · ")
+    }
+
+    var showsLsdFlag: Bool {
+        !protocolPrivate && (protocolLsdEnabled || !protocolLsdRestriction.isEmpty)
+    }
+
+    var lsdStatusLabel: String {
+        if protocolPrivate { return "Off for private torrents" }
+        guard protocolLsdEnabled else {
+            return protocolLsdRestriction.isEmpty ? "Off in Settings" : protocolLsdRestriction
+        }
+        let found = protocolLsdPeers == 1 ? "1 peer found" : "\(protocolLsdPeers) peers found"
+        if awaitingMetadata && protocolLsdAnnounces == 0 { return "Waiting for metadata · " + found }
+        let sent = protocolLsdAnnounces == 1 ? "1 announcement sent" : "\(protocolLsdAnnounces) announcements sent"
+        return sent + " · " + found
+    }
+
+    var lsdHelp: String {
+        let title = name.isEmpty ? "Local discovery for this torrent" : "Local discovery for “\(name)”"
+        let summary = title + "\n" + lsdStatusLabel
+        guard protocolLsdEnabled && !protocolPrivate else { return summary }
+        if !protocolLsdLastError.isEmpty { return summary + "\n" + protocolLsdLastError }
+        if awaitingMetadata {
+            return summary + "\nAnnouncements wait until metadata confirms the torrent is public."
+        }
+        if protocolLsdAnnounces == 0 { return summary + "\nWaiting for the first announcement." }
+        if protocolLsdPeers == 0 {
+            return summary + "\nNearby devices must announce the same public torrent on the local network."
+        }
+        return summary + "\nThese peers were discovered during this run. They may no longer be connected."
+    }
+
+    var lsdBadge: String {
+        if !protocolLsdEnabled { return "LSD off" }
+        if !protocolLsdLastError.isEmpty { return "LSD !" }
+        return protocolLsdAnnounces == 0 ? "LSD…" : "LSD"
+    }
+
+    func lsdBadgeColor(_ dark: Bool) -> Color {
+        if !protocolLsdEnabled { return transferSecondaryColor(dark) }
+        if !protocolLsdLastError.isEmpty { return transferLabelColor("updating", dark) }
+        return protocolLsdAnnounces == 0 ? transferSecondaryColor(dark) : transferLabelColor("working", dark)
+    }
+
+    var holepunchActiveLabel: String {
+        protocolHolepunchActive == 1 ? "1 active peer" : "\(protocolHolepunchActive) active peers"
+    }
+
+    var holepunchStatusLabel: String {
+        let attempts = protocolHolepunchAttempts
+        let connected = protocolHolepunchSuccesses
+        if attempts == 0 && connected == 0 { return "No attempts yet" }
+        let count = connected == 1 ? "1 connection" : "\(connected) connections"
+        // Older clients counted accepted connections only in the numerator.
+        if connected > attempts { return count }
+        return count + (attempts == 1 ? " from 1 attempt" : " from \(attempts) attempts")
+    }
+
+    var holepunchErrorLabel: String {
+        switch protocolHolepunchLastError {
+        case "NoSuchPeer": return "Unknown peer address"
+        case "NotConnected": return "Relay has no connection to the peer"
+        case "NoSupport": return "Peer does not support hole punching"
+        case "NoSelf": return "Relay rejected a self-connection"
+        default: return protocolHolepunchLastError
+        }
+    }
+
+    var encryptionLabel: String {
+        switch protocolEncryptionMode {
+        case "prefer_plaintext": return "Prefer plaintext"
+        case "prefer_encrypted": return "Prefer encrypted"
+        case "require_encrypted": return "Require encrypted"
+        case "force_rc4": return "Force RC4"
+        case "": return "—"
+        default: return protocolEncryptionMode
+        }
+    }
+
+    var showsSelectionProgress: Bool {
+        // A newly resumed transfer can have zero wanted bytes until its first update.
+        if changingLocation { return false }
+        return state == "idle" || state == "selected" || (wantedBytes > 0 && wantedBytes < totalSize)
+    }
+
+    var showsProtocolFlags: Bool {
+        (state == "downloading" || state == "seeding" || state == "selected") &&
+        (protocolPexEnabled || showsLsdFlag || protocolUtpEnabled || protocolHolepunchEnabled)
+    }
+
+    var trackerSeedLabel: String {
+        seedCount < 0 ? "—" : String(seedCount)
+    }
+}
+
+extension TrackerInfo {
+    var hasProblem: Bool { status != "disabled" && !errorText.isEmpty }
+
+    var announceTiming: String {
+        timing("announce", lastAnnounce, nextAnnounce)
+    }
+
+    var scrapeTiming: String {
+        timing("scrape", lastScrape, nextScrape)
+    }
+
+    private func timing(_ name: String, _ previous: String, _ next: String) -> String {
+        var parts: [String] = []
+        if !previous.isEmpty { parts.append("Last \(name) \(previous)") }
+        if status != "disabled" && !next.isEmpty { parts.append("Next \(name) \(next)") }
+        return parts.joined(separator: "  ·  ")
+    }
+}
+
+func stateLabel(_ state: String) -> String {
+    switch state {
+    case "waiting": return "Waiting for drive"
+    case "moving": return "Changing download folder…"
+    case "selected": return "Selection complete"
+    case "idle": return "No files selected"
+    default: return state.capitalized
+    }
+}
+
 /// Return an SF Symbol name for a torrent state.
 func stateIcon(_ state: String) -> String {
     switch state {
+    case "moving": return "folder"
     case "downloading": return "arrow.down.circle.fill"
     case "seeding": return "arrow.up.circle.fill"
+    case "selected": return "checkmark.circle.fill"
+    case "idle": return "minus.circle"
     case "paused": return "pause.circle.fill"
     case "checking": return "checkmark.circle"
     case "error": return "exclamationmark.triangle.fill"
     case "queued": return "clock.fill"
+    case "waiting": return "externaldrive.badge.exclamationmark"
     default: return "circle"
     }
 }
 
-/// Return a color for a torrent state.
-func stateColor(_ state: String) -> Color {
+/// Text and small graphics have less contrast than a solid fill of the
+/// same color. These foregrounds also work on the selected row background.
+func transferLabelColor(_ state: String, _ dark: Bool) -> Color {
     switch state {
-    case "downloading": return Color(red: 0.369, green: 0.361, blue: 0.902) // #5E5CE6
-    case "seeding": return Color(red: 0.188, green: 0.820, blue: 0.345)     // #30D158
-    case "paused": return Color(red: 0.631, green: 0.631, blue: 0.651)      // #A1A1A6
-    case "checking": return Color(red: 1.0, green: 0.839, blue: 0.039)      // #FFD60A
-    case "error": return Color(red: 1.0, green: 0.271, blue: 0.227)         // #FF453A
-    case "queued": return Color(red: 0.631, green: 0.631, blue: 0.651)      // #A1A1A6
-    default: return Color.gray
+    case "downloading":
+        return dark ? Color(red: 0.68, green: 0.74, blue: 1) : Color(red: 0.23, green: 0.22, blue: 0.65)
+    case "seeding", "selected", "working":
+        return dark ? Color(red: 0.40, green: 0.90, blue: 0.56) : Color(red: 0.02, green: 0.37, blue: 0.17)
+    case "checking", "updating", "moving", "waiting":
+        return dark ? Color(red: 1, green: 0.83, blue: 0.28) : Color(red: 0.46, green: 0.29, blue: 0.01)
+    case "error":
+        return dark ? Color(red: 1, green: 0.63, blue: 0.61) : Color(red: 0.66, green: 0.11, blue: 0.10)
+    default:
+        return transferSecondaryColor(dark)
     }
+}
+
+func transferSecondaryColor(_ dark: Bool) -> Color {
+    dark ? Color(red: 0.73, green: 0.74, blue: 0.78) : Color(red: 0.31, green: 0.32, blue: 0.36)
 }
 
 /// Return an SF Symbol name for a file based on its extension.
@@ -104,15 +602,4 @@ func fileIcon(_ path: String) -> String {
 /// Format a ratio value (e.g., 1.234 → "1.23")
 func formatRatio(_ ratio: Double) -> String {
     return String(format: "%.2f", ratio)
-}
-
-/// Return a display color for a tracker status.
-func trackerStatusColor(_ status: String) -> Color {
-    switch status {
-    case "working": return Color(red: 0.188, green: 0.820, blue: 0.345)   // #30D158
-    case "updating": return Color(red: 1.0, green: 0.839, blue: 0.039)    // #FFD60A
-    case "error": return Color(red: 1.0, green: 0.271, blue: 0.227)       // #FF453A
-    case "disabled": return Color.gray
-    default: return Color.gray
-    }
 }

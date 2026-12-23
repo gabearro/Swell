@@ -14,10 +14,10 @@ component SettingsFieldRow(label: String, isDark: Bool) {
 }
 
 component SettingsInfoRow(label: String, value: String, isDark: Bool) {
-  let labelColor = isDark ? Color(red: 0.50, green: 0.50, blue: 0.53) : Color.black.opacity(0.4)
+  let labelColor = transferSecondaryColor(isDark)
   let valueColor = isDark ? Color(red: 0.82, green: 0.82, blue: 0.84) : Color.black.opacity(0.7)
 
-  HStack(spacing: 0) {
+  HStack(alignment: VerticalAlignment.firstTextBaseline, spacing: 6) {
     Text(label)
       .font(.system(size: 11))
       .foregroundColor(labelColor)
@@ -25,36 +25,10 @@ component SettingsInfoRow(label: String, value: String, isDark: Bool) {
     Text(value)
       .font(.system(size: 11, design: Font.Design.monospaced))
       .foregroundColor(valueColor)
+      .fixedSize(horizontal: false, vertical: true)
       .textSelection(.enabled)
-    Spacer()
+    Spacer(minLength: 0)
   }
-}
-
-component ProtocolChip(label: String, enabled: Bool, isDark: Bool) {
-  let onBg = isDark ? Color(red: 0.18, green: 0.30, blue: 0.22) : Color(red: 0.85, green: 0.95, blue: 0.88)
-  let offBg = isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.02)
-  let onFg = isDark ? Color(red: 0.35, green: 0.82, blue: 0.50) : Color(red: 0.15, green: 0.55, blue: 0.25)
-  let offFg = isDark ? Color(red: 0.40, green: 0.40, blue: 0.43) : Color.black.opacity(0.25)
-  let onBorder = isDark ? Color(red: 0.25, green: 0.50, blue: 0.32).opacity(0.5) : Color(red: 0.15, green: 0.55, blue: 0.25).opacity(0.2)
-  let offBorder = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
-
-  HStack(spacing: 5) {
-    Circle()
-      .fill(enabled ? onFg : offFg.opacity(0.4))
-      .frame(width: 5, height: 5)
-    Text(label)
-      .font(.system(size: 11, weight: enabled ? Font.Weight.semibold : Font.Weight.regular))
-      .foregroundColor(enabled ? onFg : offFg)
-  }
-  .padding(vertical: 4, horizontal: 10)
-  .background(
-    RoundedRectangle(cornerRadius: 5)
-      .fill(enabled ? onBg : offBg)
-  )
-  .overlay(
-    RoundedRectangle(cornerRadius: 5)
-      .stroke(enabled ? onBorder : offBorder, lineWidth: 0.5)
-  )
 }
 
 component NatBadge(text: String, color: Color, isDark: Bool) {
@@ -90,7 +64,7 @@ component SettingsGeneralTab(isDark: Bool) {
 
       // ── Download Location ──
       VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
-        Text("DOWNLOAD LOCATION")
+        Text("DOWNLOADS")
           .font(.system(size: 10, weight: Font.Weight.bold))
           .foregroundColor(sectionLabel)
           .tracking(0.8)
@@ -107,6 +81,7 @@ component SettingsGeneralTab(isDark: Bool) {
               )
 
             TextField("~/Downloads", text: downloadDir)
+              .accessibilityLabel("Default download folder")
               .textFieldStyle(PlainTextFieldStyle())
               .font(.system(size: 12, design: Font.Design.monospaced))
               .foregroundColor(fg)
@@ -119,11 +94,20 @@ component SettingsGeneralTab(isDark: Bool) {
                 RoundedRectangle(cornerRadius: 6)
                   .stroke(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10), lineWidth: 0.5)
               )
+
+            DownloadFolderPicker(store: store)
           }
 
-          Text("New torrents will be saved to this directory")
-            .font(.system(size: 10))
-            .foregroundColor(fgTertiary)
+          CompletionFolderSettings(store: store)
+
+          Rectangle().fill(divider).frame(height: 0.5)
+
+          Toggle("Pause after downloading the selected files", isOn: pauseAfterDownload)
+            .toggleStyle(SwitchToggleStyle())
+            .font(.system(size: 12, weight: Font.Weight.medium))
+          Text("Pauses when the last required piece arrives. Resume to share again.")
+            .font(.system(size: 11))
+            .foregroundColor(transferSecondaryColor(isDark))
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
@@ -152,10 +136,10 @@ component SettingsGeneralTab(isDark: Bool) {
               .frame(width: 24, height: 24)
 
               VStack(alignment: HorizontalAlignment.leading, spacing: 2) {
-                Text("Usage Limit")
+                Text("Speed Limit Percentage")
                   .font(.system(size: 12, weight: Font.Weight.medium))
                   .foregroundColor(fg)
-                Text("Percentage of connection bandwidth allocated to torrents")
+                Text("Applies to the download and upload limits below")
                   .font(.system(size: 10))
                   .foregroundColor(fgTertiary)
               }
@@ -163,6 +147,7 @@ component SettingsGeneralTab(isDark: Bool) {
 
             HStack(spacing: 8) {
               TextField("80", text: bandwidthPercent)
+                .accessibilityLabel("Speed limit percentage")
                 .textFieldStyle(PlainTextFieldStyle())
                 .font(.system(size: 13, weight: Font.Weight.semibold, design: Font.Design.monospaced))
                 .foregroundColor(fg)
@@ -251,6 +236,7 @@ component SettingsGeneralTab(isDark: Bool) {
                   .foregroundColor(fgTertiary)
                 HStack(spacing: 4) {
                   TextField("0", text: maxDownloadRate)
+                    .accessibilityLabel("Download speed limit")
                     .textFieldStyle(PlainTextFieldStyle())
                     .font(.system(size: 12, design: Font.Design.monospaced))
                     .foregroundColor(fg)
@@ -264,12 +250,13 @@ component SettingsGeneralTab(isDark: Bool) {
                       RoundedRectangle(cornerRadius: 5)
                         .stroke(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10), lineWidth: 0.5)
                     )
-                  Picker("", selection: downloadBandwidthUnit) {
+                  Picker("Download speed unit", selection: downloadBandwidthUnit) {
                     Text("KiB/s").tag("KiB")
                     Text("MiB/s").tag("MiB")
                     Text("GiB/s").tag("GiB")
                   }
                   .pickerStyle(MenuPickerStyle())
+                  .labelsHidden()
                   .font(.system(size: 10))
                   .frame(width: 78)
                 }
@@ -297,6 +284,7 @@ component SettingsGeneralTab(isDark: Bool) {
                   .foregroundColor(fgTertiary)
                 HStack(spacing: 4) {
                   TextField("0", text: maxUploadRate)
+                    .accessibilityLabel("Upload speed limit")
                     .textFieldStyle(PlainTextFieldStyle())
                     .font(.system(size: 12, design: Font.Design.monospaced))
                     .foregroundColor(fg)
@@ -310,12 +298,13 @@ component SettingsGeneralTab(isDark: Bool) {
                       RoundedRectangle(cornerRadius: 5)
                         .stroke(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.10), lineWidth: 0.5)
                     )
-                  Picker("", selection: uploadBandwidthUnit) {
+                  Picker("Upload speed unit", selection: uploadBandwidthUnit) {
                     Text("KiB/s").tag("KiB")
                     Text("MiB/s").tag("MiB")
                     Text("GiB/s").tag("GiB")
                   }
                   .pickerStyle(MenuPickerStyle())
+                  .labelsHidden()
                   .font(.system(size: 10))
                   .frame(width: 78)
                 }
@@ -323,15 +312,20 @@ component SettingsGeneralTab(isDark: Bool) {
             }
           }
 
-          Text("Set to 0 for unlimited. The percentage above applies to these limits.")
+          Text("Set a limit to 0 for unlimited speed in that direction.")
             .font(.system(size: 10))
             .foregroundColor(fgTertiary)
             .padding(leading: 2)
+
+          TransferScheduleSettings(store: store)
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
       }
+
+      TorrentDesktopSettings(store: store)
+      RemoteSettingsSection(store: store)
 
       // ── Connection ──
       VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
@@ -347,6 +341,7 @@ component SettingsGeneralTab(isDark: Bool) {
                 .font(.system(size: 10))
                 .foregroundColor(fgTertiary)
               TextField("6881", text: listenPort)
+                .accessibilityLabel("Listen port")
                 .textFieldStyle(PlainTextFieldStyle())
                 .font(.system(size: 12, design: Font.Design.monospaced))
                 .foregroundColor(fg)
@@ -367,6 +362,7 @@ component SettingsGeneralTab(isDark: Bool) {
                 .font(.system(size: 10))
                 .foregroundColor(fgTertiary)
               TextField("50", text: maxPeers)
+                .accessibilityLabel("Maximum peers per torrent")
                 .textFieldStyle(PlainTextFieldStyle())
                 .font(.system(size: 12, design: Font.Design.monospaced))
                 .foregroundColor(fg)
@@ -382,6 +378,11 @@ component SettingsGeneralTab(isDark: Bool) {
                 )
             }
           }
+
+          Text("Saving a new listen port reconnects active transfers automatically.")
+            .font(.system(size: 11))
+            .foregroundColor(transferSecondaryColor(isDark))
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
@@ -393,180 +394,24 @@ component SettingsGeneralTab(isDark: Bool) {
 }
 
 // ─────────────────────────────────────────────────────────
-// Tab 1: Network / Protocols
+// Tab 1: Network / Encryption
 // ─────────────────────────────────────────────────────────
 
 component SettingsNetworkTab(isDark: Bool) {
-  let fg: Color = isDark ? Color(red: 0.96, green: 0.96, blue: 0.97) : Color.primary
-  let fgSecondary: Color = isDark ? Color(red: 0.64, green: 0.64, blue: 0.67) : Color.secondary
   let fgTertiary: Color = isDark ? Color(red: 0.50, green: 0.50, blue: 0.53) : Color.gray
   let sectionLabel: Color = isDark ? Color(red: 0.46, green: 0.46, blue: 0.49) : Color(red: 0.55, green: 0.55, blue: 0.58)
   let cardBg: Color = isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.025)
   let cardBorder: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
-  let divider: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
-  let toggleRowBg: Color = isDark ? Color.white.opacity(0.02) : Color.black.opacity(0.015)
-  let toggleRowBorder: Color = isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.04)
 
   ScrollView {
     VStack(alignment: HorizontalAlignment.leading, spacing: 22) {
 
-      // ── Protocol Matrix ──
-      VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
-        HStack(spacing: 6) {
-          Text("PROTOCOLS")
-            .font(.system(size: 10, weight: Font.Weight.bold))
-            .foregroundColor(sectionLabel)
-            .tracking(0.8)
+      ConnectionSettingsSection(store: store)
 
-          Spacer()
-
-          // Quick status chips
-          HStack(spacing: 4) {
-            ProtocolChip(label: "DHT", enabled: dhtEnabled, isDark: isDark)
-            ProtocolChip(label: "PEX", enabled: pexEnabled, isDark: isDark)
-            ProtocolChip(label: "uTP", enabled: utpEnabled, isDark: isDark)
-          }
-        }
-
-        VStack(spacing: 0) {
-          // DHT row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("DHT")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Distributed hash table for trackerless peer discovery")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: dhtEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-          .background(toggleRowBg)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // PEX row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("PEX")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Peer exchange — share peer lists between connected clients")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: pexEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // LSD row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("LSD")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Local service discovery on your LAN via multicast")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: lsdEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-          .background(toggleRowBg)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // uTP row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("uTP")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Micro Transport Protocol — congestion-friendly UDP transport")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: utpEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // Web Seeds row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("Web Seeds")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Download pieces from HTTP mirrors when available")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: webSeedEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-          .background(toggleRowBg)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // Tracker Scrape row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("Tracker Scrape")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("Query trackers for swarm statistics between announces")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: trackerScrapeEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-
-          Rectangle().fill(divider).frame(height: 0.5)
-
-          // Holepunch row
-          HStack {
-            VStack(alignment: HorizontalAlignment.leading, spacing: 1) {
-              Text("Holepunch")
-                .font(.system(size: 12, weight: Font.Weight.medium))
-                .foregroundColor(fg)
-              Text("NAT traversal via relay peers for firewalled connections")
-                .font(.system(size: 10))
-                .foregroundColor(fgTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: holepunchEnabled)
-              .toggleStyle(SwitchToggleStyle())
-              .labelsHidden()
-          }
-          .padding(vertical: 10, horizontal: 14)
-          .background(toggleRowBg)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
-      }
+      Text("Peer discovery, trackers and transfer options are now in BitTorrent. For read-only DHT (BEP 43), choose Connections → Peers.")
+        .font(.system(size: 11))
+        .foregroundColor(transferSecondaryColor(isDark))
+        .fixedSize(horizontal: false, vertical: true)
 
       // ── Encryption ──
       VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
@@ -598,13 +443,14 @@ component SettingsNetworkTab(isDark: Bool) {
                   )
               )
 
-            Picker("", selection: encryptionMode) {
+            Picker("Encryption mode", selection: encryptionMode) {
               Text("Prefer encrypted").tag("prefer_encrypted")
               Text("Prefer plaintext").tag("prefer_plaintext")
               Text("Require encrypted").tag("require_encrypted")
               Text("Force RC4").tag("force_rc4")
             }
             .pickerStyle(MenuPickerStyle())
+            .labelsHidden()
             .font(.system(size: 12))
             .frame(width: 190, alignment: Alignment.leading)
           }
@@ -637,28 +483,62 @@ component SettingsNetworkTab(isDark: Bool) {
 
 component SettingsNatTab(isDark: Bool) {
   let fg: Color = isDark ? Color(red: 0.96, green: 0.96, blue: 0.97) : Color.primary
-  let fgSecondary: Color = isDark ? Color(red: 0.64, green: 0.64, blue: 0.67) : Color.secondary
-  let fgTertiary: Color = isDark ? Color(red: 0.50, green: 0.50, blue: 0.53) : Color.gray
-  let sectionLabel: Color = isDark ? Color(red: 0.46, green: 0.46, blue: 0.49) : Color(red: 0.55, green: 0.55, blue: 0.58)
+  let fgTertiary = transferSecondaryColor(isDark)
   let cardBg: Color = isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.025)
   let cardBorder: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
   let divider: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
 
-  let isActive: Bool = natProtocol != "Not available" && natProtocol != "Discovering..."
-  let statusColor: Color = natProtocol == "Not available"
-    ? Color(token.color.danger)
-    : natProtocol == "Discovering..."
-      ? Color(token.color.warning)
-      : Color(token.color.success)
+  let detected: Bool = gatewayDetected(natProtocol)
+  let outerDetected: Bool = gatewayDetected(natOuterProtocol)
+  let mapping = store.state.mappingStatus
+  let statusColor = mapping.color(isDark)
 
   ScrollView {
-    VStack(alignment: HorizontalAlignment.leading, spacing: 22) {
+    VStack(alignment: HorizontalAlignment.leading, spacing: 16) {
 
-      // ── Status Hero ──
+      HStack {
+        VStack(alignment: HorizontalAlignment.leading, spacing: 2) {
+          Text("Accept incoming connections")
+            .font(.system(size: 12, weight: Font.Weight.medium))
+            .foregroundColor(fg)
+          Text("Allow new TCP and uTP peers over IPv4 and IPv6. Turning this off keeps existing peers connected and leaves router mappings unchanged.")
+            .font(.system(size: 10))
+            .foregroundColor(fgTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer()
+        Toggle("Accept incoming connections", isOn: incomingPeersEnabled)
+          .toggleStyle(SwitchToggleStyle())
+          .labelsHidden()
+      }
+      .padding(14)
+      .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
+      .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
+
+      HStack {
+        VStack(alignment: HorizontalAlignment.leading, spacing: 2) {
+          Text("Automatic port mapping")
+            .font(.system(size: 12, weight: Font.Weight.medium))
+            .foregroundColor(fg)
+          Text(store.state.mappingPreferenceHint)
+            .font(.system(size: 10))
+            .foregroundColor(fgTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer()
+        Toggle("Automatic port mapping", isOn: portMappingEnabled)
+          .toggleStyle(SwitchToggleStyle())
+          .labelsHidden()
+          .accessibilityHint(store.state.mappingPreferenceHint)
+      }
+      .padding(14)
+      .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
+      .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
+
       VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
-        Text("GATEWAY STATUS")
+        Text("CURRENT STATUS")
           .font(.system(size: 10, weight: Font.Weight.bold))
-          .foregroundColor(sectionLabel)
+          .foregroundColor(fgTertiary)
           .tracking(0.8)
 
         VStack(alignment: HorizontalAlignment.leading, spacing: 14) {
@@ -671,110 +551,101 @@ component SettingsNatTab(isDark: Bool) {
               Circle()
                 .fill(statusColor.opacity(0.20))
                 .frame(width: 30, height: 30)
-              Image(systemName:
-                natProtocol == "Not available"
-                  ? "xmark"
-                  : natProtocol == "Discovering..."
-                    ? "antenna.radiowaves.left.and.right"
-                    : "checkmark"
-              )
+              Image(systemName: mapping.symbol)
                 .font(.system(size: 14, weight: Font.Weight.bold))
                 .foregroundColor(statusColor)
             }
+            .accessibilityHidden(true)
 
             VStack(alignment: HorizontalAlignment.leading, spacing: 4) {
               HStack(spacing: 8) {
-                Text(natProtocol)
+                Text(mapping.label)
                   .font(.system(size: 15, weight: Font.Weight.semibold))
                   .foregroundColor(fg)
 
-                if natPortsForwarded {
-                  NatBadge(text: "FORWARDED", color: Color(token.color.success), isDark: isDark)
-                }
-                if natDoubleNat {
-                  NatBadge(text: "DOUBLE NAT", color: Color(token.color.warning), isDark: isDark)
+                if detected && natDoubleNat {
+                  NatBadge(text: "DOUBLE NAT", color: transferLabelColor("updating", isDark), isDark: isDark)
                 }
               }
 
-              Text(
-                natProtocol == "Not available"
-                  ? "No NAT gateway detected — configure manual port forwarding for incoming connections"
-                  : natProtocol == "Discovering..."
-                    ? "Scanning for NAT gateways on your network..."
-                    : natPortsForwarded
-                      ? "Ports are forwarded automatically — incoming connections will work"
-                      : "Gateway found but port forwarding not yet active"
-              )
+              Text(store.state.mappingNotice)
                 .font(.system(size: 11))
                 .foregroundColor(fgTertiary)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             }
+            Spacer(minLength: 0)
           }
 
-          if isActive {
+          if detected {
             Rectangle().fill(divider).frame(height: 0.5)
 
-            // Network details grid
+            // These are the current router's grants, including partial results.
             VStack(alignment: HorizontalAlignment.leading, spacing: 5) {
+              if natTcpMapping != "" || natUdpMapping != "" {
+                Text("Local port → router port")
+                  .font(.system(size: 11, weight: Font.Weight.medium))
+                  .foregroundColor(fg)
+                  .padding(bottom: 2)
+              }
+              if natTcpMapping != "" {
+                SettingsInfoRow(label: "TCP", value: natTcpMapping, isDark: isDark)
+              }
+              if natUdpMapping != "" {
+                SettingsInfoRow(label: "UDP", value: natUdpMapping, isDark: isDark)
+              }
+              SettingsInfoRow(label: "Mappings", value: String(natActiveMappings) + " active on this router", isDark: isDark)
+              if natActiveMappings > 0 {
+                Text("Incoming connections haven’t been tested.")
+                  .font(.system(size: 10))
+                  .foregroundColor(fgTertiary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+
+            Rectangle().fill(divider).frame(height: 0.5)
+
+            VStack(alignment: HorizontalAlignment.leading, spacing: 5) {
+              SettingsInfoRow(label: "Protocol", value: natProtocol, isDark: isDark)
+              if natGatewayIp != "" {
+                SettingsInfoRow(label: "Gateway", value: natGatewayIp, isDark: isDark)
+              }
+              if natLocalIp != "" {
+                SettingsInfoRow(label: "Local IP", value: natLocalIp, isDark: isDark)
+              }
               if natExternalIp != "" {
                 SettingsInfoRow(label: "External IP", value: natExternalIp, isDark: isDark)
               }
+            }
+          }
+
+          if (mapping == .discovering || mapping == .unavailable) && natGatewayIp != "" {
+            Rectangle().fill(divider).frame(height: 0.5)
+            VStack(alignment: HorizontalAlignment.leading, spacing: 5) {
               SettingsInfoRow(label: "Gateway", value: natGatewayIp, isDark: isDark)
-              SettingsInfoRow(label: "Local IP", value: natLocalIp, isDark: isDark)
-              SettingsInfoRow(label: "Protocol", value: natProtocol, isDark: isDark)
-              if natActiveMappings > 0 {
-                SettingsInfoRow(
-                  label: "Mappings",
-                  value: natActiveMappings == 1 ? "1 active" : String(natActiveMappings) + " active",
-                  isDark: isDark
-                )
+              if natLocalIp != "" {
+                SettingsInfoRow(label: "Local IP", value: natLocalIp, isDark: isDark)
               }
             }
           }
 
-          // Double NAT outer layer
-          if natDoubleNat && isActive {
+          if natDoubleNat && detected {
             Rectangle().fill(divider).frame(height: 0.5)
 
-            HStack(spacing: 10) {
-              Image(systemName:
-                natOuterProtocol != "" && natOuterProtocol != "Not available"
-                  ? "checkmark.circle.fill"
-                  : "exclamationmark.triangle.fill"
-              )
-                .font(.system(size: 12))
-                .foregroundColor(
-                  natOuterProtocol != "" && natOuterProtocol != "Not available"
-                    ? Color(token.color.success)
-                    : Color(token.color.warning)
-                )
-
-              VStack(alignment: HorizontalAlignment.leading, spacing: 2) {
-                Text("Outer NAT Layer")
-                  .font(.system(size: 12, weight: Font.Weight.medium))
-                  .foregroundColor(fg)
-
-                if natOuterProtocol != "" && natOuterProtocol != "Not available" {
-                  HStack(spacing: 8) {
-                    Text(natOuterProtocol)
-                      .font(.system(size: 11))
-                      .foregroundColor(fgSecondary)
-                    if natOuterGatewayIp != "" {
-                      Text(natOuterGatewayIp)
-                        .font(.system(size: 10, design: Font.Design.monospaced))
-                        .foregroundColor(fgTertiary)
-                    }
-                  }
-                  Text("Both NAT layers forwarded automatically")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(token.color.success).opacity(0.8))
-                } else {
-                  Text("Outer gateway unreachable — incoming connections from outside your network may fail")
-                    .font(.system(size: 10))
-                    .foregroundColor(Color(token.color.warning).opacity(0.8))
-                    .fixedSize(horizontal: false, vertical: true)
-                }
+            VStack(alignment: HorizontalAlignment.leading, spacing: 5) {
+              Text("Outer router")
+                .font(.system(size: 11, weight: Font.Weight.medium))
+                .foregroundColor(fg)
+              if outerDetected {
+                SettingsInfoRow(label: "Protocol", value: natOuterProtocol, isDark: isDark)
               }
+              if natOuterGatewayIp != "" {
+                SettingsInfoRow(label: "Gateway", value: natOuterGatewayIp, isDark: isDark)
+              }
+              Text(outerDetected ? "Incoming connections may require mappings on both routers." : "Couldn’t detect a compatible outer router. Check port forwarding on both routers.")
+                .font(.system(size: 11))
+                .foregroundColor(fgTertiary)
+                .fixedSize(horizontal: false, vertical: true)
             }
           }
         }
@@ -783,21 +654,54 @@ component SettingsNatTab(isDark: Bool) {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
       }
 
+      VStack(alignment: HorizontalAlignment.leading, spacing: 10) {
+        HStack(spacing: 12) {
+          VStack(alignment: HorizontalAlignment.leading, spacing: 3) {
+            Text("Router check")
+              .font(.system(size: 12, weight: Font.Weight.medium))
+              .foregroundColor(fg)
+            Text("List mappings reported by your router over UPnP. This check is read-only.")
+              .font(.system(size: 10))
+              .foregroundColor(fgTertiary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          Spacer()
+          Button(action: CheckRouter) {
+            Text("Check router")
+          }
+          .disabled(routerCheck == "Checking…")
+        }
+        if routerCheck != "" {
+          Text(routerCheck)
+            .font(.system(size: 11))
+            .foregroundColor(fg)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+          if routerMappings != "" {
+            RouterMappings(payload: routerMappings)
+              .equatable()
+          }
+        }
+      }
+      .padding(14)
+      .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
+      .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.5))
+
       // ── How NAT Works ──
-      if !isActive {
+      if !detected {
         VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
           Text("WHAT IS NAT?")
             .font(.system(size: 10, weight: Font.Weight.bold))
-            .foregroundColor(sectionLabel)
+            .foregroundColor(fgTertiary)
             .tracking(0.8)
 
           VStack(alignment: HorizontalAlignment.leading, spacing: 10) {
-            Text("NAT (Network Address Translation) allows your router to share one public IP among multiple devices. For BitTorrent, incoming connections require port forwarding so peers can reach you directly.")
+            Text("Network Address Translation lets devices share a public IP address. Port forwarding helps peers connect to your client through the router.")
               .font(.system(size: 11))
               .foregroundColor(fgTertiary)
               .fixedSize(horizontal: false, vertical: true)
 
-            Text("CPS Torrent tries UPnP IGD, NAT-PMP, and PCP automatically. If none work, you may need to configure port forwarding manually in your router.")
+            Text("When automatic port mapping is enabled, CPS Torrent tries PCP, NAT-PMP, then UPnP IGD. You can also forward the listen port manually on your router.")
               .font(.system(size: 11))
               .foregroundColor(fgTertiary)
               .fixedSize(horizontal: false, vertical: true)
@@ -824,12 +728,7 @@ component SettingsSheet(isDark: Bool) {
   let dividerColor: Color = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
 
   // NAT status color for tab badge
-  let natOk: Bool = natProtocol != "Not available" && natProtocol != "Discovering..."
-  let natColor: Color = natProtocol == "Not available"
-    ? Color(token.color.danger)
-    : natProtocol == "Discovering..."
-      ? Color(token.color.warning)
-      : Color(token.color.success)
+  let natColor = store.state.mappingStatus.color(isDark)
 
   VStack(spacing: 0) {
     // ── Header ──
@@ -861,12 +760,13 @@ component SettingsSheet(isDark: Bool) {
           )
       }
       .buttonStyle(BorderlessButtonStyle())
+      .accessibilityLabel("Close settings without saving")
     }
     .padding(vertical: 16, horizontal: 22)
 
     // ── Tab bar ──
     HStack(spacing: 0) {
-      Picker("", selection: settingsTab) {
+      Picker("Settings category", selection: settingsTab) {
         Text("General").tag(0)
         Text("Network").tag(1)
         HStack(spacing: 4) {
@@ -875,9 +775,11 @@ component SettingsSheet(isDark: Bool) {
             .fill(natColor)
             .frame(width: 6, height: 6)
         }.tag(2)
+        Text("BitTorrent").tag(3)
       }
       .pickerStyle(SegmentedPickerStyle())
-      .frame(maxWidth: 320)
+      .labelsHidden()
+      .frame(maxWidth: 420)
 
       Spacer()
     }
@@ -889,18 +791,32 @@ component SettingsSheet(isDark: Bool) {
     // ── Tab content ──
     if settingsTab == 0 {
       SettingsGeneralTab(isDark: isDark)
+        .disabled(settingsError == "Checking download folders…")
     }
     if settingsTab == 1 {
       SettingsNetworkTab(isDark: isDark)
+        .disabled(settingsError == "Checking download folders…")
     }
     if settingsTab == 2 {
       SettingsNatTab(isDark: isDark)
+        .disabled(settingsError == "Checking download folders…")
+    }
+
+    if settingsTab == 3 {
+      ProtocolSettings(store: store)
+        .disabled(settingsError == "Checking download folders…")
     }
 
     // ── Footer ──
     Rectangle().fill(dividerColor).frame(height: 0.5)
 
     HStack(spacing: 10) {
+      if settingsError.count > 0 {
+        Text(settingsError)
+          .font(.system(size: 11))
+          .foregroundColor(settingsError == "Checking download folders…" ? fgSecondary : Color(token.color.danger))
+          .fixedSize(horizontal: false, vertical: true)
+      }
       Spacer()
 
       Button(action: HideSettings) {
@@ -931,6 +847,7 @@ component SettingsSheet(isDark: Bool) {
           )
       }
       .buttonStyle(BorderlessButtonStyle())
+      .disabled(settingsError == "Checking download folders…")
       .keyboardShortcut(KeyEquivalent.return, modifiers: EventModifiers.command)
     }
     .padding(vertical: 12, horizontal: 22)

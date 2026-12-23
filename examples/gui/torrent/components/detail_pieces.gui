@@ -1,11 +1,51 @@
 component DetailPieces(isDark: Bool) {
-  let fgTertiary = isDark ? Color(red: 0.54, green: 0.54, blue: 0.57) : Color.gray
-  let torrent = torrents.first(where: { $0.id == selectedTorrentId })
+  let fgTertiary = transferSecondaryColor(isDark)
+  let selectedID = selectedTorrentId
+  let torrent = torrents.first(where: { $0.id == selectedID })
 
   VStack(spacing: 0) {
     if let torrent = torrent {
-      PieceMapView(data: pieceMapData, pieceCount: torrent.pieceCount, isDark: isDark)
+      if let summary = torrent.optimisticSummary {
+        HStack(spacing: 6) {
+          RoundedRectangle(cornerRadius: 2)
+            .fill(torrent.recentChecks.isEmpty && torrent.optimisticPending == 0 ? PiecePalette.optimistic : PiecePalette.pending)
+            .frame(width: 8, height: 8)
+            .accessibilityHidden(true)
+          Text(summary)
+            .font(.system(size: 11, weight: Font.Weight.medium))
+            .foregroundColor(fgTertiary)
+            // A split view probes the minimum at near-zero width. An
+            // unbounded label here can demand one line per character.
+            .lineLimit(3)
+        }
+        .frame(maxWidth: .infinity, alignment: Alignment.leading)
+        .padding(vertical: 8, horizontal: 20)
+        .help(summary + "\n" + torrent.optimisticHelp)
+        .accessibilityElement(children: AccessibilityChildBehavior.combine)
+        .accessibilityHint(torrent.optimisticHelp)
+      }
+      if pieceMapData.isEmpty {
+        VStack(spacing: 10) {
+          Spacer()
+          Text(torrent.pieceMapNotice)
+            .font(.system(size: 14, weight: Font.Weight.medium))
+          if torrent.pieceCount > 0 {
+            Text(String(torrent.verifiedPieces) + " of " + String(torrent.pieceCount) + " pieces verified")
+              .foregroundColor(fgTertiary)
+          }
+          if !torrent.canPause || torrent.awaitingMetadata {
+            Text(torrent.pieceMapHint)
+              .font(.system(size: 12))
+              .foregroundColor(fgTertiary)
+          }
+          Spacer()
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        PieceMapView(data: pieceMapData, pieceCount: torrent.pieceCount, isDark: isDark, recentChecks: torrent.recentChecks, availability: pieceAvailability, requests: pieceRequests, pieceLength: torrent.pieceLength, totalSize: torrent.totalSize, files: files, transferID: torrent.id, torrentFormat: torrent.torrentFormat, layout: pieceLayout, store: store)
+          .equatable()
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
     } else {
       VStack(spacing: 16) {
         Spacer()

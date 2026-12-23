@@ -1,14 +1,16 @@
 component StatusBar(isDark: Bool) {
   let barBg = isDark ? Color(red: 0.10, green: 0.10, blue: 0.12) : Color(red: 0.94, green: 0.94, blue: 0.95)
   let dividerColor = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
-  let fgTertiary = isDark ? Color(red: 0.54, green: 0.54, blue: 0.57) : Color.gray
+  let fgTertiary = transferSecondaryColor(isDark)
   let disconnectedDot = isDark ? Color(red: 0.49, green: 0.49, blue: 0.52) : Color(red: 0.72, green: 0.72, blue: 0.74)
-  let selected = torrents.first(where: { $0.id == selectedTorrentId })
+  let mapping = store.state.mappingStatus
+  let selectedID = selectedTorrentId
+  let selected = torrents.first(where: { $0.id == selectedID })
 
   VStack(spacing: 0) {
     Rectangle().fill(dividerColor).frame(height: 1)
 
-    HStack(spacing: 14) {
+    HStack(spacing: 10) {
       // Download rate
       HStack(spacing: 4) {
         Image(systemName: "arrow.down")
@@ -18,6 +20,8 @@ component StatusBar(isDark: Bool) {
           .font(.system(size: 10, design: Font.Design.monospaced))
           .foregroundColor(statusDownRate > 0 ? (isDark ? Color(red: 0.76, green: 0.76, blue: 0.78) : Color.black.opacity(0.65)) : fgTertiary)
       }
+      .fixedSize()
+      .help("Total download speed")
 
       // Upload rate
       HStack(spacing: 4) {
@@ -28,6 +32,10 @@ component StatusBar(isDark: Bool) {
           .font(.system(size: 10, design: Font.Design.monospaced))
           .foregroundColor(statusUpRate > 0 ? (isDark ? Color(red: 0.76, green: 0.76, blue: 0.78) : Color.black.opacity(0.65)) : fgTertiary)
       }
+      .fixedSize()
+      .help("Total upload speed")
+
+      TorrentDrivesButton(store: store)
 
       // Thin divider
       Rectangle()
@@ -39,25 +47,36 @@ component StatusBar(isDark: Bool) {
         Circle()
           .fill(statusDhtNodes > 0 ? Color(token.color.success) : disconnectedDot)
           .frame(width: 5, height: 5)
-        Text("DHT \(statusDhtNodes)")
+        Text("DHT nodes \(statusDhtNodes)")
           .font(.system(size: 10))
           .foregroundColor(fgTertiary)
       }
+      .fixedSize()
+      .help("Routing nodes shared by all torrents. See Peers → History for this torrent’s DHT connections.")
 
       if let torrent = selected {
-        HStack(spacing: 6) {
-          Text("PEX")
-            .font(.system(size: 9, weight: Font.Weight.semibold))
-            .foregroundColor(torrent.protocolPexEnabled ? Color(token.color.success) : disconnectedDot)
-          Text("LSD")
-            .font(.system(size: 9, weight: Font.Weight.semibold))
-            .foregroundColor(torrent.protocolLsdEnabled ? Color(token.color.success) : disconnectedDot)
-          Text("uTP")
-            .font(.system(size: 9, weight: Font.Weight.semibold))
-            .foregroundColor(torrent.protocolUtpEnabled ? Color(token.color.success) : disconnectedDot)
-          Text("HP")
-            .font(.system(size: 9, weight: Font.Weight.semibold))
-            .foregroundColor(torrent.protocolHolepunchEnabled ? Color(token.color.success) : disconnectedDot)
+        if torrent.showsProtocolFlags {
+          HStack(spacing: 5) {
+            if torrent.protocolPexEnabled {
+              Text("PEX").help("Peer exchange enabled for this torrent")
+            }
+            if torrent.showsLsdFlag {
+              Text(torrent.lsdBadge)
+                .foregroundColor(torrent.lsdBadgeColor(isDark))
+                .help(torrent.lsdHelp)
+                .accessibilityLabel("Local service discovery")
+                .accessibilityValue(torrent.lsdHelp)
+            }
+            if torrent.protocolUtpEnabled {
+              Text("uTP").help("uTP enabled for this torrent")
+            }
+            if torrent.protocolHolepunchEnabled {
+              Text("HP").help("Holepunch enabled for this torrent")
+            }
+          }
+          .font(.system(size: 9, weight: Font.Weight.semibold))
+          .foregroundColor(isDark ? Color(token.color.success) : Color(red: 0.06, green: 0.42, blue: 0.20))
+          .fixedSize()
         }
       }
 
@@ -68,53 +87,29 @@ component StatusBar(isDark: Bool) {
 
       // NAT status
       HStack(spacing: 4) {
-        Image(systemName:
-          natProtocol == "Not available"
-            ? "network.slash"
-            : natProtocol == "Discovering..."
-              ? "network"
-              : natDoubleNat
-                ? "network.badge.shield.half.filled"
-                : "network"
-        )
-          .font(.system(size: 9))
-          .foregroundColor(
-            natProtocol == "Not available"
-              ? disconnectedDot
-              : natProtocol == "Discovering..."
-                ? fgTertiary
-                : natPortsForwarded
-                  ? (natDoubleNat ? Color(token.color.warning) : Color(token.color.success))
-                  : disconnectedDot
-          )
+        Image(systemName: mapping.symbol)
+          .font(.system(size: 9, weight: Font.Weight.semibold))
+          .foregroundColor(mapping.color(isDark))
 
-        Text(
-          natProtocol == "Not available"
-            ? "No NAT"
-            : natProtocol == "Discovering..."
-              ? "NAT..."
-              : natDoubleNat
-                ? "2×NAT"
-                : natProtocol
-        )
+        Text(store.state.mappingLabel)
           .font(.system(size: 10))
           .foregroundColor(fgTertiary)
+          .fixedSize()
 
-        if natExternalIp != "" {
+        if statusText == "" && gatewayDetected(natProtocol) && natExternalIp != "" {
           Text(natExternalIp)
             .font(.system(size: 9, design: Font.Design.monospaced))
             .foregroundColor(fgTertiary)
+            .lineLimit(1)
+            .truncationMode(Text.TruncationMode.middle)
+            .frame(maxWidth: 100, alignment: Alignment.leading)
+            .help(natExternalIp)
         }
       }
-      .help(
-        natProtocol == "Not available"
-          ? "NAT: Not detected — incoming connections may not work"
-          : natProtocol == "Discovering..."
-            ? "NAT: Discovering gateway..."
-            : natDoubleNat
-              ? "NAT: " + natProtocol + " (Double NAT" + (natOuterProtocol != "" && natOuterProtocol != "Not available" ? " — both layers forwarded" : " — outer unreachable") + ")"
-              : "NAT: " + natProtocol + (natPortsForwarded ? " — ports forwarded" : "")
-      )
+      .help(store.state.mappingHelp)
+      .accessibilityElement(children: AccessibilityChildBehavior.ignore)
+      .accessibilityLabel("Automatic port mapping")
+      .accessibilityValue(store.state.mappingHelp)
 
       Spacer()
 
@@ -124,12 +119,14 @@ component StatusBar(isDark: Bool) {
           .font(.system(size: 10))
           .foregroundColor(fgTertiary)
           .lineLimit(1)
+          .help(statusText)
       }
 
       // Torrent count
       Text("\(torrents.count) torrent\(torrents.count == 1 ? "" : "s")")
         .font(.system(size: 10))
         .foregroundColor(fgTertiary)
+        .fixedSize()
     }
     .padding(horizontal: 14, vertical: 6)
     .frame(maxWidth: Double.infinity, alignment: Alignment.leading)

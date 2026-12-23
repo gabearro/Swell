@@ -12,6 +12,15 @@ app CpsTorrent {
   }
 
   tokens {
+    // Older GUI compilers accept custom tokens but reject new window fields.
+    scene.singleWindow = true
+    // Read-only panes observe the state fields they render. Binding editors
+    // and services keep the complete published state.
+    scene.observeFields = "Toolbar,TorrentSidebar,StatusBar,TorrentDetail,DetailOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
+    scene.keepAlivePreference = "TorrentMenuBar"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings"
+    bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
+
     color.accent = "#0A84FF"
     color.success = "#30D158"
     color.warning = "#FFD60A"
@@ -43,6 +52,8 @@ app CpsTorrent {
     name: String,
     infoHash: String,
     state: String,
+    locationPhase: String,
+    locationProgress: Double,
     progress: Double,
     downloadRate: Double,
     uploadRate: Double,
@@ -58,6 +69,11 @@ app CpsTorrent {
     ratio: Double,
     pieceCount: Int,
     verifiedPieces: Int,
+    checkedPieces: Int,
+    piecesToCheck: Int,
+    openingSource: Bool,
+    metadataPieces: Int,
+    metadataReceived: Int,
     trackerCount: Int,
     protocolPrivate: Bool,
     protocolDhtEnabled: Bool,
@@ -73,6 +89,7 @@ app CpsTorrent {
     protocolLsdAnnounces: Int,
     protocolLsdPeers: Int,
     protocolLsdLastError: String,
+    protocolLsdRestriction: String,
     protocolWebSeedBytes: Double,
     protocolWebSeedFailures: Int,
     protocolWebSeedActiveUrl: String,
@@ -81,7 +98,35 @@ app CpsTorrent {
     protocolHolepunchLastError: String,
     pctVerified: Double,
     pctOptimistic: Double,
-    pctPartial: Double
+    pctPartial: Double,
+    wantedProgress: Double,
+    wantedBytes: Double,
+    wantedRemaining: Double,
+    downloadDir: String,
+    optimisticAccepted: Int,
+    optimisticConfirmed: Int,
+    optimisticRejected: Int,
+    optimisticPending: Int,
+    pieceStrip: String,
+    recentChecks: String,
+    pieceLength: Int,
+    queuePosition: Int,
+    queuePriority: String,
+    tags: String,
+    trackerHosts: String,
+    downloadLimit: Int,
+    uploadLimit: Int,
+    seedRatio: Double,
+    seedMinutes: Int,
+    seededMinutes: Int,
+    seedGoalMet: Bool,
+    driveId: String,
+    allocatedBytes: Double,
+    lastActivity: String,
+    torrentFormat: String,
+    seedSource: String,
+    spacePending: Bool,
+    protocolHolepunchActive: Int
   }
 
   model TorrentFile {
@@ -89,7 +134,8 @@ app CpsTorrent {
     path: String,
     size: Double,
     progress: Double,
-    priority: String
+    priority: String,
+    padLength: Double
   }
 
   model PeerInfo {
@@ -101,7 +147,9 @@ app CpsTorrent {
     flags: String,
     flagsTooltip: String,
     source: String,
-    transport: String
+    transport: String,
+    connectionID: String,
+    inbound: Bool
   }
 
   model TrackerInfo {
@@ -114,7 +162,8 @@ app CpsTorrent {
     nextAnnounce: String,
     lastScrape: String,
     nextScrape: String,
-    errorText: String
+    errorText: String,
+    source: String
   }
 
   state {
@@ -171,6 +220,64 @@ app CpsTorrent {
     natOuterGatewayIp: String = ""
     natPortsForwarded: Bool = false
     natActiveMappings: Int = 0
+    addError: String = ""
+    settingsError: String = ""
+    portMappingEnabled: Bool = true
+    sidebarVisible: Bool = true
+    addDownloadDir: String = ""
+    addPaused: Bool = false
+    pauseAfterDownload: Bool = false
+    natDetail: String = ""
+    natTcpMapping: String = ""
+    natUdpMapping: String = ""
+    routerCheck: String = ""
+    locationPath: String = ""
+    locationMove: Bool = true
+    pieceAvailability: String = ""
+    pieceRequests: String = ""
+    transferActivity: String = ""
+    libraryIds: String = ""
+    libraryOperation: String = ""
+    libraryValue: String = ""
+    addFilePriorities: String = ""
+    addPreviewSource: String = ""
+    addPreviewJSON: String = ""
+    addPreviewError: String = ""
+    maxConcurrent: String = "0"
+    scheduleRules: String = ""
+    activeSchedule: String = ""
+    previewRequest: String = ""
+    previewResult: String = ""
+    importSources: String = ""
+    importFolder: String = ""
+    importPolicy: String = ""
+    importResult: String = ""
+    importSavedRevision: Int = 0
+    sourceCacheKeys: String = ""
+    addSeedSource: String = ""
+    checkedImports: String = ""
+    pieceLayout: String = ""
+    incompleteDir: String = ""
+    completedDir: String = ""
+    connectionRequest: String = ""
+    connectionReplies: String = ""
+    trackerExchangeReport: String = ""
+    superSeedingDefault: Bool = false
+    shareModeDefault: Bool = false
+    shareTargetDefault: String = "3"
+    trackerExchangeDefault: Bool = false
+    magnetPeersEnabled: Bool = true
+    httpSeedsEnabled: Bool = true
+    urlSeedsEnabled: Bool = true
+    trackerIpHintsEnabled: Bool = true
+    trackerUrlDataEnabled: Bool = true
+    dhtScrapeEnabled: Bool = true
+    dhtItemsEnabled: Bool = true
+    dhtSampleRepliesEnabled: Bool = true
+    optimisticVerificationEnabled: Bool = true
+    blockRacingEnabled: Bool = true
+    incomingPeersEnabled: Bool = true
+    routerMappings: String = ""
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -188,8 +295,8 @@ app CpsTorrent {
   action SetDetailTab(tab: Int) owner both
   action ShowAddTorrent owner swift
   action HideAddTorrent owner swift
-  action ShowSettings owner swift
-  action HideSettings owner swift
+  action ShowSettings owner both
+  action HideSettings owner both
   action ShowRemoveConfirm(torrentId: Int) owner both
   action HideRemoveConfirm owner swift
   action ConfirmRemove owner both
@@ -204,12 +311,29 @@ app CpsTorrent {
   action MagnetLinkChanged owner both
   action ToggleRemoveFiles owner both
   action CopyMagnetLink(torrentId: Int) owner both
-  action OpenInFinder(torrentId: Int) owner nim
+  action OpenInFinder(torrentId: Int) owner both
   action RecheckTorrent(torrentId: Int) owner both
   action DropTorrentFile(path: String) owner both
   action AppShutdown owner nim
+  action ToggleSidebar owner swift
+  action SetAllFilePriorities(priority: String) owner both
+  action DownloadOnlyFile(index: Int) owner both
+  action CheckRouter owner nim
+  action ChangeTorrentLocation(torrentId: Int, path: String, moveData: Bool) owner both
+  action LibraryCommand(ids: String, operation: String, value: String) owner both
+  action PreviewTorrent owner nim
+  action CancelPreview owner nim
+  action ReadPreview(request: String) owner nim
+  action ImportTransfers(sources: String, folder: String, policy: String) owner both
+  action ValidateImports(sources: String, token: String) owner both
+  action DropTorrents(sources: String) owner both
+  action ReadPieceLayout owner nim
+  action ConnectionCommand(request: String) owner nim
 
   reducer {
+    on ToggleSidebar {
+      set sidebarVisible = !sidebarVisible
+    }
     on StartPoll {
       set pollActive = true
       emit timer.once(id: "poll_init", ms: 0, action: Poll)
@@ -217,12 +341,36 @@ app CpsTorrent {
     }
     on SelectTorrent(torrentId) {
       set selectedTorrentId = torrentId
-      set detailTab = 0
+    }
+    on LibraryCommand(ids, operation, value) {
+      set libraryIds = ids
+      set libraryOperation = operation
+      set libraryValue = value
+    }
+    on ImportTransfers(sources, folder, policy) {
+      set importSources = sources
+      set importFolder = folder
+      set importPolicy = policy
+    }
+    on ValidateImports(sources, token) {
+      set importSources = sources
+      set importPolicy = token
+    }
+    on DropTorrents(sources) {
+      set importSources = sources
     }
     on SetDetailTab(tab) {
       set detailTab = tab
     }
     on ShowAddTorrent {
+      set addFilePriorities = ""
+      set addPreviewSource = ""
+      set addPreviewJSON = ""
+      set addPreviewError = ""
+      set addError = ""
+      set addDownloadDir = downloadDir
+      set addPaused = false
+      set addSeedSource = ""
       set showAddTorrent = true
       set addMagnetLink = ""
       set addTorrentPath = ""
@@ -231,6 +379,7 @@ app CpsTorrent {
       set showAddTorrent = false
     }
     on ShowSettings {
+      set settingsError = ""
       set showSettings = true
     }
     on HideSettings {
@@ -269,13 +418,28 @@ app CpsTorrent {
       set dhtEnabled = enabled
     }
     on TorrentFileSelected(path) {
+      set addFilePriorities = ""
+      set addPreviewSource = ""
+      set addPreviewJSON = ""
+      set addPreviewError = ""
+      set addMagnetLink = ""
+      set addError = ""
       set addTorrentPath = path
     }
     on SetFilePriority(index, priority) {
       set actionTorrentId = index
       set actionPriority = priority
     }
+    on SetAllFilePriorities(priority) {
+      set actionPriority = priority
+    }
+    on DownloadOnlyFile(index) {
+      set actionTorrentId = index
+    }
     on CopyMagnetLink(torrentId) {
+      set actionTorrentId = torrentId
+    }
+    on OpenInFinder(torrentId) {
       set actionTorrentId = torrentId
     }
     on RecheckTorrent(torrentId) {
@@ -284,13 +448,44 @@ app CpsTorrent {
     on DropTorrentFile(path) {
       set addTorrentPath = path
     }
+    on ChangeTorrentLocation(torrentId, path, moveData) {
+      set actionTorrentId = torrentId
+      set locationPath = path
+      set locationMove = moveData
+    }
   }
 
+  escape swiftFile "swift/TorrentLibrary.swift"
+  escape swiftFile "swift/TorrentFiles.swift"
+  escape swiftFile "swift/TorrentPeers.swift"
+  escape swiftFile "swift/RouterMappings.swift"
+  escape swiftFile "swift/TrackerExchange.swift"
+  escape swiftFile "swift/ConnectionCommands.swift"
+  escape swiftFile "swift/ConnectionPanels.swift"
+  escape swiftFile "swift/PeerInspector.swift"
   escape swiftFile "swift/PieceMapView.swift"
   escape swiftFile "swift/TorrentProgressBar.swift"
   escape swiftFile "swift/TorrentFilePickerButton.swift"
+  escape swiftFile "swift/DownloadFolderPicker.swift"
   escape swiftFile "swift/RateFormatter.swift"
   escape swiftFile "swift/TorrentDropModifier.swift"
+  escape swiftFile "swift/LibraryQueue.swift"
+  escape swiftFile "swift/LibraryGroups.swift"
+  escape swiftFile "swift/TorrentComposer.swift"
+  escape swiftFile "swift/TorrentCreation.swift"
+  escape swiftFile "swift/TransferActivity.swift"
+  escape swiftFile "swift/TorrentDrives.swift"
+  escape swiftFile "swift/TorrentSchedule.swift"
+  escape swiftFile "swift/ConnectionSettings.swift"
+  escape swiftFile "swift/ProtocolSettings.swift"
+  escape swiftFile "swift/TorrentPlayback.swift"
+  escape swiftFile "swift/TorrentSources.swift"
+  escape swiftFile "swift/TorrentSearch.swift"
+  escape swiftFile "swift/DhtSearch.swift"
+  escape swiftFile "swift/TorrentDesktop.swift"
+  escape swiftFile "swift/RemoteControl.swift"
+  escape swiftFile "swift/RemoteHTTP.swift"
+  escape swiftFile "swift/RemoteWeb.swift"
 
   bridge {
     nimEntry: "bridge.nim"

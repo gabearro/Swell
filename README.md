@@ -1,34 +1,50 @@
 # CPS Torrent
 
 A native macOS BitTorrent client built with `cps-bittorrent` and the CPS
-SwiftUI generator. The SwiftUI side owns the presentation; a long-running Nim
-bridge owns torrent sessions, peer traffic, storage, discovery, and state
-snapshots.
+SwiftUI generator. SwiftUI presents the library. A long-running Nim bridge
+manages sessions, peer traffic, storage, discovery and progress updates.
 
 This repository is the application layer. The reusable protocol implementation
 lives in [cps-bittorrent](https://github.com/gabearro/cps-bittorrent).
 
 ## Features
 
-- Add torrent files and magnet links
+- Add, review or create v1, v2 and hybrid torrents, including BTIH and BTMH magnet links
+- Check HTTPS feeds and watched folders for new transfers
+- Search local torrent files, the library, feeds and a chosen HTTPS provider
+- Choose a destination per transfer, move existing data, or locate files moved in Finder
+- Optionally separate incomplete files and move verified selections on completion
+- Preview the file list and selected size before downloading
+- Search by name, info hash or tag, with saved groups, status filters and queue ordering
+- Pause, resume, move, tag or prioritize a selection of transfers
+- Set active download slots, individual speed limits, seeding goals and scheduled limits
+- Optional automatic pause when the last selected piece downloads
 - Download, pause, resume, remove, and recheck torrents
-- Per-file selection and priority
-- Live peer, tracker, piece, transfer-rate, ETA, and ratio views
+- File search, bulk selection, per-file progress, and saved Sequential, High, Normal and Skip priorities
+- Inspect traffic and disk graphs, event history, individual pieces, peer availability and active requests
+- Preview verified media while downloading, with priority for the current playback position
+- Optional menu bar controls, notifications, drive monitoring and automatic reconnection
 - TCP and uTP peers
 - DHT, PEX, LSD, web seeds, tracker scrape, and hole punching
 - Encrypted peer traffic controls
-- Global and per-session bandwidth settings
-- NAT traversal status
-- Drag-and-drop torrent handling and native file picker
+- Network interface selection, SOCKS5 and HTTP CONNECT, and local peer blocklists
+- Inspect peer queues and connection history, edit tracker tiers and request an announce
+- Opt-in [browser controls and local API](REMOTE_CONTROL.md)
+- Shared upload and download limits, bandwidth presets and a per-torrent peer limit
+- Read-only router checks and separate TCP and UDP port mapping status
+- Native file picker and Show in Finder
 - Session persistence under Application Support
 - Typed binary Nim/Swift bridge with latency coverage
 
 ## Requirements
 
-- macOS with Xcode
-- Nim 2.0 or newer
-- The runtime must use `--mm:atomicArc`; the repository's `nim.cfg` already
-  supplies the required settings
+- macOS 14 or newer and Swift 6 from the Command Line Tools or Xcode
+- Nim 2.0 or newer and Nimble
+- OpenSSL 3. The default configuration uses Homebrew at
+  `/opt/homebrew/opt/openssl@3` on Apple silicon.
+
+Keep the `nim.cfg` defaults `--mm:atomicArc`, `--threads:on` and `-d:useMalloc`.
+The GUI and its workers exchange managed payloads that can outlive a thread.
 
 ## Install dependencies
 
@@ -38,68 +54,671 @@ cd cps-torrent-app
 nimble install -d -y
 ```
 
-The project can also be installed as a versioned Nimble dependency:
+For this build, keep matching checkouts of `cps-runtime`, `cps-tls`,
+`cps-bittorrent` and `cps-native-gui` beside `cps-torrent-app`. The app uses
+these sources when present. Nimble provides the fallback dependencies.
+Use the local 2.0.2 runtime and TLS sources. HTTPS trackers and seeds require
+the TLS client's `verifyPeer` option. With an older dependency the engine
+rejects HTTPS before dialing and reports how to upgrade. The GUI
+generator must support multiple `bridge.messages` routes for verified playback
+and transient connection commands. The published
+1.0 packages predate these additions. The build and test scripts prefer the
+adjacent generator sources. Set `GUI_CLI` to use a matching prebuilt compiler.
+
+## Build and run
+
+The local build script generates fresh Swift sources, compiles the Nim
+bridge, and signs the bundle with an ad hoc identity for this Mac.
 
 ```sh
-nimble install https://github.com/gabearro/cps-torrent-app@#v1.0.0
+scripts/build_macos.sh
+open out/CpsTorrent.app
 ```
 
-## Run the application
+If you already have a developer certificate, set `CPS_SIGN_IDENTITY` to its
+code signing identity when running the script. It signs the Nim bridge and
+the application with the same identity. Ad hoc builds can appear as new
+versions to a network monitor after each rebuild.
+Set `CPS_TORRENT_OUTPUT_DIR` to stage the app in a directory of your choice.
+
+The app icon comes from [AppIcon.icns](examples/gui/torrent/assets/AppIcon.icns).
+Rebuild it with `scripts/build_icon.sh` after changing the [PNG master](examples/gui/torrent/assets/AppIcon.png).
+The matching native GUI generator also includes it in Xcode builds.
+
+With full Xcode you can also run the project from the matching GUI checkout.
 
 ```sh
-nim c -r "$(nimble path cps_native_gui)/cps/gui/cli.nim" -- \
+nim c -r ../cps-native-gui/src/cps/gui/cli.nim -- \
   run examples/gui/torrent/app.gui --out out
 ```
 
-This generates the Xcode project, compiles the Nim bridge, builds the native
-application, and launches it.
+## Manage transfers
+
+The standalone macOS build supports Finder's **Open With** for `.torrent`
+files and can receive magnet links. Each open presents an Add sheet to
+confirm the destination. Additional opens wait for the current sheet to
+close. Dropping onto the library uses the default destination. Multiple
+files dropped together are saved in batches of up to 128. A slow Finder
+item can arrive later without delaying other transfers.
+
+Choose a default folder for new transfers in **Settings**. Use **Add Torrent**
+to override it for one transfer. Each library entry keeps its
+original folder. The app checks removable drives in the background and records
+the volume UUID when the filesystem provides one, including for paused and
+queued additions. If a drive disappears, reconnect the original at the same
+mount point. Transfers waiting for that drive return to the queue after
+the identity check. Manually paused rows stay paused. When no UUID is available
+from the original drive, the client can only check the mount and path.
+**Different drive** means another volume has the same name. **Check drive**
+means macOS could not confirm a previously recorded identity. In either
+case, reconnect the original drive or choose a new folder for the transfer.
+If the initial drive check is interrupted, the transfer stays paused for
+review on restart. The client blocks overlapping active download folders
+within this app session. A single-file download is stored at
+`<folder>/<name>/<name>`.
+**Show in Finder** reveals the payload. Removing a transfer keeps its files.
+
+To change an existing transfer, right-click its sidebar row or open
+**Overview → Change Download Folder…**. Select the **parent** folder and
+check the proposed location. The client adds the torrent name for you.
+
+- **Move Data** copies the torrent's files and partial pieces. It can use
+  a filesystem clone on the same drive. Otherwise you need enough space
+  for a second copy. The app checks the copy and saves the library before
+  removing the originals. If the destination already exists, choose another
+  parent or use the existing files.
+- **Use Existing Folder** leaves the old files in place. Use this after a
+  move in Finder or to switch drives when the old one is unavailable.
+  Keep the original `.torrent` file and any hidden `.cps-parts-…` directory.
+
+For longer moves the sidebar and Overview show copy and verification
+progress separately from download progress. A batch stops the selected
+writers together, then copies one transfer at a time. While one copy is
+finishing, the next can start. If either drive reports coarse timestamps,
+the app compares both copies byte for byte before removing any originals.
+An interrupted comparison or a mismatch leaves the originals in place.
+Active transfers recheck and resume. Paused transfers stay paused and
+check available files without creating missing ones. File priorities and
+the default folder for new downloads stay the same.
+
+**Settings → General** offers optional **Incomplete** and **Completed** folders.
+Leaving either blank uses the default download folder for that step. The two
+effective folders must differ. The app captures this choice when adding a
+new transfer to the default destination, including automatic imports.
+Existing transfers, custom destinations and read-only seeds keep their paths.
+When all selected files verify, the client checks the destination drive,
+moves the selection and updates the saved location before removing originals.
+A failed move leaves a recovery message in Overview. Use **Change Download
+Folder** to retry after fixing the destination.
+
+While **Opening torrent** appears, the app is reading local information.
+Two sources can open concurrently. You can pause a pending start or
+remove it before the read finishes. With **Pause All**, each entry switches
+to Paused as soon as its own connections close.
+
+In **Add Torrent**, select a file to review its contents and estimated
+space needs. Use **Start paused** to save those choices without starting a
+download. For an uncached magnet, **Fetch File List** contacts peers for
+metadata only. You can also add a magnet directly and choose files later.
+The Overview shows peer discovery and received metadata blocks separately
+from file progress. The app caches verified information in its `Metadata`
+directory so you can inspect files while paused and skip the metadata
+exchange on resume.
+The cache is verified against the magnet hash on every read. Removing a
+magnet from the library also removes its cached metadata.
+
+Use **Files** to search paths and choose **Download Only This File** from
+a priority menu. The **All Files** menu changes every entry, including
+files hidden by a search. You can apply the change before starting or
+during a download. Skipped files stay untouched. Keep the hidden
+`.cps-parts-…` folder with the torrent if you move it. It holds just the
+skipped bytes needed to check and share the pieces that cross file
+boundaries. Selecting those files later verifies and reuses those bytes.
+
+The sidebar percentage and ETA apply to selected files. The strip below
+each name follows the pieces of the whole torrent from first to last.
+Gaps show missing data. At narrow widths each column groups adjacent
+pieces and the height of each color shows how much of that group it covers.
+The **Files** tab counts verified bytes in each file, excluding padding. A single
+file shows the latest percentage as soon as the tab opens. For large
+multi-file transfers, **Updating…** may appear until the first detailed
+sample arrives. A piece shared by two files contributes only its bytes
+in each file.
+The Overview also shows progress for the entire torrent. Each required
+piece counts once. Seeding requires the whole torrent.
+
+A paused piece map shows the last verified state. After
+a clean stop, a one-use checkpoint in `Resume` allows unchanged files to
+skip hashing. Missing, changed or uncertain files get checked again.
+During a disk check the ring shows the proportion examined.
+Pausing before the scan finishes keeps the previous verified snapshot.
+
+On some external drives, including exFAT volumes that report coarse file
+timestamps, a same-size edit can leave those timestamps unchanged. The
+client verifies affected files on each start. Open **Overview → Transfer
+diagnostics** to see how many pieces were reused and why a scan was needed.
+On external drives that report no sparse file support, new files grow as
+pieces arrive. A piece near the end can still allocate most of the file.
+On case-insensitive volumes the client checks for conflicting file and folder
+names, including Unicode variants, before it opens the payload. If a file
+being written is replaced in Finder, the transfer stops. Choose **Recheck**
+to verify the files before continuing.
+
+The GUI and CLI enable optimistic piece verification with the current
+BitTorrent engine. When two different peers return matching data for three
+blocks of a piece, the client can check that piece in the background. The
+**Pieces** tab shows accepted, pending, verified and rejected counts once this
+happens. At most four pieces totalling 16 MiB can be pending per transfer.
+Solid amber marks a pending check. The square turns teal once the full
+piece hash and disk write succeed. A brief amber outline and a matching
+tick in the sidebar make fast checks visible even when they finish
+between screen updates. The most recent 128 checks started within two
+seconds can show this outline. They already count as verified.
+Purple marks partial pieces and red marks failures.
+Green marks a standard check, including pieces found on disk. Both green
+and teal pieces count toward completion and can be shared. Teal markers
+survive a pause. Resuming or restarting begins a new run.
+
+Switching rows in **Pieces** keeps the zoom and display mode. For most
+running transfers, the grid opens with the last exact sample while the
+client refreshes block requests and availability. Very large maps load on
+demand. For transfers with more than 128 files, the inspector fetches the
+file layout when you inspect a piece. You can jump to a piece before its
+file names arrive.
+
+A single source cannot provide agreement. Small pieces, limited peer
+queues and files being streamed can also leave the amber count at zero.
+Diagnostics show the sampling rate, extra requests and duplicate bytes.
+The scheduler spends at most one sample request per 32 ordinary requests
+and backs off when few samples help.
+
+## Monitor, organize and play
+
+- **Overview** graphs transfer rates, verification, disk reads and writes,
+  active requests, peers and write pressure. Open diagnostics for the current
+  reason a transfer is waiting, recent checks, tracker changes, port mapping
+  and hole punching. The chart and event history are bounded and held in memory.
+- **Pieces** switches between state, availability and outstanding requests.
+  Auto zoom enlarges small grids. Use **Next active**, jump to a one-based
+  piece number or select a tile and press the arrow keys to inspect its files,
+  contributors and recent verification time when available.
+- **Files** offers playback for supported media on active transfers. The native
+  player requests verified ranges of up to 64 KiB. For partial files, the
+  client first fetches the header and tail that macOS uses to identify the
+  media. Seeking updates the scheduler's playback window. Missing pieces
+  cause buffering. Closing the player clears the temporary priority.
+  Codec support depends on macOS.
+- Use Command-click or Shift-click for multiple rows. **Actions** and the
+  context menu operate on the selected rows. The **Actions** menu keeps
+  its selection and submenus while transfer statistics change. Drag in the unfiltered
+  **Queue Order** view. **Finish First**, **Normal** and **Background** move
+  rows and assign relative bandwidth weights of 12, 4 and 1 while the shared
+  rate limit is busy. A move of several torrents is confirmed together.
+  Each transfer commits its own folder change independently.
+- **Groups and tags** filters by tag and defines automatic groups from
+  names, download paths or tracker domains. The selected detail tab follows
+  you between rows. Search and filters respect the visible selection.
+- The drive button in the status bar reports free space and estimates what
+  will be left after the selected files finish, including paused transfers.
+  It accounts for space already allocated to those files. If a transfer
+  has no file list or selection size yet, the estimate identifies how
+  many sizes are missing and shows an upper bound on the free space.
+
+## Limits, sources and background operation
+
+Set simultaneous downloads in **Settings**. Zero allows all downloads.
+Checking incomplete transfers uses a slot. Seeds and completed selections
+can share while other downloads run. Raising a transfer above the slot
+cutoff lets an active lower row finish stopping before the new one starts.
+Bandwidth schedules use local time. The first matching rule replaces both
+global speeds and the percentage preset. Overnight rules continue into the
+following day. Equal start and end times cover 24 hours.
+
+**Transfer Limits** sets per-torrent upload and download caps in KiB/s,
+a share ratio or a target number of active seeding minutes. Zero disables
+a field. Blank fields leave individual values unchanged in a batch edit.
+The first goal reached pauses sharing. Resume explicitly to keep sharing.
+Changing a goal rearms the stop. With no downloaded bytes, an existing
+seed uses the verified payload size as the ratio denominator. A completed
+selection uses its selected size. Active minutes exclude pauses and long
+sleep gaps.
+
+In **Settings → General**, turn on **Pause after downloading the selected
+files** to stop sharing when the last required piece arrives. The transfer
+worker handles this even while the window is busy. It applies to active and
+new downloads, including partial selections. A disk check, selecting files
+you already have or resuming a complete transfer still allows sharing.
+The option is off by default. It does not prevent uploads during a download.
+
+**Add → Create Torrent** hashes a file or folder in the background. Choose
+v1 (default), hybrid or v2, the piece size, trackers and private status.
+**Review Torrent** opens the saved file in the add sheet. To share the data
+you just hashed, choose **Use Source Folder** if the destination is different.
+When the location matches, the review shows **Seed from** and **Add Seed**.
+The client uses the original file or folder directly, with no second copy.
+It opens the originals read-only and verifies every piece before sharing.
+Missing or mismatched files stop seeding. Pause before editing the source,
+especially on drives where quick edits can share a timestamp. To relink
+a source after moving it in Finder, choose **Locate Existing Files…** and
+confirm **Use Existing Folder**. The app checks the new source before
+saving the location. **Move Data** is unavailable
+for originals. Changing the destination in the add sheet restores the regular
+download options. Switching to Create and back keeps the reviewed source
+read-only. Clearing or replacing the reviewed torrent starts a new draft.
+The default download folder stays the same.
+
+**Settings → Feeds and Watch Folders** accepts HTTPS feeds and local
+folders of `.torrent` files. Configure filters, tags and destination for
+each source. Imports default to paused. No source is configured automatically.
+The service checks the top level of a watched folder every 15 seconds while
+the app is open. It waits for new files to stop changing. A scan can submit
+up to eight matches at a time. The engine parses torrent files in the
+background before admitting them. Invalid files stay eligible for a retry
+while other matches proceed. The app records matches after saving the
+library, so a failed save can be retried without adding duplicate rows.
+For a checked hybrid torrent, the v1 and v2 hashes refer to the same row.
+When one batch contains both the file and a matching magnet, the app
+prefers the verified file unless the magnet specifies a file selection.
+
+The original files stay in the watched folder. The app keeps copies of
+imported torrent files in `~/Library/Application Support/CpsTorrent/Sources`
+for future restarts. On launch it can move unused copies over 30 days old
+to the Trash after verifying their contents. It skips this cleanup when
+library recovery copies are present.
+
+**Background & Alerts** preferences take effect immediately. With the menu
+bar option on, closing the window leaves the client running. Reopen it,
+pause or resume all, or quit from the menu bar. Notifications are opt-in
+and require macOS permission. They cover completion, transfer errors,
+unavailable drives and low free space.
+
+Rate limits and the peer limit apply to running clients. Pause and resume
+to apply per-transfer protocol changes. Restart for the shared listening
+port or uTP listener. The app saves the library in
+`~/Library/Application Support/CpsTorrent/session.json`. Edits and orderly
+shutdowns trigger saves. While transfers run, the app checkpoints changed
+counters and progress every 30 seconds. A library with no changes stays
+idle. If part of the session cannot be loaded, the app keeps a recovery
+copy named `session.json.unreadable-…` before replacing it. A save error stays in the
+status bar until saving succeeds.
+
+Hostnames go through `cps/io/dns`. On macOS, if a direct lookup stalls for
+200 ms, the runtime retries through the system DNS service using the same
+event loop. The fallback is enabled by `config.nims` for macOS builds.
+
+The app and CLI request a process-local open-file limit of 4,096 when
+permitted. They divide available peer slots among running transfers and
+reserve room for files, handshakes and session saves. A lower runtime
+allowance leaves your saved per-torrent peer limit unchanged. Idle peer slots
+rotate when there are more transfers than slots. Disk workers share a cache
+for payload files and close scan handles at the end of verification.
+
+## Find torrents and control the library
+
+Open **Search Torrents** with **⇧⌘F**. **DHT Index** searches a catalog
+on this Mac. Choose **Start Indexing** to collect public swarm metadata
+while the app runs. The client asks DHT nodes for samples of info hashes
+and looks up peers that can supply matching torrent metadata. Search
+terms stay on this Mac. Contacted nodes and peers can see the client's
+address and the hashes it asks about. Indexing starts off and requires
+DHT and a direct connection.
+
+Samples cover only part of the network. A new index can take time to
+populate. The client checks the metadata against the requested hash,
+skips private torrents and stores up to 50,000 records. A verified hash
+identifies the metadata. It says nothing about the publisher or the
+contents of the download. Indexing requests no file payload and does
+not announce this client as a downloader. Search by name or hash, then
+choose **Review & Add…** to open the magnet, inspect files and choose a
+destination. **Pause** keeps results searchable. **Clear Index** stops
+collection and clears the local catalog without changing the library.
+
+The other sources are Library, Torrent Folder, saved feeds and HTTPS
+Provider. A provider can be an RSS, Atom or Torznab endpoint.
+For a remote text search, put `{query}` in the URL where the encoded search
+term belongs, such as `https://example.org/search?q={query}`. Without that
+placeholder the app filters the returned titles locally. Searches run on
+submission. Exact names and info hashes rank first in library results.
+Selecting a library match opens that transfer. Choose **Review**
+on a new result to confirm its files and destination in the Add sheet.
+The app ships without a public search provider.
+
+**Settings → General → Remote control** can serve a [local Web UI and API](REMOTE_CONTROL.md).
+Enabling it takes effect immediately. The service listens on IPv4 loopback
+only, starts off every launch and issues a new key each time it starts.
+
+## Connections and resource use
+
+**Settings → BitTorrent** groups protocol switches by purpose. Peers and
+transport covers PEX, local discovery, magnet peer hints, uTP and hole
+punching. The DHT group controls peer discovery, scrapes, data items and
+replies to sample requests. Starting the local search index is a separate
+choice in Search Torrents. Other groups control tracker requests, web
+seeds, sharing modes, request racing and optimistic verification. Save to
+apply changes. The client reconnects active transfers when necessary and
+leaves paused transfers paused. To clear a torrent's sharing overrides,
+use **Peers → Options → Use BitTorrent settings**.
+
+Local discovery uses IPv4 multicast on the system-selected interface.
+The Overview shows announcements sent, peers found and any restrictions
+or errors. A sent announcement cannot confirm that another machine
+received it. A proxy or an explicit network binding disables multicast.
+Private torrents and magnets awaiting public metadata stay silent.
+
+**Settings → Network → Connections** has its own **Save & Reconnect** button.
+Saving validates the profile and local lists before retiring active transfers.
+Their queue order and intended running state survive the change. A missing
+binding, unreadable blocklist or required proxy password stops the affected
+starts. Correct the profile here to resume them.
+
+| Pane | Controls |
+| --- | --- |
+| **Route** | Bind BitTorrent to a local interface and address or use HTTP CONNECT or SOCKS5. Binding disables local discovery and port mapping. A proxy allows outbound TCP only and disables listeners, uTP, hole punching, UDP trackers, DHT and the persistent peer cache. RSS and HTTPS search use the Mac's system route. |
+| **Peers** | Choose reciprocal, round-robin or fastest upload slots. Optionally use DHT for lookups only, remember useful peers of public torrents and load local IP files. |
+| **Disk** | Set the shared read cache (0–512 MiB), pending piece budget (1–1,024 MiB), verification workers (1–8) and write workers (1–4). Defaults are 32 MiB, 64 MiB, 2 and 1. |
+| **Status** | Refresh the current interfaces, list counts, DHT routing and disk cache activity. |
+
+Proxy passwords stay in memory and must be re-entered after a restart.
+The username and server are saved. The proxy protocols use an unencrypted
+connection to the proxy, so use a trusted connection. DNS for proxy
+destinations is delegated to the proxy. The Mac must still reach the proxy
+itself. The optional peer cache keeps up to 64 verified contributors per
+public torrent for reuse within six hours.
+
+The local blocklist accepts IPv4 and IPv6 addresses, CIDR networks and
+inclusive ranges. It filters peer connections. A separate local CSV can
+label addresses with country and provider in the inspector. Use
+non-overlapping networks. A header is optional. Example contents follow.
+
+```csv
+network,country,provider
+192.0.2.0/24,Example,Sample network
+2001:db8::/32,Example,Sample IPv6 network
+```
+
+### Peer and tracker controls
+
+- **Peers → Add Peer** accepts `192.0.2.1:6881` or `[2001:db8::1]:6881`
+  for an active public transfer. **History** shows recent introductions,
+  disconnects and timeouts for the current run. A closed connection lists
+  its source, transport, last operation and the local error when available.
+- **DHT nodes** in the status bar counts routing nodes across transfers.
+  **Peers → History** shows how many outbound DHT attempts completed a
+  BitTorrent handshake for this torrent. Retrying the same endpoint counts
+  again. Switching from uTP to TCP within one attempt counts once.
+  Recent DHT errors group resets, timeouts and refusals before a connection
+  was established. The endpoint count includes each address and port once
+  across the latest 64 events. The first lookup requests addresses before
+  asking for a swarm estimate on a scheduled refresh.
+  The swarm estimate comes from DHT replies and can include peers that
+  have since disconnected. A reset during the handshake occurs before
+  the client starts exchanging file blocks on that connection.
+- **H** means a peer supports hole punching. **Holepunch** marks a direct
+  uTP connection matched to a relay introduction on IPv4 or IPv6. Its
+  inspector shows the introducer and which end accepted the handshake.
+  A late introduction can change **Incoming** to **Holepunch** while the
+  connection is open. An idle TCP introducer keeps its original source.
+  **Relayed** appears on its row only while that peer exchanges payload.
+  Auto-NAT controls router mappings. Turning it off leaves the client's
+  listeners running and permits direct incoming connections.
+  When hole punching is enabled, the client can ask a relay for an
+  introduction while dialing a public peer directly. It prefers a peer
+  that advertised the target. For DHT contacts, it can also ask another
+  connected peer in the same swarm that supports hole punching, even
+  with PEX off. This shares the target address and port with that peer.
+  The client makes at most one such unadvertised request per torrent
+  every five seconds. A relay decline leaves the direct dial running.
+- **TEX** indicates advertised tracker exchange support. The **Trackers**
+  tab shows each tracker's source, the last exchange, URL counts and
+  rejected suggestions with reasons. The peer must negotiate the
+  extension and send a usable address before a suggestion appears under
+  **Peer Exchange**. An accepted tracker is counted as working only
+  after a successful response. Credentials are omitted from this report.
+- Open the information button on a peer for the advertised client, peer ID
+  version code, direction, age, encryption, shared extensions, scheduling
+  score and byte totals. **Requests** shows active downloads and queued
+  uploads. Block response time includes queueing. The socket round trip
+  measures the connection to the proxy when one is used. A dash means no
+  sample is available. The client only collects these details while open.
+- **Disconnect** puts the address on a one-minute cooldown. **Ban IP**
+  persists for this torrent. Use **Peers → Options** to unban it or set a
+  connection maximum. A blank limit inherits the global setting.
+- **Options** also controls initial seeding, share mode and tracker exchange.
+  Initial seeding waits for evidence that individual pieces are spreading
+  and can stall with one downloader. Share mode downloads a demanded piece
+  at a time to target an upload ratio. It can leave the transfer incomplete.
+  Changing these modes reconnects an active transfer.
+- **Trackers → Edit Trackers** uses one URL per line and a blank line
+  between tiers. **Restore Original** and **Save** release the override.
+  A custom list excludes peer suggestions. Exchange is opt-in and requires
+  verified public metadata and a connection without a proxy. **Reannounce**
+  respects the tracker's minimum interval. Private torrents retain their
+  original trackers and do not accept manual peers.
+
+## Check incoming connections
+
+Open **Settings → NAT → Check router** to look for PCP, NAT-PMP or
+UPnP IGD support. The check works with automatic mapping disabled and
+leaves existing mappings alone. The GUI also requests the router's UPnP
+mapping table, even when PCP or NAT-PMP answers first. Each row shows the
+external port and its local destination. **This Mac** identifies the local
+address, which may include mappings made by other apps.
+
+Check again to refresh the snapshot. The list stops after 128 entries or
+six seconds of table reads. A partial or unavailable list is labeled.
+Manual forwarding rules and mappings made through other protocols may
+be absent. The command line checks service availability only, without
+starting a torrent or loading the library.
+
+```sh
+nim c -r examples/gui/torrent/cli_debug.nim --check-router
+```
+
+The check needs the matching CPS runtime checkout. If discovery times out,
+check macOS Local Network access, any pending app-specific network alerts,
+and the router's port mapping settings. When automatic mapping is on,
+the app retries failed discovery with gradually longer waits, up to five
+minutes.
+
+Change **Automatic port mapping** and click **Save** to apply it to the
+running listeners. Turning it off stops renewals and asks the router to
+remove the mappings granted to this session. **Removing mappings…** stays
+visible while the router responds. On a UPnP timeout, the client checks
+whether the mapping is gone. It retries once only if the router still lists
+the same address, ports, protocol and app description. Check **Current
+Status** for a warning if removal remains uncertain. Enabling it again starts
+fresh discovery after cleanup finishes. Changes to the listen port or uTP
+still require a restart.
+
+**Current Status** shows the actual listener and the port granted by the
+router for each transport. A partial result can mean one protocol failed
+or an upstream router still needs forwarding. A grant alone cannot confirm
+that an Internet peer can connect. A second router or carrier-grade NAT
+may still block traffic.
+
+Hole punching uses a mutual peer to arrange simultaneous uTP connections.
+Turn on **uTP** and **Hole punching** in the network settings. Peer
+exchange helps the client find relays. Private torrents disable this path.
+
+In **Peers**, click the information button for the client's name, negotiated
+features, listen port and introduction history when available. The app
+prefers the name and version the peer supplies in the extension handshake.
+If the peer omits it, the app tries to identify the client from its peer ID.
+
+| Label | Meaning |
+| --- | --- |
+| **H** | The peer advertises hole punching support, or peer exchange reported that capability. |
+| **PEX** | The peer supports peer exchange on this connection. |
+| **Holepunch** | The peers completed a direct uTP handshake after a relay introduction. An **Incoming** label can change when the relay message arrives late. |
+| **Relayed** | This TCP peer introduced a successful connection and exchanged file data with you during the most recent sample. When idle, it shows its original source. |
+
+The TCP peer arranges the introduction. The new uTP connection carries
+its own data. Only the direct connection counts toward **Holepunch · active**.
+**Overview** shows the current count separately from attempts, successes
+and the last relay error for this run. A relay that no longer has a link
+to a target can report an error even when another route works.
 
 ## Debug the torrent runtime without SwiftUI
 
-The standalone bridge runner uses the same event-loop thread, mailbox, and
-torrent client behavior as the GUI:
+Run the standalone debug runner without arguments for an offline smoke test
+of progress events, peer totals, and shutdown. Use `--offline` to inspect a
+local torrent or parse a quoted magnet URI. Both commands skip the GUI
+session, networking, and disk logs.
 
 ```sh
 nim c -r examples/gui/torrent/cli_debug.nim
+nim c -r examples/gui/torrent/cli_debug.nim --offline example.torrent
 ```
 
-Pass a torrent file to start a specific session:
+A positional file or quoted magnet URI starts a **live transfer** using the
+GUI settings. Override the destination with `--dl DIRECTORY` to choose a
+different volume for this run. The `--session` option starts unpaused files,
+magnets and read-only seeds saved in
+`~/Library/Application Support/CpsTorrent/session.json`.
+Live magnets reuse verified metadata from the GUI cache when available.
+Close the GUI before resuming the same transfers to avoid concurrent writes
+to the payload files.
+
+With the matching engine, `--session` honors saved file selections,
+per-transfer speed limits and priority weights. Transfers that use DHT
+share one service and its `dht.dat` routing table. The runner checks the
+identity of each original seed and opens it read-only. Engines without
+that capability skip those entries and report failure. Use the GUI for
+queue admission, scheduled profiles and ratio or time goals. The debug
+runner starts all unpaused entries together.
 
 ```sh
-nim c -r examples/gui/torrent/cli_debug.nim example.torrent
+nim c -r examples/gui/torrent/cli_debug.nim example.torrent --dl ./downloads
+nim c -r examples/gui/torrent/cli_debug.nim --session
 ```
 
-Without an argument it restores the saved GUI session from:
+The runner reads the GUI session without saving changes to it. It respects
+automatic pause and exits once all of its transfers have stopped. Live runs log
+to stdout and `/tmp/torrent_cli_debug.log`.
 
-```text
-~/Library/Application Support/CpsTorrent/session.json
-```
+The live CLI supports `--bind-interface`, `--bind-address`, `--proxy`,
+`--proxy-host`, `--proxy-port`, `--proxy-user`, `--blocklist`, `--locations`,
+`--persist-peers`, `--no-persist-peers`, `--dht-read-only`, `--peer-stats`, `--upload-policy`,
+`--disk-cache-mib`, `--disk-pending-mib`, `--verify-workers` and `--write-workers`.
+To isolate the console log, set `CPS_TORRENT_CLI_LOG` to a path or an empty
+value to disable it. Supply a proxy
+password via `CPS_TORRENT_PROXY_PASSWORD`. Single-source options include
+`--connection-limit`, `--super-seed`, `--share-mode`, `--share-target`, `--ban`,
+`--tracker-exchange`, `--tracker` and `--no-trackers`. Use `--help` for values.
 
-Debug output is written to stdout and `/tmp/torrent_cli_debug.log`.
+Use `--peer-stats` for periodic counts of DHT handshakes and attempts. The
+`[PEERS]` report groups the last 64 history events by source, transport,
+connection stage and outcome. It omits endpoints and raw errors. Other
+debug messages can still identify a torrent or a connection.
 
 ## Application structure
 
 ```text
 examples/gui/torrent/
   app.gui                 UI models, state, actions, reducers
+  assets/                 transparent app icon master, prompt and compiled AppIcon.icns
+  activity_bridge.nim     bounded graph history, tracker and peer diagnostics
+  atomic_save.nim         checked temporary writes and atomic replacement
   bridge.nim              torrent runtime and state synchronization
   cli_debug.nim           UI-free runtime harness
+  descriptor_budget.nim   process file limit and peer slots across transfers
+  download_policy.nim     completion rules shared by the GUI and CLI
+  file_progress.nim       verified bytes per file, including shared pieces
+  incoming_peers.nim      shared TCP and uTP routing with a handshake deadline
+  json_writer.nim         streaming JSON output for the library and session
+  library_bridge.nim      batch actions, import receipts and drive changes
+  location_bridge.nim     per-transfer stop, relocation, save and resume
+  magnet_cache.nim        verified, local info dictionaries for magnets
+  piece_map.nim           piece states shared by the GUI bridge and CLI
+  piece_strip.nim         compact sidebar data and verified snapshots
+  port_mapping.nim        shared leases, status, router check and cleanup
+  preview_bridge.nim      file-list previews and verified media reads
+  queue_bridge.nim        slot assignment, preemption and seed targets
+  relocation.nim          checked payload copies and cleanup across volumes
+  source_bridge.nim       background validation of automatic imports
+  transfer_policy.nim     queue weights, limits, tags and seeding settings
   components/             sidebar, details, files, peers, trackers, settings
-  swift/                  native picker, drop target, rate and piece views
+  swift/                  native library, charts, playback, creation and background services
 ```
 
-The bridge publishes compact field patches to Swift rather than serializing the
-complete application state on every poll.
+The bridge derives action IDs from the declaration order in `app.gui`. Library
+progress uses byte counters from the client. The bridge samples detailed peer,
+file, tracker and piece data for the visible tab on the next progress event.
+The Files tab reuses the whole transfer's verified fraction for single files.
+For multi-file torrents it counts verified ranges from a compact bitfield
+outside the client lock, caching the result until membership changes.
+It also records a final file and piece snapshot on pause. The piece view draws
+the grid in 16-row sections as they scroll into view.
 
 ## Development
+
+See the [verification report](VERIFICATION.md) for the GUI and SSD checks,
+public Ubuntu transfer, regression coverage and local benchmark results.
 
 ```sh
 nimble test
 ```
 
 Tests cover binary request/patch round-trips, malformed-frame rejection, and a
-dispatch latency harness. Protocol correctness remains in the
-`cps-bittorrent` suite.
+dispatch latency harness. In-memory tests cover shared file boundaries,
+priority persistence, magnet resume, removal, command routing, visible tab
+updates and recheck status. Loopback and worker tests cover incoming TCP and
+uTP, partial handshakes, independent starts and pauses, shutdown during a
+blocked read, thread lifetimes, descriptor limits, and router discovery and
+mapping with a local gateway fixture.
+The `cps-bittorrent` suite covers protocol behavior.
+
+The matching GUI generator advertises support for append updates in request
+flag bit 0 and indexed updates in bit 1. New rows can be appended in a batch.
+Progress, metadata, seeding goals and tag edits can refresh individual rows.
+First loads, removals, changes affecting queue admission and older generators
+use full snapshots.
+
+On macOS, run the Swift harness to exercise the generated Swift
+reducers, library controls, drop decoding and Swift-to-Nim dispatch. This uses
+a fresh output directory and does not start the app or load your session.
+Use a fresh output directory when rebuilding the app after editing custom Swift
+sources, since the generator can preserve existing copies.
+
+```sh
+tests/gui/run_swift_tests.sh
+tests/gui/check_bundle.sh  # after scripts/build_macos.sh
+nim c -d:release -r benchmarks/library_patch.nim
+nim c -d:release -r benchmarks/file_samples.nim
+tests/gui/run_swift_tests.sh --benchmark
+```
+
+The Nim benchmark times serialization of 20 torrents with 250,000 cached
+piece states each. It also measures idle and single-uploader updates for
+500 seeds. The Swift benchmark measures applying a full library and a single
+row to the generated state. It also measures sorting 1,000 matches in a
+10,000-transfer library after the speed of one result changes. Both benchmarks
+compare appending eight rows to a 10,000-transfer library with a full refresh.
+They exclude SwiftUI rendering and I/O.
+
+For an optional live scheduler check, run the following from the app root.
+The test creates three private loopback transfers in a temporary home and
+checks weighted download and upload shares under a shared 2 MiB/s cap. It
+needs the matching engine and does not open the normal GUI session.
+
+```sh
+nim c -d:release examples/gui/torrent/cli_debug.nim
+python3 tests/gui/loopback_priorities.py --cli examples/gui/torrent/cli_debug
+```
+
+The optional hole punching fixture needs the Python libtorrent 2.x bindings.
+It uses a disposable home directory and loopback only. These cases exercise
+both arrival orders on IPv6. Omit `--ipv6` for IPv4.
+
+```sh
+python3 tests/gui/loopback_holepunch.py --cli examples/gui/torrent/cli_debug --ipv6 --introduce-first
+python3 tests/gui/loopback_holepunch.py --cli examples/gui/torrent/cli_debug --ipv6 --sustained --connect-delay 23
+```
+
+For the discovery and tracker exchange UI fixtures, see the setup notes
+in [loopback_dht_index.py](tests/gui/loopback_dht_index.py) and
+[loopback_tex.py](tests/gui/loopback_tex.py). Both use a separate QA
+session with port mapping disabled.
 
 ## License
 

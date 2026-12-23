@@ -1,0 +1,1351 @@
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+// Link with the generated Swift files, replacing only the app entry point.
+// No GUI session, networking, or Finder/clipboard effects are started.
+@main
+struct TorrentLibraryTests {
+    static func testTransferContrast() {
+        func luminance(_ color: Color) -> Float {
+            let value = color.resolve(in: EnvironmentValues())
+            return 0.2126 * value.linearRed + 0.7152 * value.linearGreen + 0.0722 * value.linearBlue
+        }
+        for dark in [true, false] {
+            // The selected row is the lightest dark or darkest light surface.
+            let background = dark ? Color(white: 0.27) : Color(white: 0.90)
+            let b = luminance(background)
+            for state in ["downloading", "working", "selected", "paused", "checking", "moving", "error"] {
+                let f = luminance(transferLabelColor(state, dark))
+                precondition((max(f, b) + 0.05) / (min(f, b) + 0.05) >= 4.5, state)
+            }
+        }
+        print("PASS: transfer text contrast on light and dark selections")
+    }
+
+    static func testTransferStatus() {
+        precondition(formatPercent(0) == "0%")
+        precondition(formatPercent(0.732) == "73.2%")
+        precondition(formatPercent(0.9999) == "99.9%")
+        precondition(formatPercent(15564.0 / 15566.0) == "99.9%")
+        precondition(formatPercent(Double(1).nextDown) == "99.9%")
+        precondition(formatPercent(1) == "100%")
+        precondition(formatPercent(.nan) == "—")
+        precondition(formatBytes(1023) == "1023 B")
+        precondition(formatBytes(1024) == "1.0 KiB")
+        precondition(formatBytes(1_048_576) == "1.0 MiB")
+        precondition(formatBytes(1_073_741_824) == "1.00 GiB")
+        precondition(formatBytes(1_099_511_627_776) == "1.00 TiB")
+        precondition(formatRate(0) == "0 B/s")
+        precondition(formatRate(1536) == "1.5 KiB/s")
+        precondition(formatRate(1_048_576) == "1.0 MiB/s")
+        let peer = PeerInfo(address: "127.0.0.1:5000", downloadRate: 1536, uploadRate: 0,
+                            progress: 1, flags: "SEu", source: "DHT", transport: "uTP")
+        precondition(peer.accessibilityTitle == "127.0.0.1:5000, uTP, DHT")
+        precondition(peer.accessibilityStatus == "100% complete, Download 1.5 KiB/s, Upload 0 B/s, Seed, Upload choked, Encrypted")
+        var capable = peer
+        capable.flags = "HT"
+        precondition(!capable.holepunched && capable.accessibilityStatus.contains("Hole punching supported"))
+        capable.source = "Holepunch"
+        capable.flags = "T"
+        precondition(capable.holepunched && capable.accessibilityStatus.contains("Connected through a hole punch"))
+        capable.transport = "TCP"
+        capable.source = "Relayed"
+        capable.flags = "HP"
+        precondition(capable.relayed && !capable.holepunched)
+        precondition(capable.accessibilityTitle.hasSuffix("TCP, Relayed"))
+        precondition(capable.accessibilityStatus.contains("Introduced a direct uTP connection"))
+        precondition(capable.accessibilityStatus.contains("Hole punching supported"))
+        precondition(capable.accessibilityStatus.contains("Peer exchange supported"))
+
+        var torrent = Torrent(state: "downloading", progress: 0.25, totalSize: 4096,
+                              peerCount: 2, seedCount: -1, protocolPexEnabled: true)
+        precondition(!torrent.showsSelectionProgress) // awaiting first update
+        precondition(torrent.showsProtocolFlags && torrent.trackerSeedLabel == "—")
+        torrent.seedCount = 0
+        precondition(torrent.trackerSeedLabel == "0")
+        torrent.seedCount = 83
+        precondition(torrent.trackerSeedLabel == "83" && torrent.peerCount == 2)
+        torrent.wantedBytes = torrent.totalSize
+        torrent.eta = "4m 20s"
+        torrent.pieceCount = 4
+        precondition(torrent.ringCaption == torrent.eta && torrent.selectionETA.isEmpty)
+        precondition(!torrent.showsSelectionProgress)
+        torrent.wantedBytes = 2048
+        torrent.wantedRemaining = 1024
+        torrent.wantedProgress = 0.5
+        precondition(torrent.ringCaption == "All files" && torrent.selectionETA == torrent.eta)
+        precondition(torrent.sidebarShowsSelection && torrent.sidebarProgress == 0.5)
+        precondition(torrent.sidebarLabel == "50.0% selected")
+        precondition(torrent.showsSelectionProgress)
+        torrent.state = "selected"
+        torrent.wantedRemaining = 0
+        torrent.wantedProgress = 1
+        precondition(torrent.ringCaption == "All files" && torrent.selectionETA.isEmpty)
+        precondition(torrent.sidebarLabel == "100%" && torrent.overallProgressLabel == "25.0%")
+        precondition(torrent.showsSelectionProgress && torrent.showsProtocolFlags)
+        precondition(stateLabel(torrent.state) == "Selection complete")
+        precondition(formatPercent(torrent.progress) != formatPercent(torrent.wantedProgress))
+        torrent.protocolPexEnabled = false
+        precondition(!torrent.showsProtocolFlags)
+        torrent.protocolUtpEnabled = true
+        torrent.state = "paused"
+        precondition(!torrent.showsProtocolFlags)
+        precondition(torrent.emptyPeerNotice.contains("Resume"))
+        torrent.state = "idle"
+        torrent.wantedBytes = 0
+        precondition(torrent.showsSelectionProgress && !torrent.showsProtocolFlags)
+        precondition(stateLabel(torrent.state) == "No files selected")
+        var tracker = TrackerInfo(status: "working", lastAnnounce: "10:00", nextAnnounce: "10:30",
+                                  errorText: "Scrape failed")
+        precondition(tracker.hasProblem && tracker.announceTiming.contains("Next announce 10:30"))
+        tracker.status = "disabled"
+        precondition(!tracker.hasProblem && tracker.announceTiming == "Last announce 10:00")
+
+        testPortMapping()
+        print("PASS: transfer progress, selection, swarm counts, protocol flags and port mapping")
+    }
+
+    static func testPortMapping() {
+        var state = GUIState()
+        state.utpEnabled = false
+        precondition(state.holepunchNotice.contains("Enable uTP"))
+        state.utpEnabled = true
+        state.pexEnabled = false
+        precondition(state.holepunchNotice.contains("Enable PEX"))
+        state.pexEnabled = true
+        precondition(state.holepunchNotice.contains("Private torrents"))
+        precondition(state.mappingStatus == .discovering)
+        // A draft toggle or stale mapping flags must not override discovery.
+        state.portMappingEnabled = false
+        state.natPortsForwarded = true
+        state.natActiveMappings = 2
+        state.natDoubleNat = true
+        for (name, status) in [("", PortMappingStatus.unavailable), ("Not available", .unavailable),
+                               ("No NAT", .unavailable), ("Disabled", .disabled),
+                               ("Closing...", .closing), ("Discovering...", .discovering)] {
+            state.natProtocol = name
+            precondition(!gatewayDetected(name) && state.mappingStatus == status)
+            precondition(!state.mappingNotice.isEmpty && !state.mappingLabel.contains("2×"))
+        }
+        state.natDoubleNat = false
+        for name in ["NAT-PMP", "PCP", "UPnP IGD"] {
+            state.natProtocol = name
+            state.natActiveMappings = 0
+            state.natTcpMapping = "Pending"
+            state.natUdpMapping = "Disabled"
+            precondition(gatewayDetected(name) && state.mappingStatus == .pending)
+            state.natPortsForwarded = false
+            state.natTcpMapping = "Failed"
+            precondition(state.mappingStatus == .inactive)
+            state.natTcpMapping = "6881 → 49000"
+            state.natActiveMappings = 1
+            state.natPortsForwarded = true
+            precondition(state.mappingStatus == .complete) // Only TCP was requested.
+        }
+
+        // Exercise the generated field IDs with a partial, double-NAT grant.
+        let detail = "The outer router declined one mapping. Check the router settings."
+        for (id, value) in [(UInt16(54), detail), (55, "6881 → 49001"), (56, "Failed")] {
+            precondition(guiBridgeApplyPatchField(state: &state, fieldId: id,
+                                                  valueType: guiBridgeValueTypeString, payload: Data(value.utf8)))
+        }
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 57,
+                                              valueType: guiBridgeValueTypeString, payload: Data("Checking…".utf8)))
+        precondition(state.routerCheck == "Checking…")
+        state.natPortsForwarded = false
+        precondition(state.mappingStatus == .partial && state.mappingNotice == detail)
+        precondition(state.mappingHelp.contains("TCP 6881 → 49001") && state.mappingHelp.contains("UDP Failed"))
+        state.natDoubleNat = true
+        state.natUdpMapping = "6881 → 49002"
+        state.natActiveMappings = 2
+        precondition(state.mappingStatus == .partial && state.mappingLabel.contains("2× NAT"))
+        state.natPortsForwarded = true
+        state.natDetail = ""
+        precondition(state.mappingStatus == .complete && state.mappingLabel.contains("2× NAT"))
+        precondition(state.mappingHelp.contains("UDP 6881 → 49002") && !state.mappingHelp.contains(detail))
+
+        // Encode Save without dispatching it. Only incoming status patches can
+        // change the live badge, including while a second toggle is pending.
+        func checkDraft(_ enabled: Bool) {
+            state.portMappingEnabled = enabled
+            let fields = guiBridgeEncodeRequestFields(actionTag: guiActionTag(.saveSettings), state: state)
+            let preference = fields.first { $0.fieldId == 49 }
+            precondition(preference?.valueType == guiBridgeValueTypeBool)
+            precondition(preference?.payload == Data([enabled ? 1 : 0]))
+        }
+        func patch(_ id: UInt16, _ value: String) {
+            precondition(guiBridgeApplyPatchField(state: &state, fieldId: id,
+                                                  valueType: guiBridgeValueTypeString, payload: Data(value.utf8)))
+        }
+        checkDraft(false)
+        precondition(state.mappingPreferenceHint.contains("Save") && state.mappingStatus == .complete)
+        patch(38, "Closing...")
+        precondition(state.mappingStatus == .closing && !state.mappingHelp.contains("49002"))
+        patch(54, "Waiting for the previous router session to close.")
+        let closing = state.mappingHelp
+        checkDraft(true)
+        precondition(state.mappingStatus == .closing && state.mappingHelp == closing)
+        precondition(closing.contains(state.natDetail) && !closing.contains("2× NAT"))
+        patch(38, "Disabled")
+        patch(54, "The router did not confirm removal.")
+        precondition(state.mappingStatus == .cleanupWarning && state.mappingPreferenceHint.contains("Save"))
+        precondition(state.mappingLabel == PortMappingStatus.disabled.label)
+        precondition(state.mappingStatus.symbol == "exclamationmark.triangle")
+        precondition(state.mappingHelp.contains(state.mappingLabel) && state.mappingHelp.contains(state.natDetail))
+        patch(54, "")
+        precondition(state.mappingStatus == .disabled && state.mappingStatus.symbol == "minus")
+        patch(38, "Discovering...")
+        precondition(state.mappingStatus == .discovering && state.portMappingEnabled)
+        precondition(!state.mappingHelp.contains("49002") && !state.mappingHelp.contains("removal"))
+    }
+
+    static func testOverview() {
+        var torrent = Torrent(id: 5, state: "paused", downloadDir: "/tmp/Original folder")
+        precondition(!torrent.hasMetadata && !torrent.hasTransferTotals)
+        precondition(torrent.overallProgressLabel == "—" && !torrent.hasProtocolDetails)
+        precondition(!torrent.protocolNotice.isEmpty && !torrent.metadataNotice.isEmpty)
+        precondition(torrent.fileListNotice.contains("Resume"))
+        torrent.errorText = "Could not read the file"
+        precondition(torrent.fileListNotice == torrent.errorText)
+        torrent.errorText = ""
+        torrent.state = "error"
+        precondition(!torrent.hasMetadata && !torrent.hasProtocolDetails)
+        torrent.state = "downloading"
+        torrent.openingSource = true
+        precondition(torrent.metadataStage == "Opening torrent")
+        precondition(torrent.fileListNotice.contains("disk"))
+        precondition(torrent.emptyPeerNotice.contains("Opening"))
+        torrent.openingSource = false
+        precondition(torrent.awaitingMetadata && torrent.metadataStage == "Finding peers")
+        torrent.progress = 0.9 // preserved history during a fresh magnet lookup
+        precondition(torrent.sidebarProgress == 0 && torrent.sidebarLabel == "—")
+        torrent.progress = 0
+        torrent.peerCount = 1
+        precondition(torrent.metadataStage == "Requesting metadata" && torrent.metadataProgress == 0)
+        torrent.metadataPieces = 20
+        torrent.metadataReceived = 3
+        precondition(torrent.metadataProgress == 0.15 && torrent.metadataNotice.contains("3 of 20"))
+        precondition(torrent.fileListNotice.contains("3 of 20"))
+        precondition(torrent.sidebarLabel == "3 of 20" && torrent.sidebarProgress == 0.15)
+        precondition(torrent.overallProgressLabel == "—")
+        torrent.totalSize = 4096
+        torrent.pieceCount = 4
+        precondition(!torrent.awaitingMetadata)
+        precondition(torrent.hasMetadata && torrent.overallProgressLabel == "0%")
+        var noTrackers = torrent
+        noTrackers.protocolPrivate = true
+        noTrackers.peerCount = 0
+        precondition(noTrackers.hasNoTrackers)
+        precondition(noTrackers.emptyTrackerNotice.contains("disabled for private torrents"))
+        precondition(noTrackers.emptyPeerNotice.contains("incoming"))
+        noTrackers.trackerCount = 1
+        precondition(!noTrackers.hasNoTrackers && !noTrackers.emptyPeerNotice.contains("incoming"))
+        noTrackers.trackerCount = 0
+        noTrackers.trackerHosts = "tracker.example"
+        precondition(!noTrackers.hasNoTrackers)
+        noTrackers.trackerHosts = ""
+        noTrackers.protocolPrivate = false
+        precondition(noTrackers.emptyTrackerNotice.contains("no tracker URLs"))
+        noTrackers.openingSource = true
+        precondition(!noTrackers.hasNoTrackers && noTrackers.emptyTrackerNotice.contains("Opening"))
+        var checking = torrent
+        checking.progress = 1
+        checking.state = "checking"
+        precondition(checking.ringCaption == "Opening files" && checking.activityLabel == "Opening files")
+        precondition(checking.displayProgressLabel == "…" && checking.progressDescription == "Opening files")
+        checking.piecesToCheck = 4
+        precondition(checking.ringCaption == "Disk check" && checking.progressDescription == "Disk check")
+        checking.checkedPieces = 1
+        precondition(checking.displayProgressLabel == "25.0%" && checking.displayProgress == 0.25)
+        checking.state = "paused"
+        precondition(checking.displayProgressLabel == "100%" && checking.displayProgress == 1)
+        precondition(!torrent.hasProtocolDetails)
+        torrent.protocolEncryptionMode = "prefer_encrypted"
+        precondition(torrent.hasProtocolDetails && torrent.encryptionLabel == "Prefer encrypted")
+        precondition(torrent.enabledProtocolsLabel == "None")
+        var local = torrent
+        local.name = "Focused transfer"
+        precondition(local.lsdStatusLabel == "Off in Settings" && !local.showsLsdFlag)
+        local.protocolLsdRestriction = "Off while using a proxy"
+        precondition(local.lsdStatusLabel == local.protocolLsdRestriction && local.showsProtocolFlags)
+        precondition(local.lsdBadge == "LSD off" && local.lsdHelp.contains(local.name))
+        local.protocolLsdRestriction = ""
+        local.protocolLsdEnabled = true
+        local.pieceCount = 0
+        precondition(local.lsdBadge == "LSD…" && local.lsdHelp.contains("metadata"))
+        local.pieceCount = 4
+        local.protocolLsdLastError = "Interface unavailable"
+        precondition(local.lsdBadge == "LSD !" && local.lsdHelp.contains(local.protocolLsdLastError))
+        local.protocolLsdLastError = ""
+        local.protocolLsdAnnounces = 1
+        precondition(local.lsdStatusLabel == "1 announcement sent · 0 peers found")
+        precondition(local.lsdHelp.contains("same public torrent"))
+        local.protocolLsdPeers = 1
+        precondition(local.lsdBadge == "LSD" && local.lsdStatusLabel.hasSuffix("1 peer found"))
+        local.protocolPrivate = true
+        precondition(!local.showsLsdFlag && !local.lsdHelp.contains("1 peer"))
+        torrent.protocolDhtEnabled = true
+        torrent.protocolUtpEnabled = true
+        precondition(torrent.enabledProtocolsLabel == "DHT · uTP")
+        torrent.protocolHolepunchEnabled = true
+        precondition(torrent.enabledProtocolsLabel == "DHT · uTP · Hole punching")
+        precondition(torrent.holepunchStatusLabel == "No attempts yet")
+        precondition(torrent.holepunchErrorLabel.isEmpty)
+        torrent.protocolHolepunchSuccesses = 1
+        precondition(torrent.holepunchStatusLabel == "1 connection") // older client
+        torrent.protocolHolepunchAttempts = 1
+        precondition(torrent.holepunchStatusLabel == "1 connection from 1 attempt")
+        torrent.protocolHolepunchAttempts = 4
+        torrent.protocolHolepunchSuccesses = 2
+        precondition(torrent.holepunchStatusLabel == "2 connections from 4 attempts")
+        precondition(torrent.holepunchActiveLabel == "0 active peers")
+        torrent.protocolHolepunchActive = 1
+        precondition(torrent.holepunchActiveLabel == "1 active peer")
+        precondition(torrent.holepunchStatusLabel == "2 connections from 4 attempts")
+        torrent.protocolHolepunchLastError = "NoSupport"
+        precondition(torrent.holepunchErrorLabel == "Peer does not support hole punching")
+
+        // A paused snapshot keeps its counters and folder, while previously enabled
+        // protocols and peers no longer describe current connections.
+        torrent.state = "paused"
+        precondition(torrent.hasMetadata && !torrent.hasTransferTotals)
+        torrent.progress = 0.5
+        torrent.downloaded = 2048
+        torrent.uploaded = 512
+        var state = GUIState()
+        state.downloadDir = "/tmp/New default"
+        let snapshot = try! JSONEncoder().encode([torrent])
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 1,
+                                              valueType: guiBridgeValueTypeJSON, payload: snapshot))
+        let paused = state.torrents[0]
+        precondition(paused.hasTransferTotals && paused.overallProgressLabel == "50.0%")
+        precondition(!paused.hasProtocolDetails && !paused.showsProtocolFlags)
+        precondition(paused.downloadDir == torrent.downloadDir && paused.downloadDir != state.downloadDir)
+        print("PASS: missing metadata, live protocols and saved transfer details")
+    }
+
+    @MainActor static func testChangeLocation() {
+        var state = GUIState()
+        state.selectedTorrentId = 12 // A context menu can target a different row.
+        state.downloadDir = "/Default"
+        state.addDownloadDir = "/Add"
+        precondition(state.locationPath.isEmpty && state.locationMove)
+        var row = Torrent(id: 9, name: "Archive #1", infoHash: String(repeating: "ab", count: 20), state: "error", totalSize: 1024,
+                          pieceCount: 1, downloadDir: "/Volumes/Detached")
+        let parent = URL(fileURLWithPath: "/Volumes/New Drive/Été", isDirectory: true)
+        let choice = TorrentLocationChoice(torrent: row, parent: parent)
+        precondition(!choice.sameFolder && !choice.wouldNest && choice.destination == parent.path + "/Archive #1")
+        precondition(choice.preview == parent.path + "/Archive #1" && choice.id == row.id && choice.canMove)
+        var v2 = row
+        v2.infoHash = String(repeating: "ab", count: 32)
+        precondition(TorrentLocationChoice(torrent: v2, parent: parent).canMove)
+        var original = row
+        original.seedSource = "folder"
+        precondition(!choice.matches(original))
+        precondition(!TorrentLocationChoice(torrent: original, parent: parent).canMove)
+        v2.id += 1
+        v2.name = "Readme"
+        let sources = TorrentLocationPlan(rows: [original, v2], parent: parent)
+        precondition(sources.includesOriginals && !sources.duplicateDestination && !sources.canMove)
+        let current = TorrentLocationChoice(torrent: row,
+            parent: URL(fileURLWithPath: row.downloadDir + "/", isDirectory: true))
+        precondition(current.sameFolder && !current.canMove && current.matches(row))
+        precondition(guiActionTag(current.action(moveData: false)) == 37)
+        var fresh = row
+        fresh.progress = 0.9
+        precondition(choice.matches(fresh))
+        fresh.downloadDir = "/Changed"
+        precondition(!choice.matches(fresh))
+        let nested = TorrentLocationChoice(torrent: row,
+            parent: parent.appendingPathComponent("Archive #1", isDirectory: true))
+        precondition(nested.wouldNest && nested.preview.contains("/Archive #1/Archive #1"))
+
+        for move in [false, true] {
+            let action = choice.action(moveData: move)
+            let tag = guiActionTag(action)
+            precondition(tag == 37)
+            _ = guiReduce(state: &state, action: action)
+            precondition(state.actionTorrentId == 9 && state.selectedTorrentId == 12)
+            precondition(state.locationPath == parent.path && state.locationMove == move)
+            precondition(state.downloadDir == "/Default" && state.addDownloadDir == "/Add")
+            let fields = guiBridgeEncodeRequestFields(actionTag: tag, state: state)
+            let idBytes = withUnsafeBytes(of: Int64(9).littleEndian) { Data($0) }
+            precondition(fields.first { $0.fieldId == 37 }?.payload == idBytes)
+            precondition(fields.first { $0.fieldId == 58 }?.payload == Data(parent.path.utf8))
+            precondition(fields.first { $0.fieldId == 59 }?.payload == Data([move ? 1 : 0]))
+        }
+        row.name = "file.bin"
+        precondition(TorrentLocationChoice(torrent: row, parent: parent).destination == parent.path + "/file.bin")
+        row.pieceCount = 0
+        let provisional = TorrentLocationChoice(torrent: row, parent: parent)
+        precondition(!provisional.canMove && provisional.destination == nil && provisional.preview == parent.path)
+        row.state = "moving"
+        row.openingSource = true
+        precondition(row.changingLocation && !row.canPause && !row.showsMetadataStage)
+        precondition(!row.hasProtocolDetails && !row.showsSelectionProgress && row.sidebarLabel.isEmpty)
+        precondition(stateLabel(row.state).contains("folder") && stateIcon(row.state) == "folder")
+        precondition(row.emptyPeerNotice.contains("folder") && row.fileListNotice.contains("folder"))
+        row.progress = 1
+        row.locationPhase = "copying"
+        row.locationProgress = 0.55
+        precondition(row.measuringLocation && row.displayProgress == 0.55 && row.progress == 1)
+        precondition(row.sidebarLabel == formatPercent(0.55) && row.ringCaption == "Copy")
+        row.locationPhase = "checking"
+        row.locationProgress = 0.25
+        precondition(row.measuringLocation && row.progressDescription == row.activityLabel)
+        precondition(row.displayProgress == 0.25 && row.ringCaption == "Disk check")
+        row.locationPhase = "saving"
+        precondition(!row.measuringLocation && row.sidebarLabel.isEmpty && row.activityLabel.contains("Saving"))
+        row.locationPhase = "comparing"
+        row.locationProgress = 0.8
+        precondition(row.measuringLocation && row.displayProgress == 0.8 && row.ringCaption == "Compare")
+        precondition(row.activityLabel.contains("before removing originals"))
+        row.state = "paused"
+        precondition(row.displayProgress == 1 && row.activityLabel == stateLabel("paused"))
+        print("PASS: location preview, parent folder encoding, transfer targeting and moving state")
+    }
+
+    static func testLibraryStates() {
+        let active = ["downloading", "seeding", "selected", "idle", "checking"]
+        let states = active + ["error", "paused", "moving"]
+        let entries = states.enumerated().map { index, state in
+            Torrent(id: index, name: "Transfer " + state, state: state)
+        }
+        precondition(entries.filter(\.canPause).map(\.state) == active)
+        var index = LibraryIndex()
+        for (filter, expected) in [(LibraryFilter.idle, "idle"), (.selected, "selected"), (.moving, "moving")] {
+            let matches = index.rows(entries, order: .added, query: "transfer", filter: filter)
+            precondition(matches.map { entries[$0.offset].state } == [expected])
+            precondition(index.rows(entries, order: .name, query: "unrelated", filter: filter).isEmpty)
+        }
+        var live = [
+            Torrent(id: 5, name: "Linux 1", state: "seeding", uploadRate: 42),
+            Torrent(id: 6, name: "Linux 2", state: "seeding", uploadRate: 17),
+            Torrent(id: 7, name: "Other", state: "seeding", uploadRate: 91),
+            Torrent(id: 8, name: "Linux 4", state: "paused", uploadRate: 99)
+        ]
+        func speedMatches() -> [Int] {
+            index.rows(live, order: .speed, query: "linux", filter: .seeding).map(\.id)
+        }
+        precondition(speedMatches() == [5, 6])
+        precondition(speedMatches() == [5, 6]) // Exact same array and query
+        precondition(index.rows(live, order: .speed, query: "Other", filter: .seeding).map(\.id) == [7])
+        precondition(index.rows(live, order: .speed, query: "linux", filter: .paused).map(\.id) == [8])
+        precondition(speedMatches() == [5, 6])
+        live[2].uploadRate = 100
+        live[3].state = "checking"
+        precondition(speedMatches() == [5, 6])
+        live[1].uploadRate = 70
+        precondition(speedMatches() == [6, 5])
+        live[2].name = "Linux 3"
+        live[3].state = "seeding"
+        precondition(speedMatches() == [7, 8, 6, 5])
+        live[0].state = "paused"
+        precondition(speedMatches() == [7, 8, 6])
+        print("PASS: pause eligibility and selection filters")
+    }
+
+    @MainActor static func testLibrarySelection() {
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        store.state.torrents = [
+            Torrent(id: 5, name: "First transfer", state: "paused"),
+            Torrent(id: 8, name: "Second transfer", state: "downloading")
+        ]
+        controls.order = .name
+        func reconcile() {
+            let state = store.state
+            let rows = controls.index.rows(state.torrents, order: controls.order,
+                                           query: controls.query, filter: controls.filter)
+            let selection = LibrarySelection(id: state.selectedTorrentId, rows: rows, total: state.torrents.count)
+            controls.reconcile(selection, store: store)
+        }
+
+        store.state.selectedTorrentId = 5
+        store.state.detailTab = 1
+        reconcile()
+        store.selectLibraryRow(5)
+        precondition(store.state.detailTab == 1) // Clicking the same row keeps Files open.
+        controls.query = "Second"
+        reconcile()
+        precondition(!store.state.hasSelection && store.state.detailTab == 0)
+        precondition(controls.query == "Second" && controls.order == .name)
+
+        store.state.selectedTorrentId = 8
+        controls.filter = .downloading
+        reconcile()
+        store.send(.toggleSidebar)
+        store.send(.toggleSidebar)
+        reconcile()
+        precondition(controls.query == "Second" && controls.filter == .downloading && controls.order == .name)
+        store.state.torrents[1].state = "seeding"
+        reconcile()
+        precondition(!store.state.hasSelection && controls.filter == .downloading)
+
+        // An external selection (for example, Add) wins over old filters.
+        store.state.selectedTorrentId = 5
+        reconcile()
+        precondition(controls.query.isEmpty && controls.filter == .all && controls.order == .name)
+        precondition(store.state.selectedTorrentId == 5)
+        // The context menu can target a different row from the detail pane.
+        store.send(.showRemoveConfirm(torrentId: 8))
+        let state = store.state
+        let question = removalPrompt(state.torrents, state.actionTorrentId, state.showRemoveConfirm)
+        precondition(question.contains("Second transfer") && !question.contains("First transfer"))
+        store.send(.hideRemoveConfirm)
+
+        // The store already published the owner switch. A range collapsing
+        // onto that same owner still needs a separate list update.
+        var updates = 0
+        let token = controls.objectWillChange.sink { _ in updates += 1 }
+        defer { token.cancel() }
+        store.state.selectedTorrentId = 8
+        reconcile()
+        precondition(controls.selected == [8] && updates == 0)
+        let rows = controls.index.rows(store.state.torrents, order: .name, query: "", filter: .all)
+        controls.select([5, 8], rows: rows, store: store)
+        precondition(controls.selected == [5, 8] && store.state.selectedTorrentId == 5)
+        updates = 0
+        controls.select([5], rows: rows, store: store)
+        precondition(controls.selected == [5] && store.state.selectedTorrentId == 5 && updates == 1)
+
+        // A state change can enable or disable a global command while row
+        // ordering stays identical, even if the transfer is filtered out.
+        var index = LibraryIndex()
+        var values = store.state.torrents
+        let first = index.rows(values, order: .queue, query: "Second", filter: .all)
+        precondition(first.count == 1 && index.canPause && index.canResume)
+        values[0].state = "downloading"
+        let second = index.rows(values, order: .queue, query: "Second", filter: .all)
+        precondition(LibraryIndex.sharesStorage(first, second) && index.canPause && !index.canResume)
+        values[0].state = "paused"
+        values[1].state = "paused"
+        _ = index.rows(values, order: .queue, query: "Second", filter: .all)
+        precondition(!index.canPause && index.canResume)
+        print("PASS: filtered selection, same-row clicks, external selection and removal target")
+    }
+
+    @MainActor static func testPieceMap() {
+        precondition(Torrent().optimisticSummary == nil)
+        // One accepted check was canceled, so deriving pending from the other
+        // three counters would overstate the queue by one.
+        let run = Torrent(id: 5, optimisticAccepted: 10, optimisticConfirmed: 6,
+                          optimisticRejected: 1, optimisticPending: 2)
+        var state = GUIState()
+        let payload = try! JSONEncoder().encode([run])
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 1,
+                                              valueType: guiBridgeValueTypeJSON, payload: payload))
+        var sampled = state.torrents[0]
+        precondition(sampled.optimisticSummary ==
+                     "Optimistic checks this run · 10 accepted · 6 verified · 2 pending · 1 rejected")
+        precondition(sampled.optimisticHelp.contains("hash") && sampled.optimisticHelp.contains("disk"))
+        sampled.optimisticConfirmed = 8
+        sampled.optimisticPending = 0
+        precondition(sampled.optimisticSummary?.contains("8 verified · 0 pending") == true)
+        sampled.pieceCount = 8
+        sampled.recentChecks = "3,2,3"
+        precondition(sampled.optimisticSummary?.contains("2 recent in amber") == true)
+        precondition(sampled.optimisticSummary?.contains("0 pending") == true)
+        precondition(recentCheckIndices("3,-1,2,3,garbage,,8", pieceCount: 8) == [2, 3])
+        precondition(recentCheckIndices("0", pieceCount: 0).isEmpty)
+        let many = (0..<200).map(String.init).joined(separator: ",")
+        precondition(recentCheckIndices(many, pieceCount: 200).count == 128)
+        let pending = PieceMapView(data: "5", pieceCount: 1, isDark: false).breakdown
+        precondition(pending.pending == 1 && pending.verified == 0 && pending.optimisticVerified == 0)
+        let verified = PieceMapView(data: "3", pieceCount: 1, isDark: false).breakdown
+        precondition(verified.verified == 1 && verified.pending == 0 && verified.optimisticVerified == 0)
+        let finished = PieceMapView(data: "636", pieceCount: 3, isDark: true).breakdown
+        precondition(finished.verified == 3 && finished.standardVerified == 1 && finished.optimisticVerified == 2)
+        precondition(finished.empty == 0 && finished.pending == 0)
+
+        let count = 100_003
+        let columns = 100
+        let capacity = PieceMapView.tileRows * columns
+        let last = (count - 1) / capacity
+        let data = "0123456" + String(repeating: "3", count: count - 7)
+        let map = PieceMapView(data: data, pieceCount: count, isDark: false)
+        let breakdown = map.breakdown
+        precondition(breakdown.verified == count - 5 && breakdown.empty == 1)
+        precondition(breakdown.downloading == 2 && breakdown.failed == 1 && breakdown.pending == 1)
+        precondition(breakdown.optimisticVerified == 1 && breakdown.standardVerified == count - 6)
+        let first = map.tile(0, columns: columns)
+        precondition(first.cells.count == capacity)
+        precondition(first.cells.prefix(7).elementsEqual("0123456".utf8))
+        precondition(first.colors[6] != first.colors[3] && first.colors[6] != first.colors[5])
+        precondition(first.colors[5] == PiecePalette.pending && first.colors[6] == PiecePalette.optimistic)
+        var recent = map
+        recent.recentChecks = "3,4,5,6,6"
+        precondition(recent.tile(0, columns: columns).recentOffsets == [6])
+        precondition(first != recent.tile(0, columns: columns))
+        precondition(map.tile(last, columns: columns) == recent.tile(last, columns: columns))
+        precondition(recent.breakdown.verified == breakdown.verified && recent.breakdown.pending == 1)
+        let atBoundary = PieceMapView(data: String(repeating: "0", count: capacity) + "6",
+                                      pieceCount: capacity + 1, isDark: true, recentChecks: String(capacity))
+        precondition(atBoundary.tile(0, columns: columns).recentOffsets.isEmpty)
+        precondition(atBoundary.tile(1, columns: columns).recentOffsets == [0])
+        precondition(map.tile(last, columns: columns).cells.count == count - last * capacity)
+        let changed = PieceMapView(data: data.dropLast() + "4", pieceCount: count, isDark: false)
+        precondition(first == changed.tile(0, columns: columns))
+        precondition(map.tile(last, columns: columns) != changed.tile(last, columns: columns))
+        let dark = PieceMapView(data: data, pieceCount: count, isDark: true)
+        precondition(first != dark.tile(0, columns: columns))
+
+        let short = PieceMapView(data: "3", pieceCount: 3, isDark: false)
+        precondition(short.breakdown.empty == 2)
+        precondition(short.tile(0, columns: columns).cells.elementsEqual("300".utf8))
+        let long = PieceMapView(data: "033", pieceCount: 1, isDark: false)
+        precondition(long.breakdown.empty == 1 && long.breakdown.verified == 0)
+        precondition(long.tile(0, columns: columns).cells.elementsEqual("0".utf8))
+        let large = PieceMapView(data: "", pieceCount: 25_390, isDark: true)
+        let gutter = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+        for width: CGFloat in [300, 372.5, 561, 563, 600, 800] {
+            let size = CGSize(width: width, height: 374)
+            let columns = large.gridColumns(in: size)
+            precondition(CGFloat(columns * 8) <= width - gutter)
+            precondition(CGFloat((columns + 1) * 8) > width - gutter)
+            precondition(short.gridColumns(in: size) == Int(width / 8))
+        }
+        precondition(large.gridColumns(in: .zero) == 1)
+        let threshold = PieceMapView(data: "", pieceCount: 140, isDark: false)
+        precondition(threshold.gridColumns(in: CGSize(width: 560, height: 16)) == 70)
+        precondition(threshold.gridColumns(in: CGSize(width: 560, height: 15)) < 70)
+        let sparse = PieceMapView.Breakdown(empty: 1, partial: 1, verified: 99_996,
+                                            failed: 1, pending: 1, optimisticVerified: 1)
+        precondition(sparse.segmentWidths(in: 200) == [190, 2, 2, 2, 2, 2])
+        precondition(sparse.segmentWidths(in: 6) == [1, 1, 1, 1, 1, 1])
+        precondition(sparse.segmentWidths(in: 0).allSatisfy { $0 == 0 })
+        precondition(PieceMapView.Breakdown(empty: 1, verified: 3).segmentWidths(in: 100) ==
+                     [75, 0, 0, 0, 0, 25])
+        print("PASS: large piece grids, changed tile detection and short snapshots")
+    }
+
+    @MainActor static func testPieceSwitching() {
+        var navigation = PieceMapView.Navigation()
+        let a = PieceMapView(data: "33333333", pieceCount: 8, isDark: false, transferID: 1)
+        var b = PieceMapView(data: "33333333", pieceCount: 8, isDark: false, transferID: 2)
+        precondition(a != b)
+        navigation.pitch = 16
+        navigation.layer = .requests
+        navigation.select(6, on: a.transferID, reveal: true, unavailable: false)
+        precondition(navigation.jump == 1)
+        precondition(navigation.pin?.index(on: 1, count: 8) == 6)
+        precondition(navigation.pin?.index(on: 1, count: 6) == nil)
+        // The new snapshot must immediately hide the old pin, including the
+        // interval before SwiftUI sends the change notification.
+        precondition(navigation.pin?.index(on: 2, count: 8) == nil)
+        navigation.switchTransfer()
+        precondition(navigation.pin == nil && navigation.layer == .requests && navigation.pitch == 16)
+        navigation.layer = .availability
+        navigation.switchTransfer()
+        precondition(navigation.layer == .availability && navigation.pitch == 16)
+        navigation.select(4, on: b.transferID, reveal: true, unavailable: true)
+        precondition(navigation.layer == .state && navigation.pin?.owner == 2)
+        precondition(navigation.pin?.index(on: 2, count: 8) == 4)
+        navigation.switchTransfer()
+        precondition(navigation.pin == nil && navigation.pitch == 16)
+        let draft = PieceMapView.JumpDraft(owner: a.transferID, text: " 8 ")
+        precondition(draft.target(on: a.transferID, count: 8) == 7)
+        precondition(draft.target(on: a.transferID, count: 7) == nil)
+        precondition(draft.target(on: b.transferID, count: 8) == nil)
+        let large = PieceMapView(data: "", pieceCount: 1_000_000, isDark: false)
+        precondition(large.visibleGrid(in: CGSize(width: 0, height: 600), pitch: 0) == nil)
+        precondition(large.visibleGrid(in: CGSize(width: 400, height: 1), pitch: 6) == nil)
+        precondition(large.visibleGrid(in: CGSize(width: 400, height: 600), pitch: 16)?.pitch == 16)
+
+        // Initial exact states and later overlay/file snapshots arrive
+        // independently. Only the transfer that owns a hit may name its file.
+        let initial = b
+        b.requests = "4:2:1:3:peer"
+        let idle = initial.tile(0, columns: 8)
+        let active = b.tile(0, columns: 8)
+        precondition(initial != b && active.activeOffsets == [4])
+        precondition(idle != active && idle.backgroundCells == active.backgroundCells)
+        let requests = PieceActivity(b.requests, pieceCount: 8)
+        let pinned = b.tile(0, columns: 8, recent: [], activity: requests, selected: 4)
+        precondition(active != pinned && active.backgroundCells == pinned.backgroundCells)
+        let teal = PieceMapView(data: "33336333", pieceCount: 8, isDark: false)
+        let recent = teal.tile(0, columns: 8, recent: [4], activity: requests)
+        let expired = teal.tile(0, columns: 8, recent: [], activity: requests)
+        precondition(recent != expired && recent.backgroundCells == expired.backgroundCells)
+        precondition(recent.backgroundCells != active.backgroundCells)
+        let busy = b
+        b.availability = "BBBBCCCC"
+        precondition(busy != b && b.copies(4) == 2)
+        b.pieceLength = 4
+        b.totalSize = 31
+        b.torrentFormat = "v1"
+        let cache = PieceFileIndex.Cache()
+        let waiting = b
+        precondition(b.byteRange(0, in: cache.index(for: b.files, on: b.transferID)) == nil)
+        b.files = [TorrentFile(index: 0, path: "B", size: 3, padLength: 1),
+                   TorrentFile(index: 1, path: "C", size: 28)]
+        precondition(waiting != b)
+        let index = cache.index(for: b.files, on: b.transferID)
+        precondition(b.byteRange(0, in: index) == 0..<3)
+        precondition(b.byteRange(7, in: index) == 28..<32)
+        precondition(index.matches(0..<4).first?.path == "B")
+        b.files[1].progress = 0.6
+        precondition(index === cache.index(for: b.files, on: b.transferID))
+        var other = b.files
+        other[0].path = "A"
+        let previous = cache.index(for: other, on: a.transferID)
+        precondition(previous !== index && previous.matches(0..<4).first?.path == "A")
+        cache.discardUnlessOwned(by: b.transferID)
+        precondition(b.byteRange(0, in: cache.index(for: [], on: b.transferID)) == nil)
+        print("PASS: piece map preferences survive switches while pins and file metadata stay local")
+    }
+
+    @MainActor static func testPaneInputs() throws {
+        let rows = [Torrent(id: 5, name: "One", state: "downloading", totalSize: 64, pieceCount: 2)]
+        let files = [TorrentFile(path: "One/1", size: 3), TorrentFile(path: "One/2", size: 61)]
+        let store = GUIStore()
+        func sidebar(_ snapshot: [Torrent], id: Int = 5) -> TorrentLibrary {
+            TorrentLibrary(store: store, isDark: false, torrents: snapshot, selectedID: id)
+        }
+        func list(_ snapshot: [TorrentFile], _ torrent: Torrent) -> TorrentFiles {
+            TorrentFiles(store: store, isDark: false, files: snapshot, transferID: 5, torrent: torrent)
+        }
+        let original = sidebar(rows)
+        let table = list(files, rows[0])
+        store.state.pieceRequests = "0:1:0:1"
+        precondition(original == sidebar(rows) && original != sidebar(rows, id: -1))
+        var edited = rows
+        edited[0].downloadRate = 100
+        precondition(original != sidebar(edited) && table == list(files, edited[0]))
+        edited[0].openingSource = true
+        precondition(table != list(files, edited[0]))
+        var changed = files
+        changed[0].priority = "skip"
+        precondition(table != list(changed, rows[0]))
+        var state = GUIState()
+        state.files = files
+        state.peers = [PeerInfo(address: "A"), PeerInfo(address: "B", source: "Incoming")]
+        func replace<T: Encodable>(_ item: T, at index: Int, field: UInt16) throws -> Bool {
+            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))
+            let data = try JSONSerialization.data(withJSONObject: [
+                "previousCount": 2, "indices": [index], "items": [object]] as [String: Any])
+            return guiBridgeApplyPatchField(state: &state, fieldId: field,
+                valueType: guiBridgeValueTypeIndexedArrayUpdate, payload: data)
+        }
+        let updatedFile = try replace(changed[0], at: 0, field: 3)
+        let updatedPeer = try replace(PeerInfo(address: "B", source: "Relayed"), at: 1, field: 4)
+        precondition(updatedFile && state.files[0].priority == "skip" && state.files[1].size == 61)
+        precondition(updatedPeer && state.peers[0].address == "A" && state.peers[1].relayed)
+        let invalid = try replace(PeerInfo(address: "C"), at: 2, field: 4)
+        precondition(!invalid && state.peers[1].address == "B")
+        let json = #"[[3,1,"A/\"item\""],[0,0,"empty"],[4,0,"B"]]"#
+        let index = try JSONDecoder().decode(PieceFileIndex.self, from: Data(json.utf8))
+        precondition(index.hasPadding && index.payload == 7 && index.entries.count == 2)
+        precondition(index.matches(2..<3).first?.path == "A/\"item\"" && index.matches(3..<4).isEmpty)
+        precondition(index.matches(4..<8).first?.path == "B")
+        for bad in [#"[[1,-1,"a"]]"#, #"[[9223372036854775807,1,"a"]]"#, #"[[3,0,"a",4]]"#] {
+            precondition((try? JSONDecoder().decode(PieceFileIndex.self, from: Data(bad.utf8))) == nil)
+        }
+        print("PASS: pane inputs isolate unrelated updates and deferred layouts preserve aligned offsets")
+    }
+
+    @MainActor static func testPieceStrip() {
+        let exact = PieceStrip.columns("0123456", pieceCount: 7, recentChecks: "6", pixelWidth: 450)
+        precondition(exact.count == 7 && exact[0] == PieceStrip.Column())
+        precondition(exact[1].partial == 1 && exact[2].partial == 1)
+        precondition(exact[3].verified == 1 && exact[3].optimistic == 0)
+        precondition(exact[4].failed && exact[5].pending && exact[5].verified == 0)
+        precondition(exact[6].recent && exact[6].optimistic == 1 && exact[6].verified == 1)
+        let one = PieceStrip.columns("3600", pieceCount: 4, pixelWidth: 1)
+        precondition(one.count == 1 && one[0].verified == 0.5 && one[0].optimistic == 0.25)
+        let split = PieceStrip.columns("030", pieceCount: 3, pixelWidth: 2)
+        precondition(split.count == 2 && split.allSatisfy { abs($0.verified - 1.0 / 3) < 1e-8 })
+        // The same triples as the Nim fixture. At 769 pieces the first bin
+        // contains two pieces. Others contain one, including the final bin.
+        let payload = "ggQ/AAAAPAAPAAgAAQ//AAAA" + String(repeating: "AAA", count: 759) + "AAg"
+        let large = PieceStrip.columns(payload, pieceCount: 769, recentChecks: "0,7", pixelWidth: 900)
+        precondition(large.count == 768 && large[0].pending && large[0].recent)
+        precondition(large[0].verified == 32.0 / 63 && large[0].optimistic == large[0].verified)
+        precondition(large[1].verified == 1 && large[2].partial == 1 && large[3].partial == 1)
+        precondition(large[4].failed && large[5].pending && large[6].recent && large[6].optimistic == 1)
+        precondition(large[767].failed && large[766] == PieceStrip.Column())
+        let dense = String(repeating: "QQ0", count: 768)
+        let mixed = PieceStrip.columns(dense, pieceCount: 1_000_000, recentChecks: "999999", pixelWidth: 519)
+        precondition(mixed.count == 519 && mixed[518].recent && !mixed[0].recent)
+        precondition(mixed.allSatisfy { $0.pending && $0.failed && $0.partial > 0 && $0.optimistic > 0 })
+        for invalid in ["", "3", "123", "3X", "é"] {
+            precondition(PieceStrip.columns(invalid, pieceCount: 2, pixelWidth: 10).isEmpty)
+        }
+        precondition(PieceStrip.columns("30", pieceCount: 2, pixelWidth: 0).isEmpty)
+        precondition(PieceStrip.columns("30", pieceCount: -1, pixelWidth: 1).isEmpty)
+        for invalid in ["?AA", "A?A", "AA?", "ABA"] {
+            precondition(PieceStrip.columns(invalid + dense.dropFirst(3), pieceCount: 769, pixelWidth: 1).isEmpty)
+        }
+        var row = Torrent(id: 1, name: "test", state: "downloading")
+        row.totalSize = 400
+        row.pieceCount = 4
+        row.wantedBytes = 200
+        row.wantedProgress = 1
+        row.pctVerified = 0.5
+        row.pieceStrip = "0603"
+        row.recentChecks = "1"
+        let initial = TorrentProgressBar(torrent: row, isDark: false)
+        precondition(row.pieceMapNotice == "Loading piece map…")
+        precondition(initial.selection && initial.pieceStrip == "0603" && initial.recentChecks == "1")
+        precondition(row.sidebarProgress == 1 && initial.help.contains("selected"))
+        row.downloadRate += 1
+        precondition(initial == TorrentProgressBar(torrent: row, isDark: false))
+        row.recentChecks = ""
+        precondition(initial != TorrentProgressBar(torrent: row, isDark: false))
+        row.pieceCount = 0
+        row.metadataPieces = 4
+        row.metadataReceived = 3
+        let metadata = TorrentProgressBar(torrent: row, isDark: false)
+        precondition(metadata.metadata && metadata.pieceStrip.isEmpty && metadata.pctPartial == 0.75)
+        precondition(row.pieceMapNotice == "Waiting for torrent information")
+        row.state = "paused"
+        precondition(row.pieceMapNotice == "Piece map unavailable")
+        print("PASS: exact and compressed piece positions, amber markers and selection progress")
+    }
+
+    @MainActor static func testSheets(file: URL, magnet: String) {
+        // Use the generated store for both directions of the bridge. No StartPoll or
+        // valid add/save action is sent, so this never starts a download or saves a session.
+        let store = GUIStore()
+        store.send(.showAddTorrent)
+        let defaultDir = store.state.downloadDir
+        precondition(store.state.addDownloadDir == defaultDir && !store.state.addPaused)
+        let override = URL(fileURLWithPath: "/tmp/One torrent", isDirectory: true)
+        DownloadFolderPicker.applySelection(override, to: &store.state, perTransfer: true)
+        precondition(store.state.addDownloadDir == override.path && store.state.downloadDir == defaultDir)
+        store.state.addPaused = true
+        store.state.addMagnetLink = "magnet:?xt=invalid"
+        store.send(.addTorrentFromMagnet)
+        precondition(store.state.showAddTorrent && !store.state.addError.isEmpty)
+        precondition(store.state.addPaused && store.state.addDownloadDir == override.path)
+        store.state.addMagnetLink = magnet
+        store.send(.torrentFileSelected(path: file.path))
+        precondition(store.state.addTorrentPath == file.path)
+        precondition(store.state.addMagnetLink.isEmpty && store.state.addError.isEmpty)
+        store.send(.torrentFileSelected(path: ""))
+        precondition(store.state.addTorrentPath.isEmpty)
+        store.state.addMagnetLink = magnet
+        store.send(.hideAddTorrent)
+        store.send(.showAddTorrent)
+        precondition(store.state.addMagnetLink.isEmpty && store.state.addTorrentPath.isEmpty)
+        precondition(store.state.addDownloadDir == defaultDir && !store.state.addPaused)
+        store.send(.hideAddTorrent)
+
+        store.send(.showSettings)
+        let original = store.state
+        precondition(original.showSettings && original.portMappingEnabled && !original.pauseAfterDownload)
+        store.state.portMappingEnabled = false
+        store.state.pauseAfterDownload = true
+        store.state.downloadDir = "relative/path"
+        store.state.listenPort = "70000"
+        store.send(.saveSettings)
+        precondition(store.state.showSettings && !store.state.settingsError.isEmpty)
+        precondition(!store.state.portMappingEnabled && store.state.downloadDir == "relative/path")
+        precondition(store.state.mappingStatus == original.mappingStatus)
+        precondition(store.state.pauseAfterDownload)
+        let folder = URL(fileURLWithPath: "/tmp/Downloads with spaces", isDirectory: true)
+        DownloadFolderPicker.applySelection(folder, to: &store.state)
+        precondition(store.state.downloadDir == folder.path && store.state.settingsError.isEmpty)
+        store.send(.saveSettings)
+        precondition(store.state.showSettings && !store.state.settingsError.isEmpty)
+        store.send(.hideSettings)
+        precondition(!store.state.showSettings)
+        precondition(store.state.portMappingEnabled == original.portMappingEnabled)
+        precondition(store.state.mappingStatus == original.mappingStatus)
+        store.send(.showSettings)
+        precondition(store.state.settingsError.isEmpty && store.state.portMappingEnabled)
+        precondition(!store.state.pauseAfterDownload)
+        precondition(store.state.downloadDir == original.downloadDir && store.state.listenPort == original.listenPort)
+        store.send(.hideSettings)
+        print("PASS: add source selection, folder draft, validation and settings cancellation")
+    }
+
+    @MainActor static func testExternalOpens(file: URL, magnet: String) {
+        let store = GUIStore()
+        let pending = TorrentOpenQueue()
+        let link = URL(string: magnet + "&dn=Example%20file&so=0-2")!
+        let second = URL(fileURLWithPath: "/tmp/über #2.torrent")
+        pending.enqueue(URL(fileURLWithPath: "/tmp/notes.txt"))
+        pending.enqueue(URL(string: "https://example.invalid/ignore.torrent")!)
+        pending.enqueue(file)
+        pending.presentNext(in: store)
+        precondition(!store.state.showAddTorrent) // Wait for restored settings on launch.
+        store.state.downloadDir = "/tmp/Default folder"
+        store.state.pollActive = true
+        pending.presentNext(in: store)
+        precondition(store.state.showAddTorrent && store.state.addTorrentPath == file.path)
+        precondition(store.state.addMagnetLink.isEmpty && store.state.addDownloadDir == store.state.downloadDir)
+        precondition(store.state.torrents.isEmpty)
+
+        store.state.addDownloadDir = "/tmp/Existing draft"
+        store.state.addPaused = true
+        store.state.addError = "Choose another folder"
+        pending.enqueue(link)
+        pending.enqueue(second)
+        pending.presentNext(in: store)
+        precondition(store.state.addTorrentPath == file.path && store.state.addMagnetLink.isEmpty)
+        precondition(store.state.addPaused && store.state.addDownloadDir == "/tmp/Existing draft")
+        precondition(store.state.addError == "Choose another folder")
+        store.send(.hideAddTorrent)
+
+        store.state.showSettings = true
+        pending.presentNext(in: store)
+        precondition(!store.state.showAddTorrent)
+        store.state.showSettings = false
+        store.state.showRemoveConfirm = true
+        pending.presentNext(in: store)
+        precondition(!store.state.showAddTorrent)
+        store.state.showRemoveConfirm = false
+        pending.presentNext(in: store)
+        precondition(store.state.showAddTorrent && store.state.addMagnetLink == link.absoluteString)
+        precondition(store.state.addTorrentPath.isEmpty && store.state.addError.isEmpty)
+        precondition(!store.state.addPaused && store.state.addDownloadDir == store.state.downloadDir)
+        store.send(.hideAddTorrent)
+        pending.presentNext(in: store)
+        precondition(store.state.showAddTorrent && store.state.addTorrentPath == second.path)
+        precondition(store.state.addMagnetLink.isEmpty)
+        store.send(.hideAddTorrent)
+        precondition(!pending.ready(in: store.state) && store.state.torrents.isEmpty)
+        print("PASS: file and magnet confirmations, preserved drafts and queued external opens")
+    }
+
+    @MainActor static func testPiecePixels() {
+        // Inspect the native canvases at both display scales. Shape tests
+        // alone miss disappearing edge columns and overpainted centers.
+        func render<V: View>(_ view: V, scale: CGFloat) -> NSBitmapImageRep {
+            let renderer = ImageRenderer(content: view.environment(\.displayScale, scale))
+            renderer.scale = scale
+            return NSBitmapImageRep(cgImage: renderer.cgImage!)
+        }
+        func pixel(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) -> NSColor {
+            bitmap.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+        }
+        func isAmber(_ c: NSColor) -> Bool {
+            c.alphaComponent > 0.5 && c.redComponent > 0.8 && c.greenComponent > 0.4 && c.blueComponent < 0.3
+        }
+        func isTeal(_ c: NSColor) -> Bool {
+            c.alphaComponent > 0.5 && c.redComponent < 0.4 && c.greenComponent > 0.6 && c.blueComponent > 0.6
+        }
+        var row = Torrent(state: "downloading", totalSize: 1_000_000)
+        for scale: CGFloat in [1, 2] {
+            let factor = Int(scale)
+            row.pieceCount = 100_000
+            row.pieceStrip = String(repeating: "BAA", count: 384) + String(repeating: "/AABAA", count: 192)
+            row.recentChecks = ""
+            let bar = render(TorrentProgressBar(torrent: row, isDark: false).frame(width: 256), scale: scale)
+            let w = bar.pixelsWide, h = bar.pixelsHigh
+            precondition(w == 256 * factor && h == 7 * factor)
+            func density(_ x: Int) -> Int {
+                (0..<h).filter { pixel(bar, x, $0).alphaComponent > 0.5 }.count
+            }
+            precondition(density(0) >= 1 && density(w - 1) >= 1 && density(w / 4) == 1)
+            precondition(density(w * 3 / 4) > 1 && density(w * 3 / 4) < h)
+
+            row.pieceCount = 4
+            row.pieceStrip = "3566"
+            row.recentChecks = "2"
+            let detail = PieceMapView(data: row.pieceStrip, pieceCount: 4, isDark: true, recentChecks: "2")
+            let grid = render(detail.tile(0, columns: 4).frame(width: 32, height: 8), scale: scale)
+            let strip = render(TorrentProgressBar(torrent: row, isDark: true).frame(width: 64), scale: scale)
+            let lastCheck = PieceMapView.Breakdown(verified: 25_389, pending: 1)
+            let summary = render(detail.segmentBar(lastCheck).frame(width: 240), scale: scale)
+            precondition(isAmber(pixel(summary, 239 * factor, summary.pixelsHigh / 2)))
+            for (image, pitch) in [(grid, 8), (strip, 16)] {
+                func center(_ i: Int) -> NSColor {
+                    pixel(image, (i * pitch + pitch / 2) * factor, image.pixelsHigh / 2)
+                }
+                func amberColumn(_ i: Int) -> Bool {
+                    (0..<image.pixelsHigh).contains { y in
+                        isAmber(pixel(image, (i * pitch + pitch / 2) * factor, y))
+                    }
+                }
+                precondition(isAmber(center(1)) && isTeal(center(2)) && isTeal(center(3)))
+                precondition(!amberColumn(0) && amberColumn(1) && amberColumn(2) && !amberColumn(3))
+            }
+        }
+        print("PASS: native canvases render pending, recent, verified and sparse edge pixels at 1× and 2×")
+    }
+
+    @MainActor static func testPieceMapSizing() {
+        let measurements = [72, 96, 68, 64, 53, 65].map { CGSize(width: $0, height: 14) }
+        let legend = PieceMapView.LegendLayout.Metrics(measurements)
+        // The labels and five gaps need exactly 488 points. The next update
+        // may add a digit or arrive while probing a zero-width split pane.
+        precondition(legend.size(in: nil) == CGSize(width: 488, height: 14))
+        precondition(legend.size(in: 488) == legend.size(in: 900))
+        precondition(legend.size(in: 487) == CGSize(width: 487, height: 36))
+        precondition(legend.size(in: 0) == CGSize(width: 0, height: 36))
+        var larger = measurements
+        larger[0].width += 7
+        precondition(PieceMapView.LegendLayout.Metrics(larger).size(in: 488).height == 36)
+        var state = GUIState()
+        var sample = Torrent(id: 1, name: "Test", state: "downloading")
+        sample.pieceCount = 2904
+        sample.optimisticAccepted = 121
+        sample.optimisticConfirmed = 121
+        sample.recentChecks = "0,24,48"
+        state.torrents = [sample]
+        state.selectedTorrentId = sample.id
+        state.pieceMapData = String(repeating: "633314010031300100300000", count: 121)
+        let store = GUIStore(initial: state)
+        // HSplitView measures its children at a very narrow width when a
+        // tab changes. Reserve space for the toolbar, tab bar and status.
+        let host = NSHostingController(rootView: Component_DetailPieces(store: store, isDark: false))
+        for width: CGFloat in [0, 360, 640] {
+            let minimum = host.sizeThatFits(in: CGSize(width: width, height: 0))
+            precondition(minimum.height <= 380, "Pieces cannot shrink at width \(width): \(minimum)")
+        }
+        print("PASS: optimistic summary fits the minimum window on tab changes")
+    }
+
+    @MainActor static func testActionsMenu() {
+        _ = NSApplication.shared
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        let flow = TorrentLocationFlow()
+        func menu(_ ids: Set<Int>) -> LibraryActionsMenu {
+            LibraryActionsMenu(store: store, ids: ids, controls: controls, location: flow)
+        }
+        let button = LibraryActionsMenu.PullDown(frame: .zero, pullsDown: true)
+        button.addItem(withTitle: "Actions")
+        var row = Torrent(id: 3, name: "Linux", state: "downloading", pieceCount: 100)
+        row.queuePriority = "normal"
+        var other = Torrent(id: 4, name: "Other", state: "paused")
+        other.tags = "Linux"
+        store.state.torrents = [row, other]
+        _ = controls.index.rows(store.state.torrents, order: .queue, query: "", filter: .all)
+        button.selection = menu([3])
+        button.prepareMenu()
+        let root = button.menu!
+        let priority = root.item(withTitle: "Queue Priority")!.submenu!
+        let tags = root.item(withTitle: "Tags")!.submenu!
+        precondition(priority.item(withTitle: "Normal")?.state == .on)
+        precondition(priority.item(withTitle: "Finish First")?.state == .off)
+        precondition(tags.item(withTitle: "Linux")?.state == .off)
+        precondition(root.item(withTitle: "Pause") != nil && root.item(withTitle: "Resume") == nil)
+        for i in 1...8 {
+            store.state.torrents[0].downloadRate += 4096
+            store.state.torrents[0].verifiedPieces = i
+            button.selection = menu([3])
+        }
+        button.selection = menu([4])
+        precondition(root.item(withTitle: "Queue Priority")?.submenu === priority)
+        precondition(root.item(withTitle: "Tags")?.submenu === tags)
+        tags.performActionForItem(at: tags.indexOfItem(withTitle: "Add Tag…"))
+        guard case .tag([3]) = controls.editor else { preconditionFailure("An open menu changed its target") }
+        controls.editor = nil
+        button.prepareMenu()
+        precondition(root.item(withTitle: "Resume") != nil && root.item(withTitle: "Pause") == nil)
+        precondition(root.item(withTitle: "Tags")?.submenu?.item(withTitle: "Linux")?.state == .on)
+        button.selection = menu([3, 4])
+        button.prepareMenu()
+        precondition(root.item(withTitle: "Resume Selected") != nil && root.item(withTitle: "Pause Selected") != nil)
+        precondition(root.item(withTitle: "Remove…") == nil)
+        let batchTags = root.item(withTitle: "Tags")!.submenu!
+        store.state.torrents.removeLast()
+        batchTags.performActionForItem(at: batchTags.indexOfItem(withTitle: "Add Tag…"))
+        precondition(controls.editor == nil)
+        store.state.torrents[0].state = "moving"
+        button.prepareMenu()
+        precondition(root.item(withTitle: "Queue Priority")?.isEnabled == false)
+        precondition(root.item(withTitle: "Tags")?.isEnabled == false)
+        print("PASS: Actions keeps submenu identity and targets until the next opening")
+    }
+
+    @MainActor static func main() {
+        precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
+        testActionsMenu()
+        testConnectionSettings()
+        try! testPeerInspector()
+        testTransferStatus()
+        testTransferContrast()
+        testOverview()
+        testChangeLocation()
+        testLibraryStates()
+        testPieceMap()
+        testPieceSwitching()
+        try! testPaneInputs()
+        testPieceStrip()
+        testPiecePixels()
+        testPieceMapSizing()
+        testTransferActivity()
+        try! testComposer()
+        testTorrentDrives()
+        try! testPlayback()
+        try! testTorrentSources()
+        var torrents = [
+            Torrent(id: 1, name: "Linux 10", infoHash: "aabb", state: "paused", progress: 0.6),
+            Torrent(id: 2, name: "Linux 2", state: "downloading", progress: 0.1, downloadRate: 42),
+            Torrent(id: 3, name: "Other", state: "seeding", progress: 1, uploadRate: 20)
+        ]
+        var index = LibraryIndex()
+        func ids(_ order: LibraryOrder, _ query: String = "", _ filter: LibraryFilter = .all) -> [Int] {
+            let rows = index.rows(torrents, order: order, query: query, filter: filter)
+            precondition(rows.allSatisfy { torrents[$0.offset].id == $0.id })
+            return rows.map(\.id)
+        }
+        precondition(ids(.added) == [3, 2, 1])
+        precondition(ids(.progress) == [3, 1, 2])
+        torrents[1].totalSize = 4096
+        torrents[1].pieceCount = 4
+        torrents[1].wantedBytes = 2048
+        torrents[1].wantedProgress = 0.8
+        precondition(ids(.progress) == [3, 2, 1])
+        torrents[1].wantedProgress = 0.5
+        precondition(ids(.progress) == [3, 1, 2])
+        torrents[1].wantedBytes = 4096
+        precondition(ids(.speed) == [2, 3, 1])
+        precondition(ids(.name, " LINUX ") == [2, 1])
+        precondition(ids(.name, "AaBb", .paused) == [1])
+        precondition(ids(.added, "Linux", .seeding).isEmpty)
+        torrents[1].state = "seeding"
+        precondition(ids(.added, "Linux", .seeding) == [2])
+        precondition(ids(.name) == [2, 1, 3])
+        torrents[0].name = "Linux 1"
+        precondition(ids(.name) == [1, 2, 3])
+        precondition(ids(.added, "abc").isEmpty)
+        torrents[2].infoHash = "abcd"
+        precondition(ids(.added, "abc") == [3])
+        precondition(ids(.progress) == [3, 1, 2])
+        torrents[1].progress = 1
+        precondition(ids(.progress) == [3, 2, 1])
+        precondition(ids(.speed) == [2, 3, 1])
+        torrents[0].uploadRate = 50
+        precondition(ids(.speed) == [1, 2, 3])
+        torrents[0].peerCount = 15
+        precondition(ids(.speed) == [1, 2, 3])
+        torrents.swapAt(1, 2)
+        precondition(ids(.speed) == [1, 2, 3])
+        torrents.removeFirst()
+        precondition(ids(.speed) == [2, 3])
+        let magnet = "magnet:?xt=urn:btih:" + String(repeating: "ab", count: 20)
+        let file = URL(fileURLWithPath: "/tmp/example test.TORRENT")
+        precondition(TorrentDropModifier.source(file.dataRepresentation, type: .fileURL) == file.path)
+        precondition(TorrentDropModifier.source(Data(magnet.utf8), type: .url) == magnet)
+        precondition(TorrentDropModifier.source(Data((" " + magnet + "\n").utf8), type: .plainText) == magnet)
+        precondition(TorrentDropModifier.source(Data("unrelated".utf8), type: .plainText) == nil)
+        testExternalOpens(file: file, magnet: magnet)
+        var dropped: [[String]] = []
+        let batch = TorrentDropBatch(count: 4) { dropped.append($0) }
+        batch.receive(magnet, at: 2)
+        batch.receive(nil, at: 1)
+        batch.receive(file.path, at: 0)
+        precondition(dropped.isEmpty)
+        batch.flush()
+        batch.receive("duplicate callback", at: 0)
+        batch.receive("/tmp/late.torrent", at: 3)
+        precondition(dropped == [[file.path, magnet], ["/tmp/late.torrent"]])
+        dropped.removeAll()
+        let largeDrop = TorrentDropBatch(count: 300) { dropped.append($0) }
+        for i in (0..<300).reversed() { largeDrop.receive(String(i), at: i) }
+        precondition(dropped.map(\.count) == [128, 128, 44])
+        precondition(dropped.flatMap { $0 } == (0..<300).map(String.init))
+
+        var state = GUIState()
+        _ = guiReduce(state: &state, action: .openInFinder(torrentId: 7))
+        precondition(state.actionTorrentId == 7)
+        precondition(guiActionTag(.openInFinder(torrentId: 7)) == 29)
+        precondition(guiActionTag(.appShutdown) == 32)
+        precondition(guiActionTag(.checkRouter) == 36)
+        _ = guiReduce(state: &state, action: .setFilePriority(index: 3, priority: "high"))
+        precondition(state.actionTorrentId == 3 && state.actionPriority == "high")
+        _ = guiReduce(state: &state, action: .setAllFilePriorities(priority: "sequential"))
+        precondition(state.actionPriority == "sequential")
+        _ = guiReduce(state: &state, action: .downloadOnlyFile(index: 1))
+        precondition(state.actionTorrentId == 1)
+        let search = FileSearchIndex()
+        var files = [TorrentFile(index: 0, path: "01.bin"), TorrentFile(index: 1, path: "Album/Piece.bin")]
+        precondition(search.rows(files).count == 2)
+        search.query = " PIECE "
+        precondition(search.rows(files).map(\.index) == [1])
+        files[1].progress = 0.75
+        files[1].priority = "high"
+        precondition(search.rows(files).first?.progress == 0.75 && search.rows(files).first?.priority == "high")
+        search.query = "missing"
+        precondition(search.rows(files).isEmpty)
+        search.query = ""
+        precondition(search.rows(files).count == 2)
+        print("PASS: file search keeps original indices and reads live values")
+        _ = guiReduce(state: &state, action: .dropTorrentFile(path: magnet))
+        precondition(state.addTorrentPath == magnet)
+        var draft = GUIState()
+        let late = TorrentDropBatch(count: 2) { sources in
+            _ = guiReduce(state: &draft, action: TorrentDropModifier.dropAction(sources)!)
+        }
+        late.receive("/tmp/batch.torrent", at: 0)
+        late.flush()
+        draft.showAddTorrent = true
+        draft.addTorrentPath = file.path
+        draft.addFilePriorities = #"["skip", "normal"]"#
+        late.receive(magnet, at: 1)
+        precondition(draft.showAddTorrent && draft.addTorrentPath == file.path)
+        precondition(draft.addMagnetLink.isEmpty && draft.addFilePriorities == #"["skip", "normal"]"#)
+        let resolved = try! JSONDecoder().decode([String].self, from: Data(draft.importSources.utf8))
+        precondition(resolved == [magnet])
+        _ = guiReduce(state: &state, action: .dropTorrents(sources: "files"))
+        precondition(state.importSources == "files")
+        _ = guiReduce(state: &state, action: .validateImports(sources: "check", token: "batch"))
+        precondition(state.importSources == "check" && state.importPolicy == "batch")
+        print("PASS: library search, sorting, filters, drops and generated reducers")
+
+        let bridge = GUIBridgeRuntime()
+        precondition(bridge.load(path: CommandLine.arguments[1]))
+        func check(_ action: GUIAction, _ expected: String) {
+            let tag = guiActionTag(action)
+            let fields = guiBridgeEncodeRequestFields(actionTag: tag, state: state)
+            var data = Data()
+            func append<T: FixedWidthInteger>(_ number: T) {
+                withUnsafeBytes(of: number.littleEndian) { data.append(contentsOf: $0) }
+            }
+            append(tag)
+            append(UInt16(fields.count))
+            append(UInt16(0))
+            for field in fields {
+                append(field.fieldId)
+                append(field.valueType)
+                append(UInt8(0))
+                append(UInt32(field.payload.count))
+                data.append(field.payload)
+            }
+            let response = bridge.dispatch(payload: data)
+            precondition(response.status == 0)
+            precondition(String(decoding: response.diagnostics, as: UTF8.self) == expected)
+        }
+        state.addTorrentPath = ""
+        state.addMagnetLink = "magnet:?xt=invalid"
+        check(.addTorrentFromMagnet, "AddTorrentFromMagnet")
+        check(.setFilePriority(index: 3, priority: "high"), "SetFilePriority")
+        check(.downloadOnlyFile(index: 1), "DownloadOnlyFile")
+        check(.setAllFilePriorities(priority: "skip"), "SetAllFilePriorities")
+        check(.setDownloadDir, "SetDownloadDir")
+        check(.torrentFileSelected(path: ""), "TorrentFileSelected")
+        print("PASS: Swift request encoding and Nim bridge dispatch")
+        testSheets(file: file, magnet: magnet)
+        testLibrarySelection()
+        testQueueAndGroups()
+    }
+}
+
+extension TorrentLibraryTests {
+    @MainActor static func testQueueAndGroups() {
+        let hash = String(repeating: "ab", count: 20)
+        var torrents = [
+            Torrent(id: 5, name: "Linux", infoHash: hash, state: "queued", totalSize: 64,
+                    pieceCount: 1, downloadDir: "/A", queuePosition: 2, tags: "ISOs,OS",
+                    trackerHosts: "one.example.org", downloadLimit: 80, uploadLimit: 40),
+            Torrent(id: 12, name: "Manual", infoHash: hash, state: "waiting", totalSize: 64,
+                    pieceCount: 1, downloadDir: "/B", queuePosition: 0,
+                    trackerHosts: "notexample.org", downloadLimit: 90, uploadLimit: 40),
+            Torrent(id: 4, name: "Notes", state: "paused", downloadDir: "/B", queuePosition: 1)
+        ]
+        let rules = [
+            LibraryRule(label: "Host", field: .tracker, pattern: "Example.org"),
+            LibraryRule(label: "os", field: .name, pattern: "linux"),
+            LibraryRule(label: "Books", field: .folder, pattern: "/b")
+        ].compactMap(\.normalized)
+        precondition(LibraryGroup.labels(torrents[0], rules: rules) == ["ISOs", "OS", "Host"])
+        precondition(LibraryGroup.labels(torrents[1], rules: rules) == ["Books"])
+        precondition(LibraryGroup.cleanLabel("One,Two") == nil && LibraryGroup.cleanLabel("  ") == nil)
+        precondition(LibraryGroup.cleanLabel(String(repeating: "A", count: 65)) == nil)
+        precondition(LibraryGroup.tag("Isos").includes(["ISOs"]))
+        precondition(LibraryGroup.tag("Isos").available(in: ["ISOs"]) == .tag("ISOs"))
+        precondition(LibraryGroup.tag("Isos").available(in: ["Books"]) == .all)
+        precondition(LibraryGroup.untagged.available(in: []) == .untagged)
+        precondition(LibraryRule(label: "Test", field: .tracker, pattern: "https://host/path").normalized == nil)
+
+        var index = LibraryIndex()
+        func rows(_ tag: LibraryGroup = .all, _ filter: LibraryFilter = .all) -> [LibraryIndex.Row] {
+            index.rows(torrents, order: .queue, query: "", filter: filter, group: tag, rules: rules)
+        }
+        let order = rows()
+        precondition(order.map(\.id) == [12, 4, 5])
+        precondition(rows(.tag("Books")).map(\.id) == [12, 4])
+        torrents[2].downloadDir = "/A"
+        precondition(rows(.tag("Books")).map(\.id) == [12])
+        precondition(rows(.untagged).map(\.id) == [4])
+        torrents[2].tags = "OS"
+        precondition(rows(.untagged).isEmpty)
+        torrents[2].trackerHosts = "example.org"
+        precondition(rows(.tag("Host")).map(\.id) == [4, 5])
+        torrents[2].trackerHosts = ""
+        precondition(rows(.tag("Host")).map(\.id) == [5])
+        precondition(rows(.all, .queued).map(\.id) == [5] && torrents[0].canPause)
+        precondition(rows(.all, .waiting).map(\.id) == [12] && torrents[1].canPause)
+        precondition(torrents.filter(\.canResumeFromMenu).map(\.id) == [12, 4])
+        _ = rows()
+        torrents[0].queuePosition = 0
+        torrents[1].queuePosition = 2
+        precondition(rows().map(\.id) == [5, 4, 12])
+
+        let controls = TorrentLibraryControls()
+        let store = GUIStore()
+        store.state.torrents = torrents
+        controls.select([5, 12], rows: order, store: store)
+        precondition(controls.selected == [5, 12] && store.state.selectedTorrentId == 12)
+        store.state.detailTab = 4
+        controls.select([5], rows: order, store: store)
+        precondition(store.state.selectedTorrentId == 5 && store.state.detailTab == 4)
+        controls.select([5, 12, 4], rows: order, store: store)
+        let filtered = LibrarySelection(id: 12, rows: Array(order.dropFirst()), total: torrents.count,
+                                        selected: controls.selected)
+        precondition(filtered.hidden && filtered.visible == [4, 5])
+        controls.reconcile(filtered, store: store)
+        precondition(store.state.selectedTorrentId == 4 && store.state.detailTab == 4)
+        let restored = LibrarySelection(id: 4, rows: order, total: torrents.count, selected: controls.selected)
+        precondition(restored.visible == [4, 5]) // A hidden row cannot rejoin a batch on its own.
+        var state = GUIState()
+        precondition(queueMove(order, from: IndexSet(integer: 1), to: 2) == nil)
+        let move = queueMove(order, from: IndexSet([0, 2]), to: 0)!
+        _ = guiReduce(state: &state, action: move)
+        precondition(state.libraryIds == "12,5" && state.libraryOperation == "before" && state.libraryValue == "4")
+        let append = queueMove(order, from: IndexSet(integer: 0), to: order.count)!
+        _ = guiReduce(state: &state, action: append)
+        precondition(state.libraryIds == "12" && state.libraryValue == "-1")
+        let fields = guiBridgeEncodeRequestFields(actionTag: guiActionTag(append), state: state)
+        precondition(fields.contains { $0.payload == Data("before".utf8) })
+        _ = guiReduce(state: &state, action: .library([5, 12], "priority", "first"))
+        precondition(state.libraryIds == "5,12" && state.libraryValue == "first")
+
+        var limits = TransferLimitDraft(Array(torrents.prefix(2)))
+        var goal = torrents[0]
+        goal.seedRatio = 2
+        goal.seedMinutes = 45
+        goal.seededMinutes = 12
+        precondition(goal.seedingSummary == "Ratio 2 or 12 of 45 min")
+        goal.seedGoalMet = true
+        precondition(goal.limitSummary.contains("Reached"))
+        precondition(limits.download.isEmpty && limits.upload == "40")
+        limits.ratio = "1,5"
+        let values = try! JSONSerialization.jsonObject(with: Data(limits.payload!.utf8)) as! [String: NSNumber]
+        precondition(values["downloadLimit"] == nil && values["seedRatio"]?.doubleValue == 1.5)
+        limits.ratio = "NaN"
+        precondition(limits.payload == nil)
+        limits.ratio = "0"
+        limits.minutes = "5256001"
+        precondition(limits.payload == nil)
+        limits.minutes = "0"
+        limits.download = "-1"
+        precondition(limits.payload == nil)
+
+        let parent = URL(fileURLWithPath: "/New", isDirectory: true)
+        let plan = TorrentLocationPlan(rows: Array(torrents.prefix(2)), parent: parent)
+        precondition(plan.canMove && plan.matches(torrents))
+        for moveData in [true, false] {
+            _ = guiReduce(state: &state, action: plan.action(moveData: moveData))
+            precondition(state.libraryIds == "5,12" && state.libraryValue == parent.path)
+            precondition(state.libraryOperation == (moveData ? "move" : "locate"))
+        }
+        torrents[1].name = "Linux"
+        precondition(!plan.matches(torrents))
+        let conflict = TorrentLocationPlan(rows: Array(torrents.prefix(2)), parent: parent)
+        precondition(conflict.duplicateDestination && !conflict.canMove && !conflict.matches(torrents))
+        for pair in [("Linux", "LINUX"), ("Straße", "STRASSE"), ("café", "cafe\u{301}")] {
+            torrents[0].name = pair.0
+            torrents[1].name = pair.1
+            let duplicate = TorrentLocationPlan(rows: Array(torrents.prefix(2)), parent: parent)
+            precondition(duplicate.duplicateDestination && !duplicate.canMove)
+        }
+        print("PASS: queue order, batches, limits, tag rules and reviewed destinations")
+    }
+}

@@ -1,34 +1,36 @@
-component TorrentDetail(isDark: Bool) {
+component TransferTabs(isDark: Bool, active: Int) {
   let bgColor = isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.controlBackgroundColor)
   let dividerColor = isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
   let tabNames = ["Overview", "Files", "Peers", "Trackers", "Pieces"]
 
-  VStack(spacing: 0) {
-    // Tab bar
-    HStack(spacing: 0) {
-      ForEach(items: tabNames, item: tabName, index: idx) {
-        Button(action: SetDetailTab(tab: idx)) {
-          VStack(spacing: 0) {
-            Text(tabName)
-              .font(.system(size: 12, weight: idx == detailTab ? Font.Weight.semibold : Font.Weight.regular))
-              .foregroundColor(idx == detailTab ? Color(token.color.accent) : (isDark ? Color(red: 0.58, green: 0.58, blue: 0.61) : Color.black.opacity(0.4)))
-              .frame(maxWidth: .infinity)
-              .padding(vertical: 10)
-            Rectangle()
-              .fill(idx == detailTab ? Color(token.color.accent) : Color.clear)
-              .frame(height: 2)
-              .cornerRadius(1)
-          }
-          .contentShape(Rectangle())
+  HStack(spacing: 0) {
+    ForEach(items: tabNames, item: tabName, index: idx) {
+      Button(action: SetDetailTab(tab: idx)) {
+        VStack(spacing: 0) {
+          Text(tabName)
+            .font(.system(size: 12, weight: idx == active ? Font.Weight.semibold : Font.Weight.regular))
+            .foregroundColor(idx == active ? Color(token.color.accent) : (isDark ? Color(red: 0.58, green: 0.58, blue: 0.61) : Color.black.opacity(0.4)))
+            .frame(maxWidth: .infinity)
+            .padding(vertical: 10)
+          Rectangle()
+            .fill(idx == active ? Color(token.color.accent) : Color.clear)
+            .frame(height: 2)
+            .cornerRadius(1)
         }
-        .buttonStyle(PlainButtonStyle())
-        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
       }
+      .buttonStyle(PlainButtonStyle())
+      .frame(maxWidth: .infinity)
     }
-    .background(bgColor)
-    .overlay(Rectangle().fill(dividerColor).frame(height: 1), alignment: Alignment.bottom)
+  }
+  .background(bgColor)
+  .overlay(Rectangle().fill(dividerColor).frame(height: 1), alignment: Alignment.bottom)
+}
 
-    // Tab content
+component TorrentDetail(isDark: Bool) {
+  let bgColor = isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.controlBackgroundColor)
+  VStack(spacing: 0) {
+    TransferTabs(isDark: isDark, active: detailTab)
     if detailTab == 0 {
       DetailOverview(isDark: isDark)
     } else if detailTab == 1 {

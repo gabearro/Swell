@@ -21,3 +21,4 @@ __pycache__/
 /deps/boringssl-src/
 /tests/**/test_*
 !/tests/**/*.nim
+!/tests/**/*.swift

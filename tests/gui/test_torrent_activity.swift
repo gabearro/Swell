@@ -1,0 +1,240 @@
+import AppKit
+import SwiftUI
+
+extension TorrentLibraryTests {
+    @MainActor static func testTransferActivity() {
+        let wire = #"""
+        {"id":5,"diagnosis":"Waiting for disk",
+         "resumeReason":"Coarse file timestamps require verification.",
+         "samples":[
+           {"time":1,"down":5000,"up":1,"disk":300},
+           {"time":121,"down":200,"up":30,"verified":150,"disk":160,"read":100,"hash":180,
+            "queueBytes":1024,"queueDepth":2,"queueLimit":4096,"diskWaitMs":1.25,
+            "peers":8,"interested":5,"choked":2,"pending":3,"requests":15,"requestTarget":45,
+            "received":8000,"verifiedBytes":6200,"duplicateBytes":40,"samplesSent":10,"sampledBytes":128,
+            "resumeHits":25,"resumeMisses":12,"sampleSpacing":64},
+           {"time":91,"down":250,"up":40,"received":0,"duplicateBytes":0},
+           {"time":117,"down":240,"up":50,"received":10,"duplicateBytes":20}],
+         "events":[
+           {"time":10,"kind":"network","message":"Connected"},
+           {"time":12,"kind":"nat","message":"No gateway","level":"warning"},
+           {"time":11,"kind":"tracker","message":"Failed","level":"error"},
+           {"time":13,"kind":"holepunch","message":"Connected"}]}
+        """#
+        precondition(TransferTrace.decode("", for: 5) == nil)
+        precondition(TransferTrace.decode("{", for: 5) == nil)
+        precondition(TransferTrace.decode(wire, for: 6) == nil)
+        let trace = TransferTrace.decode(wire, for: 5)!
+        precondition(trace.diagnosis == "Waiting for disk")
+        precondition(trace.resumeReason == "Coarse file timestamps require verification.")
+        precondition(trace.history(kind: "all").map(\.time) == [13, 12, 11, 10])
+        precondition(trace.history(kind: "nat").first?.level == "warning")
+        precondition(trace.history(kind: "tracker").first?.level == "error")
+        precondition(trace.history(kind: "holepunch").count == 1)
+        precondition(trace.history(kind: "other").isEmpty)
+        precondition(trace.recent(seconds: 30).map(\.time) == [91, 117, 121])
+        precondition(trace.samples.last?.duplicateShare == 0.005)
+        precondition(trace.samples[1].duplicateShare == nil && trace.samples[2].duplicateShare == nil)
+        precondition(trace.samples.last?.sampleSpacing == 64 && trace.samples.last?.verifiedBytes == 6200)
+        precondition(trace.samples.last?.queueDepth == 2 && trace.samples.last?.queueLimit == 4096)
+        precondition(trace.samples.last?.interested == 5 && trace.samples.last?.choked == 2)
+        let plot = ActivityPlot(trace, metric: .traffic, seconds: 30, dark: false)
+        precondition(plot.times == [91, 117, 121] && plot.maximum == 250)
+        precondition(plot.position(0) == 0 && plot.position(2) == 1)
+        precondition(plot.position(1) > 0.85 && plot.nearest(to: 0.89) == 1)
+        precondition(plot.lines[2].values == [nil, nil, 150])
+        let maxima: [ActivityMetric: Double] = [.traffic: 5000, .storage: 300, .requests: 45,
+                                                .queue: 1024, .peers: 8, .latency: 1.25, .pending: 3]
+        for metric in ActivityMetric.allCases {
+            let series = ActivityPlot(trace, metric: metric, seconds: 120, dark: true)
+            precondition(series.maximum == maxima[metric])
+            precondition(metric.format(nil) == "—" && metric.format(-1) == "—")
+        }
+        let empty = TransferTrace.decode(#"{"id":5,"samples":[],"events":[]}"#, for: 5)!
+        let blank = ActivityPlot(empty, metric: .traffic, seconds: 120, dark: false)
+        precondition(blank.lines.isEmpty && blank.nearest(to: 1) == nil)
+
+        var torrent = Torrent(id: 5, optimisticAccepted: 8, optimisticConfirmed: 3,
+                              optimisticRejected: 1, optimisticPending: 2)
+        precondition(CheckOutcomes(torrent).confirmationShare == 0.75)
+        precondition(CheckOutcomes(Torrent()).confirmationShare == nil)
+        let dashboard = TransferActivity(torrent: torrent, encoded: wire, isDark: false)
+        torrent.name = "Name changed"
+        precondition(TransferActivity(torrent: torrent, encoded: wire, isDark: false) == dashboard)
+        torrent.optimisticPending = 1
+        precondition(TransferActivity(torrent: torrent, encoded: wire, isDark: false) != dashboard)
+        let fit = NSHostingController(rootView: dashboard).sizeThatFits(in: CGSize(width: 320, height: 900))
+        precondition(fit.width <= 320 && fit.height > 100, "Activity card at narrow width: \(fit)")
+        print("PASS: sampled graph windows, diagnostics, event filters and selection changes")
+        testActivityGraph()
+        testPieceExplorer()
+        testScheduleDraft()
+    }
+
+    @MainActor private static func testActivityGraph() {
+        // A paused transfer must not draw a steady rate across missing time.
+        let json = #"""
+        {"id":5,"events":[],"samples":[
+            {"time":100,"down":100,"up":0},
+            {"time":110,"down":66,"up":0},
+            {"time":111,"down":66,"up":0},
+            {"time":113,"down":66,"up":0},
+            {"time":120,"down":66,"up":0}]}
+        """#
+        let trace = TransferTrace.decode(json, for: 5)!
+        let plot = ActivityPlot(trace, metric: .traffic, seconds: 20, dark: false)
+        for scale: CGFloat in [1, 2] {
+            let graph = ActivityGraph(plot: plot).frame(width: 200, height: 100)
+            let renderer = ImageRenderer(content: graph.environment(\.displayScale, scale))
+            renderer.scale = scale
+            let bitmap = NSBitmapImageRep(cgImage: renderer.cgImage!)
+            func hasLine(at x: Int) -> Bool {
+                (3..<(bitmap.pixelsHigh - 3)).contains { y in
+                    bitmap.colorAt(x: Int(scale) * x, y: y)!.alphaComponent > 0.6
+                }
+            }
+            precondition(!hasLine(at: 50) && hasLine(at: 114) && !hasLine(at: 160))
+        }
+        print("PASS: sampled chart renders pauses as gaps at 1× and 2×")
+    }
+
+    @MainActor private static func testScheduleDraft() {
+        precondition(TransferScheduleRule.decode("") == [] && TransferScheduleRule.decode("[]") == [])
+        precondition(TransferScheduleRule.decode("malformed") == nil)
+        let wire = #"[{"name":"Evening","days":65,"start":1380,"end":120,"download":1024,"upload":0}]"#
+        let rules = TransferScheduleRule.decode(wire)!
+        var draft = ScheduleDraft(rules[0])
+        precondition(draft.usesDay(0) && draft.usesDay(6) && !draft.usesDay(1))
+        precondition(draft.timing.contains("Overnight"))
+        for minutes in [0, 1, 59, 120, 1399, 1439] {
+            precondition(ScheduleDraft.minutes(ScheduleDraft.clock(minutes)) == minutes)
+        }
+        draft.start = draft.end
+        precondition(draft.timing.contains("24 hours"))
+        draft.setDay(6, on: false)
+        draft.setDay(0, on: false)
+        precondition(draft.days == 0 && draft.issue != nil && ScheduleDraft.encode([draft]) == nil)
+        draft.setDay(4, on: true)
+        precondition(draft.days == 16 && draft.issue == nil)
+        for invalid in ["", "-1", "1.5", "10000001"] {
+            draft.upload = invalid
+            precondition(ScheduleDraft.encode([draft]) == nil)
+        }
+        draft.upload = "10000000"
+        draft.name = "  Friday  "
+        let allDay = TransferScheduleRule(name: "Friday", days: 16, start: 120, end: 120,
+                                          download: 1024, upload: 10_000_000)
+        let staged = ScheduleDraft.encode([draft, ScheduleDraft(rules[0])])!
+        precondition(TransferScheduleRule.decode(staged) == [allDay, rules[0]])
+        precondition(ScheduleDraft.encode(Array(repeating: draft, count: 129)) == nil)
+        draft.name = String(repeating: "☀️", count: 65)
+        precondition(draft.issue != nil)
+        draft.name = String(repeating: "🌙", count: 128)
+        precondition(draft.issue == nil && ScheduleDraft.encode(Array(repeating: draft, count: 128)) == nil)
+        var state = GUIState()
+        state.scheduleRules = wire
+        state.activeSchedule = "Evening"
+        state.maxConcurrent = "4"
+        let store = GUIStore(initial: state)
+        let row = NSHostingController(rootView: TransferScheduleSettings(store: store))
+        let size = row.sizeThatFits(in: CGSize(width: 440, height: 100))
+        precondition(size.width <= 440 && size.height <= 70)
+        precondition(store.state.scheduleRules == wire && store.state.activeSchedule == "Evening" &&
+                     store.state.maxConcurrent == "4")
+        print("PASS: schedule order, local minutes, day masks and invalid drafts")
+    }
+
+    @MainActor private static func testPieceExplorer() {
+        let sparse = "6:0:2:2::1.5:host1|%3A%3A1,3:4:1:3:peer1|peer2::host1,0:1:0:1,7:1:0:1"
+        let activity = PieceActivity(sparse, pieceCount: 7)
+        precondition(activity.active == [0, 3])
+        precondition(activity.next(after: nil) == 0 && activity.next(after: 0) == 3)
+        precondition(activity.next(after: 3) == 0 && activity.next(after: 6) == 0)
+        precondition(activity.records[3]?.requesters == ["peer1", "peer2"])
+        precondition(activity.records[3]?.contributors == ["host1"])
+        precondition(activity.records[3]?.blocks == "1 of 3 blocks")
+        precondition(activity.records[3]?.verificationMs == nil)
+        precondition(activity.records[6]?.verificationMs == 1.5)
+        precondition(activity.records[6]?.contributors == ["host1", "::1"])
+        let malformed = PieceActivity("oops,-1:2:2:4,1::0:1,2:0:4:1:stale:nan", pieceCount: 3)
+        precondition(malformed.next(after: nil) == nil && malformed.records.count == 1)
+        precondition(malformed.records[2]?.requesters.isEmpty == true)
+        precondition(malformed.records[2]?.blocks == nil && malformed.records[2]?.verificationMs == nil)
+
+        let files = [TorrentFile(index: 0, path: "A", size: 23, padLength: 9),
+                     TorrentFile(index: 1, path: "Empty", size: 0),
+                     TorrentFile(index: 2, path: "B", size: 12, padLength: 4),
+                     TorrentFile(index: 3, path: "C", size: 51)]
+        let index = PieceFileIndex(files)
+        var map = PieceMapView(data: "1121356", pieceCount: 7, isDark: false,
+                               recentChecks: "6", availability: "ABCEH+/", requests: sparse,
+                               pieceLength: 16, totalSize: 86, files: files, transferID: 8,
+                               torrentFormat: "v2")
+        precondition(map.byteRange(-1, in: index) == nil && map.byteRange(7, in: index) == nil)
+        precondition(map.byteRange(6, in: index) == 96..<99)
+        precondition(map.byteRange(1, in: index) == 16..<23)
+        precondition(map.byteRange(2, in: index) == 32..<44)
+        precondition(map.byteRange(2, in: PieceFileIndex([])) == nil)
+        precondition(index.matches(map.byteRange(1, in: index)!).map(\.path) == ["A"])
+        precondition(index.matches(23..<32).isEmpty)
+        precondition(index.matches(32..<44).map(\.path) == ["B"])
+        var legacy = map
+        legacy.torrentFormat = "Hybrid"
+        precondition(legacy.byteRange(6, in: index) == 96..<99)
+        legacy = PieceMapView(data: "112135", pieceCount: 6, isDark: false,
+                              pieceLength: 16, totalSize: 86, files: files, torrentFormat: "v1")
+        legacy.files[0].padLength = 0
+        legacy.files[2].padLength = 0
+        let packed = PieceFileIndex(legacy.files)
+        precondition(legacy.byteRange(5, in: packed) == 80..<86)
+        precondition(packed.matches(legacy.byteRange(2, in: packed)!).map(\.path) == ["B", "C"])
+        let padded = PieceFileIndex([TorrentFile(index: 0, path: "A", size: 2),
+                                     TorrentFile(index: 1, path: "B", size: 11, padLength: 3),
+                                     TorrentFile(index: 2, path: "C", size: 73)])
+        precondition(legacy.byteRange(0, in: padded) == 0..<13)
+        precondition(padded.matches(legacy.byteRange(0, in: padded)!).map(\.path) == ["A", "B"])
+        precondition(legacy.byteRange(5, in: padded) == 80..<89)
+        precondition(map.copies(0) == 0 && map.copies(5) == 62 && map.copies(6) == 63)
+        precondition(map.status(5) == "Check pending" && map.status(6).contains("Verified"))
+        precondition(map.selectionDescription(nil, activity: activity) == "No piece selected")
+        precondition(map.selectionDescription(7, activity: activity) == "No piece selected")
+        precondition(map.selectionDescription(3, activity: activity) ==
+                     "Piece 4 of 7, Partial, 4 peers, 1 of 3 blocks, 4 requests")
+        precondition(map.selectionDescription(6, activity: activity).contains("63 or more peers"))
+        let state = map.tile(0, columns: 4)
+        precondition(state.activeOffsets == [0, 3] && state.recentOffsets == [6])
+        let heat = map.tile(0, columns: 4, recent: [6], activity: activity, layer: .availability)
+        precondition(heat.cells.elementsEqual("0123344".utf8))
+        precondition(heat.activeOffsets.isEmpty && heat.recentOffsets.isEmpty)
+        let load = map.tile(0, columns: 4, recent: [6], activity: activity, layer: .requests,
+                            pitch: 16, selected: 3)
+        precondition(load.cells.elementsEqual("1003000".utf8))
+        precondition(load.pitch == 16 && load.selectedOffset == 3)
+        precondition(map.automaticPitch(in: CGSize(width: 480, height: 240)) == 24)
+        precondition(map.automaticPitch(in: CGSize(width: 140, height: 20)) == 20)
+        precondition(map.automaticPitch(in: .zero) == 8)
+        let large = PieceMapView(data: "", pieceCount: 1_000_000, isDark: true)
+        precondition(large.automaticPitch(in: CGSize(width: 1200, height: 850)) == 8)
+        let first = PieceMapView.Grid(count: 3, columns: 20, pitch: 24, height: 240)
+        precondition(first.piece(in: 0, at: CGPoint(x: 70, y: 22)) == 2)
+        let grid = PieceMapView.Grid(count: 7, columns: 3, pitch: 16, height: 48)
+        precondition(grid.tileCount == 2 && grid.capacity == 6)
+        precondition(grid.piece(in: 0, at: CGPoint(x: 47, y: 30)) == 5)
+        precondition(grid.piece(in: 0, at: CGPoint(x: 48, y: 0)) == nil)
+        precondition(grid.piece(in: 1, at: .zero) == 6)
+        precondition(grid.piece(in: 1, at: CGPoint(x: 16, y: 0)) == nil)
+        let layout = NSHostingController(rootView: map)
+        let minimum = layout.sizeThatFits(in: CGSize(width: 360, height: 0))
+        precondition(minimum.width <= 360 && minimum.height <= 280, "Narrow map: \(minimum)")
+        var same = map
+        same.files[0].progress = 0.5
+        precondition(map == same)
+        same.transferID += 1
+        precondition(map != same)
+        map.availability = ""
+        precondition(map.copies(0) == nil)
+        map.totalSize = .infinity
+        precondition(map.byteRange(0, in: index) == nil)
+        print("PASS: request snapshots, heatmap tiles, zoom hit testing and padded file ranges")
+    }
+}

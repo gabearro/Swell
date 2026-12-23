@@ -1,16 +1,19 @@
 component TorrentApp {
   @Environment(.colorScheme) colorScheme: ColorScheme
   let isDark = colorScheme == ColorScheme.dark
-  let dividerColor = isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
 
   VStack(spacing: 0) {
     Toolbar(isDark: isDark)
 
-    NavigationSplitView {
-      TorrentSidebar(isDark: isDark)
-        .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
+    // Keep the detail tabs below the macOS titlebar material.
+    HSplitView {
+      if sidebarVisible {
+        TorrentSidebar(isDark: isDark)
+          .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
+      }
       if hasSelection {
         TorrentDetail(isDark: isDark)
+          .frame(minWidth: 360, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
       } else {
         // Empty state — detail pane
         VStack(spacing: 20) {
@@ -37,20 +40,23 @@ component TorrentApp {
         .background(isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.controlBackgroundColor))
       }
     }
-    .navigationSplitViewStyle(ProminentDetailNavigationSplitViewStyle())
 
     StatusBar(isDark: isDark)
   }
+  // Keep the window's declared minimum stable as each tab is measured.
+  .frame(minWidth: 800, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
   .background(isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.windowBackgroundColor))
 
   .sheet(isPresented: showAddTorrent) { AddTorrentSheet(isDark: isDark) }
   .sheet(isPresented: showSettings) { SettingsSheet(isDark: isDark) }
 
-  .alert("Remove this torrent?", isPresented: showRemoveConfirm) {
+  .alert(removalPrompt(torrents, actionTorrentId, showRemoveConfirm), isPresented: showRemoveConfirm) {
     Button("Cancel", role: ButtonRole.cancel, action: HideRemoveConfirm) {}
     Button("Remove", role: ButtonRole.destructive, action: ConfirmRemove) {}
   }
 
+  .modifier(TorrentLibraryScope())
   .modifier(TorrentDropModifier(store: store))
+  .modifier(TorrentDesktopHosting(store: store))
   .onAppear(perform: StartPoll)
 }

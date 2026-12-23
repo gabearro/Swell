@@ -4,7 +4,7 @@ import ../../examples/gui/torrent/bridge
 type RequestField = tuple[fieldId: uint16, valueType: uint8, payload: seq[byte]]
 
 const
-  tagSetDownloadDir = 19'u32
+  tagSetDownloadDir = 22'u32
   fldDownloadDir = 12'u16
   bridgeTypeString = 4'u8
 

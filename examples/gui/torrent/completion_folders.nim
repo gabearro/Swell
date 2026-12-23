@@ -1,0 +1,233 @@
+## Included by bridge.nim. A route is captured once for each new torrent.
+## No polling, filesystem probes or allocation per idle transfer.
+proc requestLocationChange(id: int, request: LocationRequest)
+proc ensureEventLoop()
+
+proc sameParent(a, b: string): bool =
+  a.len > 0 and b.len > 0 and a.expandTilde.normalizedPath == b.expandTilde.normalizedPath
+
+proc automaticFolders(): bool =
+  gRuntime.incompleteDir.len > 0 or gRuntime.completedDir.len > 0
+
+proc folderRoute(): FolderCheck =
+  result = FolderCheck(working: gDownloadDir, completed: gDownloadDir,
+    workingVolume: gRuntime.defaultVolumeId, completedVolume: gRuntime.defaultVolumeId)
+  if gRuntime.incompleteDir.len > 0:
+    result.working = gRuntime.incompleteDir
+    result.workingVolume = gRuntime.incompleteVolumeId
+  if gRuntime.completedDir.len > 0:
+    result.completed = gRuntime.completedDir
+    result.completedVolume = gRuntime.completedVolumeId
+
+proc unpinnedDrive(path, volume: string): bool =
+  when defined(macosx):
+    return volume.len == 0 and path.expandTilde.normalizedPath.startsWith("/Volumes/")
+  else:
+    return false
+
+proc downloadRoute(folder, seedSource: string): tuple[working, workingVolume, issue: string,
+                                                     completion: CompletionMove] =
+  result.working = folder
+  if not automaticFolders() or seedSource.len > 0 or not sameParent(folder, gDownloadDir): return
+  let route = folderRoute()
+  if folderSyntaxProblem(route.working).len > 0 or folderSyntaxProblem(route.completed).len > 0 or
+      sameParent(route.working, route.completed) or
+      unpinnedDrive(route.working, route.workingVolume) or
+      unpinnedDrive(route.completed, route.completedVolume):
+    result.issue = "Check your incomplete and completed download folders in Settings."
+    return
+  result.working = route.working
+  result.workingVolume = route.workingVolume
+  result.completion = CompletionMove(target: route.completed.expandTilde.normalizedPath,
+                                     volumeId: route.completedVolume)
+
+proc checkCompletionFolders(draft: FolderCheck): FolderCheck {.gcsafe.} =
+  ## Run only for a changed route on a blocking worker. In particular a
+  ## disconnected drive never prevents an unrelated bandwidth settings edit.
+  proc check(path, expected, label: string): tuple[parent, volumeId: string] =
+    result = inspectDestination(path)
+    if not dirExists(result.parent):
+      raise newException(ValueError, "Choose an existing folder for " & label & ".")
+    if (expected.len > 0 and result.volumeId != expected) or
+        unpinnedDrive(result.parent, result.volumeId):
+      raise newException(ValueError, "Cannot confirm the original drive for " & label & ".")
+  let source = check(draft.working, draft.workingVolume, "incomplete downloads")
+  let target = check(draft.completed, draft.completedVolume, "completed downloads")
+  if source.parent == target.parent or getFileInfo(source.parent).id == getFileInfo(target.parent).id:
+    raise newException(ValueError, "Choose different folders for incomplete and completed downloads.")
+  result = FolderCheck(working: source.parent, completed: target.parent,
+    workingVolume: source.volumeId, completedVolume: target.volumeId)
+
+proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil) =
+  # An admission can pin the default while a settings check is outstanding.
+  gRuntime.defaultVolumeId = if sameParent(gDownloadDir, committed["downloadDir"].getStr):
+                               jStr(committed, "volumeId", "")
+                             else: ""
+  if checked != nil:
+    # Normalize optional paths to the actual mount. Changing a symlink after
+    # Save must not redirect a later automatic move to a different drive.
+    if gRuntime.incompleteDir.len > 0:
+      gRuntime.incompleteDir = checked.working
+      gRuntime.incompleteVolumeId = checked.workingVolume
+    else:
+      if not sameParent(gDownloadDir, checked.working): gDownloadDir = checked.working
+      gRuntime.defaultVolumeId = checked.workingVolume
+    if gRuntime.completedDir.len > 0:
+      gRuntime.completedDir = checked.completed
+      gRuntime.completedVolumeId = checked.completedVolume
+    else:
+      if not sameParent(gDownloadDir, checked.completed): gDownloadDir = checked.completed
+      gRuntime.defaultVolumeId = checked.completedVolume
+  if gRuntime.incompleteDir.len == 0: gRuntime.incompleteVolumeId = ""
+  if gRuntime.completedDir.len == 0: gRuntime.completedVolumeId = ""
+  ensureEventLoop()
+  # Commit one command for the entire draft, including limits and NAT.
+  # A failed validation or a full mailbox must leave running clients alone.
+  let accepted = if protocolChanges(committed, settingsJson()):
+    enqueueNetworkChange(ConnectionTask(operation: "apply-protocols"))
+  else:
+    enqueueCommand(BridgeCommand(kind: cmdSaveSettings, config: configSnapshot(),
+      incomingPeersEnabled: gRuntime.incomingPeersEnabled,
+      portMappingEnabled: gRuntime.portMappingEnabled, pauseAfterDownload: gRuntime.pauseAfterDownload))
+  if not accepted:
+    restoreSettings(committed)
+    gRuntime.settingsError = gStatusText
+    gShowSettings = true
+    return
+  gRuntime.settingsError = ""
+  gShowSettings = false
+  if checked != nil: markDirty(dmSettings)
+  showNotice("Settings saved")
+  gRuntime.scheduleMinute = -1
+  markDirty(dmSchedule)
+  reconcileQueue()
+  saveSession()
+
+proc saveFolderSettings(committed: JsonNode) =
+  gRuntime.folderDraft = nil
+  gDownloadDir = gDownloadDir.strip()
+  let previous = committed["downloadDir"].getStr
+  gRuntime.settingsError = validateSettings(previous)
+  if gRuntime.settingsError.len > 0:
+    restoreSettings(committed)
+    gShowSettings = true
+    return
+  let oldWorking = jStr(committed, "incompleteDir", "")
+  let oldCompleted = jStr(committed, "completedDir", "")
+  if not automaticFolders() or (gRuntime.incompleteDir == oldWorking and
+      gRuntime.completedDir == oldCompleted and sameParent(previous, gDownloadDir)):
+    applyDownloadSettings(committed)
+    return
+
+  # Keep the committed settings live while the worker checks the draft.
+  # A Save after Cancel gets a new generation even for the same two paths.
+  let route = folderRoute()
+  proc previousVolume(path: string): string =
+    if sameParent(path, previous): return jStr(committed, "volumeId", "")
+    if sameParent(path, oldWorking): return jStr(committed, "incompleteVolumeId", "")
+    if sameParent(path, oldCompleted): return jStr(committed, "completedVolumeId", "")
+  route.workingVolume = previousVolume(route.working)
+  route.completedVolume = previousVolume(route.completed)
+  let draft = settingsJson()
+  restoreSettings(committed)
+  gShowSettings = true
+  if sameParent(route.working, route.completed):
+    gRuntime.settingsError = "Choose different folders for incomplete and completed downloads."
+    return
+  ensureEventLoop()
+  inc gRuntime.folderGeneration
+  if enqueueCommand(BridgeCommand(kind: cmdReadVolume, intParam: -1,
+      folders: route, metadataGeneration: gRuntime.folderGeneration)):
+    gRuntime.folderDraft = draft
+    gRuntime.settingsError = "Checking download folders…"
+  else:
+    gRuntime.settingsError = gStatusText
+
+proc finishFolderSettings(evt: UiEvent) =
+  if gRuntime.folderDraft == nil or evt.metadataGeneration != gRuntime.folderGeneration: return
+  let draft = move gRuntime.folderDraft
+  markDirty(dmFolderReply)
+  if evt.text.len > 0 or evt.folders == nil:
+    gRuntime.settingsError = if evt.text.len > 0: evt.text else: "Could not check the download folders."
+    return
+  let committed = settingsJson()
+  # The independent index control may have changed during the folder check.
+  draft["dhtIndexEnabled"] = committed["dhtIndexEnabled"]
+  restoreSettings(draft)
+  applyDownloadSettings(committed, evt.folders)
+
+proc selectionFinished(ts: TorrentState): bool =
+  ts.pieceCount > 0 and ts.verifiedPieces > 0 and
+    ((ts.progress >= 1 and ts.verifiedPieces == ts.pieceCount) or
+     (ts.wantedBytes > 0 and ts.wantedRemaining == 0 and ts.wantedProgress >= 1)) and
+    (ts.filePriorities.len == 0 or ts.filePriorities.anyIt(it != "skip"))
+
+proc editingSelection(ts: var TorrentState) =
+  let plan = ts.completion
+  plan.due = false
+  if ts.clientActive: inc plan.pendingSelections
+  if plan.skippedOnDisk.len == 0:
+    plan.skippedOnDisk = newSeq[bool](ts.fileInfo.len)
+    for i, priority in ts.filePriorities:
+      if i < plan.skippedOnDisk.len: plan.skippedOnDisk[i] = priority == "skip"
+
+proc noteCompletion(ts: var TorrentState) =
+  if ts.completion == nil or ts.location != nil or ts.removalPending or
+      ts.completion.issue.len > 0 or ts.completion.pendingSelections > 0 or
+      ts.metadataPending or ts.recheckPending: return
+  # A verified shared piece can still store skipped bytes as .part files.
+  # Only the active worker promotes them into newly selected files.
+  if ts.clientActive:
+    ts.completion.skippedOnDisk = @[]
+  else:
+    for i, skipped in ts.completion.skippedOnDisk:
+      if skipped and (i >= ts.filePriorities.len or ts.filePriorities[i] != "skip"):
+        ts.completion.due = false
+        return
+  ts.completion.due = ts.selectionFinished
+  if ts.completion.due and not gRuntime.shuttingDown:
+    gRuntime.completionQueue.add(ts.id)
+
+proc selectionApplied(ts: var TorrentState) =
+  if ts.completion != nil and ts.completion.pendingSelections > 0:
+    dec ts.completion.pendingSelections
+    if ts.completion.pendingSelections == 0: ts.completion.skippedOnDisk = @[]
+
+proc beginAutoPause(ts: var TorrentState) =
+  # A completion for an earlier selection can be queued before the user
+  # chooses more files. Reopen with the new selection unless manually paused.
+  let stale = ts.completion != nil and ts.completion.pendingSelections > 0
+  if ts.completion != nil: ts.completion.due = not stale
+  if ts.location != nil: ts.location.resume = false
+  ts.queueAfterPause = stale and (not ts.pausePending or ts.queueAfterPause)
+  ts.pausePending = true
+  ts.waitForVolume = false
+
+proc reportCompletionIssue(ts: var TorrentState, reason: string) =
+  if ts.completion == nil: return
+  # Persist the failure separately from the active client's transient errors.
+  # Reopening an old seed must not retry a collision every time it reports 100%.
+  ts.completion.issue = "Could not move to " & ts.completion.target & ". " & reason &
+    " The original location is unchanged. Use Change Download Folder to try again."
+  showNotice(ts.completion.issue)
+
+proc scheduleCompletedMoves(): bool =
+  # Coalesce terminal progress, tracker completion and auto-pause events at
+  # the end of one drain. Let an in-flight pause supply its final snapshot.
+  let pending = move gRuntime.completionQueue
+  for id in pending:
+    let ts = findTorrentById(id)
+    if ts == nil or ts.completion == nil or not ts.completion.due or
+        ts.completion.issue.len > 0 or ts.location != nil or ts.seedSource.len > 0 or
+        ts.pausePending or ts.removalPending or ts.volumePending or ts.recheckPending or
+        ts.completion.pendingSelections > 0 or ts.openingSource or ts.waitForVolume or
+        ts.status notin {tsSeeding, tsSelected, tsPaused, tsQueued} or
+        (not ts.paused and not ts[].selectionFinished): continue
+    # A persisted auto-pause may precede the terminal progress event. The
+    # worker rechecks every selected piece in staging before publication.
+    requestLocationChange(id, LocationRequest(target: ts.completion.target, automatic: true,
+      moveData: true, hasChoice: true, targetVolume: ts.completion.volumeId))
+    if ts.location == nil and ts.completion.issue.len == 0:
+      ts[].reportCompletionIssue(gStatusText)
+      markDirty(dmTorrents)
+    result = true
