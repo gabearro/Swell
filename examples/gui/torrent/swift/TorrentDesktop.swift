@@ -229,11 +229,15 @@ struct TorrentDesktopSettings: View {
 
     var body: some View {
         Section {
+            // Swift 6.3.3 crashes in IRGen when converting the main-actor
+            // methods directly to Binding<Bool> setters. Keep them inline.
             Toggle("Keep transfers running when the window closes",
-                   isOn: Binding(get: { desktop.menuEnabled }, set: desktop.setMenuEnabled))
+                   isOn: Binding(get: { desktop.menuEnabled },
+                                 set: { desktop.setMenuEnabled($0) }))
                 .accessibilityHint("Shows CPS Torrent in the menu bar.")
             Toggle("Show notifications for completed downloads, failures and drive issues",
-                   isOn: Binding(get: { desktop.notificationsEnabled }, set: desktop.setNotificationsEnabled))
+                   isOn: Binding(get: { desktop.notificationsEnabled },
+                                 set: { desktop.setNotificationsEnabled($0) }))
                 .disabled(desktop.requesting)
             if !desktop.problem.isEmpty {
                 Label(desktop.problem, systemImage: "exclamationmark.triangle")
