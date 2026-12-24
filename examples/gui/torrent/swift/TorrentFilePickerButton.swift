@@ -40,11 +40,11 @@ struct TorrentFilePickerButton: View {
     @EnvironmentObject private var panels: TorrentPanels
 
     var body: some View {
-        Button(action: choose) {
-            Label(selectedPath.isEmpty ? "Choose File…" : "Change File…", systemImage: "doc.badge.plus")
-        }
-        .fixedSize()
-        .help("Choose a .torrent file and preview its contents")
+        Button(selectedPath.isEmpty ? "Choose File…" : "Change File…", action: choose)
+            .fixedSize()
+            .keyboardShortcut("o", modifiers: .command)
+            .accessibilityLabel(selectedPath.isEmpty ? "Choose a torrent file" : "Change torrent file")
+            .help("Choose a .torrent file and preview its contents")
     }
 
     private func choose() {

@@ -78,13 +78,13 @@ struct CompletionFolderSettings: View {
     @StateObject private var panels = TorrentPanels()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 12) {
             folder("Incomplete", value: $store.state.incompleteDir)
             folder("Completed", value: $store.state.completedDir)
             Text(store.state.incompleteDir.isEmpty && store.state.completedDir.isEmpty
                  ? "New torrents use the default folder above. Choose a separate folder for downloads in progress or for finished files."
                  : "New torrents using the default folder move after the selected files are verified. Existing transfers, custom destinations and read-only seeds keep their folders.")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
@@ -93,13 +93,14 @@ struct CompletionFolderSettings: View {
     private func folder(_ label: String, value: Binding<String>) -> some View {
         let path = value.wrappedValue
         let fallback = store.state.downloadDir
-        return HStack(spacing: 8) {
-            Text(label).font(.system(size: 12, weight: .medium)).frame(width: 76, alignment: .leading)
+        return HStack(spacing: 12) {
+            Text(label).frame(width: 84, alignment: .leading)
             Text(path.isEmpty ? "Default folder" : path)
                 .foregroundStyle(.secondary)
-                .font(.system(size: 11, design: path.isEmpty ? .default : .monospaced))
                 .lineLimit(1).truncationMode(.middle)
                 .help(path.isEmpty ? fallback : path)
+                .accessibilityLabel(label + " folder")
+                .accessibilityValue(path.isEmpty ? fallback : path)
             Spacer(minLength: 0)
             if !path.isEmpty {
                 Button {

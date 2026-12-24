@@ -13,38 +13,6 @@ else:
     lastPeer: string
     recent: seq[tuple[time: float, action, peer, url, reason: string, count: int]]
 
-proc trackerOrigin(url: string): string =
-  # A private key can be in either the path or the query. Construct an
-  # origin from validated components rather than trimming the input.
-  if url.len == 0: return
-  try:
-    let parsed = parseUri(url)
-    let scheme = parsed.scheme.toLowerAscii
-    let host = trackerHost(parsed)
-    if scheme notin ["https", "http", "udp"] or host.len == 0: return
-    result = scheme & "://" & (if ':' in host: "[" & host & "]" else: host)
-    if parsed.port.len in 1..5 and parsed.port.allCharsInSet(Digits) and
-        parseInt(parsed.port) in 1..65535:
-      result.add(":" & parsed.port)
-  except ValueError:
-    return ""
-
-proc trackerErrorLabel(message: string): string =
-  # A remote tracker may repeat an entire request in its failure reason.
-  # Keep common errors actionable without emitting arbitrary server text.
-  if message.len == 0: return
-  let detail = message[0 ..< min(message.len, 256)].toLowerAscii
-  let failure = if detail.startsWith("scrape failed"): "Scrape failed" else: "Announce failed"
-  if "upgrade cps-tls" in detail: return "HTTPS requires cps-tls 2.0.2 or newer."
-  if "udp trackers are disabled by the proxy" in detail: return "The proxy does not support UDP trackers."
-  if "proxy" in detail: return failure & " · Proxy connection failed"
-  if "certificate" in detail or "tls" in detail: return failure & " · TLS connection failed"
-  if "dns" in detail or "resolve" in detail: return failure & " · Host lookup failed"
-  if "timed out" in detail or "timeout" in detail: return failure & " · Timed out"
-  if "connection" in detail: return failure & " · Could not connect"
-  if "scrape failed" in detail and not detail.startsWith("scrape failed"): return "Announce and scrape failed"
-  failure
-
 proc exchangeEndpoint(address: string): string =
   # Numeric endpoints only, in the same form as PeerInfo.address.
   if address.len notin 3..56: return
@@ -103,6 +71,19 @@ proc encodeExchangeReport(id: int, stats: ExchangeReport, rows: openArray[RawTra
     w.writeField("index", index)
     w.writeField("peer", exchangeEndpoint(row.contributor))
     w.writeField("verified", row.exchangeVerified)
+    w.endObject()
+  w.endArray()
+  # BEP 24 reports belong only to the same selected tracker snapshot. An
+  # observation is neither an address for routing nor an activity event.
+  w.key("observations")
+  w.beginArray()
+  for index, row in rows:
+    let ip = row.observedIp
+    if ip.len notin 2..45 or not ip.allCharsInSet(HexDigits + {':', '.'}) or
+        not isIpAddress(ip): continue
+    w.beginObject()
+    w.writeField("index", index)
+    w.writeField("address", ip)
     w.endObject()
   w.endArray()
   w.endObject()

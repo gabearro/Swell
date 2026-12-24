@@ -19,7 +19,7 @@ component DetailPieces(isDark: Bool) {
             .lineLimit(3)
         }
         .frame(maxWidth: .infinity, alignment: Alignment.leading)
-        .padding(vertical: 8, horizontal: 20)
+        .padding(vertical: 5, horizontal: 16)
         .help(summary + "\n" + torrent.optimisticHelp)
         .accessibilityElement(children: AccessibilityChildBehavior.combine)
         .accessibilityHint(torrent.optimisticHelp)
@@ -47,22 +47,7 @@ component DetailPieces(isDark: Bool) {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
     } else {
-      VStack(spacing: 16) {
-        Spacer()
-        ZStack {
-          Circle()
-            .fill(isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
-            .frame(width: 64, height: 64)
-          Image(systemName: "square.grid.3x3")
-            .font(.system(size: 24, weight: Font.Weight.light))
-            .foregroundColor(isDark ? Color(red: 0.44, green: 0.44, blue: 0.47) : Color.black.opacity(0.15))
-        }
-        Text("No piece data available")
-          .font(.system(size: 13))
-          .foregroundColor(fgTertiary)
-        Spacer()
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      ContentUnavailableView("No Piece Data", systemImage: "square.grid.3x3")
     }
   }
 }

@@ -12,6 +12,12 @@ struct TrackerExchangeReport: Decodable {
     let lastPeer: String
     let recent: [Event]
     let suggestions: [Suggestion]
+    let observations: [Observation]?
+
+    struct Observation: Decodable {
+        let index: Int
+        let address: String
+    }
 
     struct Suggestion: Decodable {
         let index: Int
@@ -40,19 +46,26 @@ struct TrackerExchangeReport: Decodable {
         var detail: String {
             var fields = [TrackerExchangeReport.endpoint(peer)]
             if ["accepted", "announced", "failed"].contains(action),
-               let parts = URLComponents(string: url), let scheme = parts.scheme,
-               ["http", "https", "udp"].contains(scheme), let host = parts.host {
-                var origin = URLComponents()
-                origin.scheme = scheme
-                origin.host = host
-                origin.port = parts.port
-                if let clean = origin.string { fields.append(clean) }
+               let origin = TrackerExchangeReport.origin(url) {
+                fields.append(origin)
             }
             if !reason.contains("://") && !reason.contains("?") && !reason.contains("@") {
                 fields.append(reason)
             }
             return fields.filter { !$0.isEmpty }.joined(separator: " · ")
         }
+    }
+
+    // Keep host and port only, even in help text and accessibility labels.
+    // The tracker editor is the only control that needs the full URL.
+    static func origin(_ text: String) -> String? {
+        guard let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(),
+              ["http", "https", "udp"].contains(scheme), let host = parts.host, !host.isEmpty else { return nil }
+        var result = URLComponents()
+        result.scheme = scheme
+        result.host = host
+        result.port = parts.port
+        return result.string
     }
 
     static func decode(_ text: String, torrent: Int) -> Self? {
@@ -80,34 +93,12 @@ struct TrackerExchangeReport: Decodable {
         guard source == "Peer Exchange" else { return nil }
         return suggestions.first { $0.index == index }
     }
-}
 
-struct TrackerSource: View {
-    let source, contributor: String
-    let announced, compact: Bool
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(source.isEmpty ? "—" : source)
-                .fontWeight(.medium)
-                .accessibilityLabel("Source, \(source.isEmpty ? "Unknown" : source)")
-            if source == "Peer Exchange" {
-                if !contributor.isEmpty {
-                    Text(contributor).fontDesign(.monospaced)
-                        .lineLimit(1).truncationMode(.middle)
-                        .help("Suggested by \(contributor)")
-                        .accessibilityLabel("Suggested by \(contributor)")
-                }
-                if announced {
-                    Label("Announced", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(transferLabelColor("working", colorScheme == .dark))
-                        .help("An announce to this tracker succeeded during this session.")
-                }
-            }
-        }
-        .font(.system(size: compact ? 10 : 11))
-        .foregroundStyle(.secondary)
+    func observation(at index: Int) -> String? {
+        guard let address = observations?.first(where: { $0.index == index })?.address,
+              !address.contains("%"), !address.contains("\0"),
+              IPv4Address(address) != nil || IPv6Address(address) != nil else { return nil }
+        return address
     }
 }
 
@@ -134,13 +125,14 @@ private struct ExchangeHistory: View {
             }
             ForEach(events.indices, id: \.self) { index in
                 let event = events[index]
+                let detail = event.detail
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(Date(timeIntervalSince1970: event.time).formatted(date: .omitted, time: .standard))
                         .monospacedDigit().foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(event.title).fontWeight(.medium)
-                        if !event.detail.isEmpty {
-                            Text(event.detail).foregroundStyle(.secondary)
+                        if !detail.isEmpty {
+                            Text(detail).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -154,7 +146,9 @@ private struct ExchangeHistory: View {
 private struct ExchangeSummary: View {
     let report: TrackerExchangeReport
     let isPrivate, isDark: Bool
+    var compact = false
     @LibraryState private var showHistory = false
+    @LibraryState private var expanded: Bool?
 
     private var status: String {
         if isPrivate { return "Private torrent" }
@@ -163,23 +157,34 @@ private struct ExchangeSummary: View {
         return report.hasMessages ? "On" : "No messages yet"
     }
 
-    private func metric(_ label: String, _ count: Int, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-            Text(count, format: .number)
-                .font(.system(size: 15, weight: .semibold)).monospacedDigit()
-                .foregroundStyle(color)
-                .lineLimit(1).minimumScaleFactor(0.75)
+    private var disclosure: Binding<Bool> {
+        Binding(get: { showHistory || (expanded ?? !compact) }, set: { value in
+            expanded = value
+            if !value { showHistory = false }
+        })
+    }
+
+    private var title: some View {
+        HStack(spacing: 8) {
+            Text("Tracker Exchange").font(.headline)
+                .help("TEX lets peers share eligible tracker URLs. A peer can advertise support before any messages are exchanged.")
+            Text(status).foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func metric(_ label: String, _ count: Int, _ color: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(label).foregroundStyle(.secondary)
+            Text(count, format: .number).fontWeight(.semibold).foregroundStyle(color)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Tracker URLs \(label.lowercased())")
-        .accessibilityValue(String(count))
+        .accessibilityValue(Text(count, format: .number))
     }
 
     private var statistics: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
+            HStack(spacing: 16) {
                 Text("URLs").fontWeight(.medium).accessibilityHidden(true)
                 metric("Sent", report.urlsSent, .primary)
                 metric("Received", report.urlsReceived, .primary)
@@ -187,14 +192,14 @@ private struct ExchangeSummary: View {
                 metric("Rejected", report.urlsRejected,
                        report.urlsRejected > 0 ? transferLabelColor("updating", isDark) : .primary)
             }
-            .padding(.vertical, 3)
+            .font(.body)
             let peers = Text("Peers  \(report.advertisedPeers) advertised · \(report.negotiatedPeers) negotiated")
             let messages = Text("Messages  \(report.messagesSent) sent · \(report.messagesReceived) received")
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) { peers; messages }.fixedSize()
+                HStack(spacing: 20) { peers; messages }.fixedSize()
                 VStack(alignment: .leading, spacing: 4) { peers; messages }
             }
-            Text("\(report.successfulUrls) of \(report.activeUrls) peer-suggested trackers announced successfully · \(report.shareableUrls) shareable URLs")
+            Text("Successful announces  \(report.successfulUrls) of \(report.activeUrls) suggested trackers · \(report.shareableUrls) shareable URLs")
             if report.invalidMessages > 0 {
                 Text("Malformed messages  \(report.invalidMessages)")
             }
@@ -207,36 +212,196 @@ private struct ExchangeSummary: View {
             }
         }
         .monospacedDigit()
-        .foregroundStyle(transferSecondaryColor(isDark))
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     var body: some View {
-        let showDetails = !isPrivate && (report.enabled || report.hasMessages || !report.recent.isEmpty)
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label("Tracker Exchange", systemImage: "arrow.left.arrow.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .help("TEX lets peers share eligible tracker URLs. A peer can advertise support before any messages are exchanged.")
-                Text(status).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                if showDetails {
-                    Button(showHistory ? "Hide history" : "History", systemImage: "clock.arrow.circlepath") {
-                        showHistory.toggle()
+        VStack(alignment: .leading, spacing: 6) {
+            if !isPrivate && (report.enabled || report.hasMessages || !report.recent.isEmpty) {
+                DisclosureGroup(isExpanded: disclosure) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        statistics
+                        if showHistory { ExchangeHistory(report: report) }
                     }
-                    .controlSize(.small)
-                    .help("Recent tracker suggestions, rejections and announce results")
-                    .accessibilityValue(showHistory ? "Expanded" : "Collapsed")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 4)
+                } label: {
+                    HStack {
+                        title
+                        Spacer(minLength: 4)
+                        if !disclosure.wrappedValue {
+                            ViewThatFits(in: .horizontal) {
+                                Text("\(report.urlsAccepted) accepted · \(report.urlsRejected) rejected")
+                                    .foregroundStyle(.secondary).fixedSize()
+                                EmptyView()
+                            }
+                        }
+                        Button(showHistory ? "Hide History" : "History", systemImage: "clock.arrow.circlepath") {
+                            expanded = true
+                            showHistory.toggle()
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Recent tracker suggestions, rejections and announce results")
+                        .accessibilityValue(showHistory ? "Expanded" : "Collapsed")
+                    }
                 }
-            }
-            if showDetails {
-                statistics
-                if showHistory { ExchangeHistory(report: report) }
+            } else {
+                title
             }
         }
-        .font(.system(size: 11))
-        .padding(.vertical, 10)
-        .padding(.horizontal, 14)
-        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        .font(.callout)
+        .padding(.vertical, 9).padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Keep source and status in the same position for every tracker. At small
+/// widths, move the swarm counts below the host instead of clipping the URL.
+private struct TrackerColumns: View {
+    let tracker: TrackerInfo?
+    let count: Int
+    let compact: Bool
+    let isDark: Bool
+    var contributor = ""
+    var announced = false
+
+    private var hasSwarm: Bool {
+        tracker?.status == "working" || tracker?.status == "updating"
+    }
+
+    private func number(_ value: Int?) -> String {
+        guard hasSwarm, let value, value >= 0 else { return "—" }
+        return value.formatted()
+    }
+
+    private func statistic(_ label: String, _ value: Int?, width: CGFloat) -> some View {
+        Text(tracker == nil ? label : number(value))
+            .frame(width: width, alignment: .trailing)
+            .monospacedDigit()
+            .accessibilityLabel(tracker == nil ? label : "\(label), \(number(value))")
+    }
+
+    private func identity(_ row: TrackerInfo) -> some View {
+        let origin = TrackerExchangeReport.origin(row.url) ?? "Tracker address unavailable"
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(origin).font(.body).lineLimit(1).truncationMode(.middle).help(origin)
+            if compact && hasSwarm {
+                let swarm = "Seeds \(number(row.seeders)) · Downloaders \(number(row.leechers))"
+                let completed = "Completed \(number(row.completed))"
+                ViewThatFits(in: .horizontal) {
+                    Text("\(swarm) · \(completed)").fixedSize()
+                    VStack(alignment: .leading, spacing: 2) { Text(swarm); Text(completed) }
+                }
+                .foregroundStyle(.secondary).monospacedDigit()
+            }
+            if row.hasProblem {
+                Text(row.errorText).foregroundStyle(transferLabelColor(row.status == "error" ? "error" : "updating", isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !compact && row.status != "disabled" && !row.nextAnnounce.isEmpty {
+                Text("Next announce \(row.nextAnnounce)").foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+    }
+
+    private func source(_ row: TrackerInfo) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(row.source.isEmpty ? "—" : row.source)
+                .accessibilityLabel("Source, \(row.source.isEmpty ? "Unknown" : row.source)")
+            if row.source == "Peer Exchange" {
+                if !contributor.isEmpty {
+                    Text(contributor).fontDesign(.monospaced).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help("Suggested by \(contributor)")
+                        .accessibilityLabel("Suggested by \(contributor)")
+                }
+                if announced {
+                    Label("Announced", systemImage: "checkmark.circle")
+                        .foregroundStyle(transferLabelColor("working", isDark))
+                        .help("An announce to this tracker succeeded during this session.")
+                }
+            }
+        }
+    }
+
+    private func status(_ row: TrackerInfo) -> some View {
+        let symbol = switch row.status {
+        case "working": "checkmark.circle.fill"
+        case "updating": "arrow.clockwise"
+        case "error": "exclamationmark.triangle.fill"
+        case "disabled": "minus.circle"
+        default: "clock"
+        }
+        return Label(row.status.isEmpty ? "Unknown" : row.status.capitalized, systemImage: symbol)
+            .foregroundStyle(transferLabelColor(row.status, isDark))
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Group {
+                if let tracker { identity(tracker) }
+                else { Text("Trackers (\(count))") }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if let tracker { source(tracker) }
+                else { Text("Source") }
+            }
+            .frame(width: compact ? 118 : 142, alignment: .leading)
+            if !compact {
+                statistic("Seeds", tracker?.seeders, width: 54)
+                statistic("Downloaders", tracker?.leechers, width: 82)
+                statistic("Completed", tracker?.completed, width: 76)
+            }
+            Group {
+                if let tracker { status(tracker) }
+                else { Text("Status") }
+            }
+            .frame(width: 86, alignment: .leading)
+        }
+        .font(tracker == nil ? .callout.weight(.medium) : .callout)
+    }
+}
+
+private struct TrackerDetailRow: View {
+    let tracker: TrackerInfo
+    let suggestion: TrackerExchangeReport.Suggestion?
+    let observation: String?
+    let isDark, compact: Bool
+
+    private var columns: some View {
+        TrackerColumns(tracker: tracker, count: 0, compact: compact, isDark: isDark,
+                       contributor: TrackerExchangeReport.endpoint(suggestion?.peer ?? ""),
+                       announced: suggestion?.verified == true)
+    }
+
+    @ViewBuilder private var content: some View {
+        let announce = tracker.announceTiming
+        let scrape = tracker.scrapeTiming
+        if announce.isEmpty && scrape.isEmpty {
+            columns.padding(.leading, 12).padding(.trailing, 4)
+        } else {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 3) {
+                    if !announce.isEmpty { Text(announce) }
+                    if !scrape.isEmpty { Text(scrape) }
+                }
+                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 4)
+            } label: {
+                columns
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let observation {
+                content.help("This tracker last saw your connection from \(observation) (BEP 24).")
+            } else { content }
+        }
+        .padding(.vertical, 8).padding(.horizontal, 12)
     }
 }
 
@@ -257,57 +422,52 @@ struct TorrentTrackerList: View, Equatable {
     }
 
     private func rows(_ report: TrackerExchangeReport?, compact: Bool) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Text("TRACKERS (\(trackers.count))")
-                Spacer(minLength: 0)
-                if !compact { Text("SOURCE").frame(width: 116, alignment: .leading) }
-                Text("STATUS").frame(width: 80, alignment: .trailing)
+        Section {
+            // Different trackers can share a redacted origin. Keep the
+            // bridge's original row indices for the TEX and BEP 24 hints.
+            ForEach(trackers.indices, id: \.self) { index in
+                let tracker = trackers[index]
+                TrackerDetailRow(tracker: tracker,
+                    suggestion: report?.suggestion(at: index, source: tracker.source),
+                    observation: report?.observation(at: index), isDark: isDark, compact: compact)
+                Divider()
             }
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .tracking(0.6)
-            .padding(.horizontal, 14)
-            LazyVStack(spacing: 0) {
-                // Paths and credentials are omitted. Several rows can share an origin.
-                ForEach(trackers.indices, id: \.self) { index in
-                    let tracker = trackers[index]
-                    let hint = report?.suggestion(at: index, source: tracker.source)
-                    Component_TrackerRow(store: store, tracker: tracker, isDark: isDark, compact: compact,
-                                         contributor: TrackerExchangeReport.endpoint(hint?.peer ?? ""),
-                                         announced: hint?.verified == true)
-                    if index != trackers.indices.last { Divider().padding(.horizontal, 14) }
-                }
+        } header: {
+            VStack(spacing: 0) {
+                Divider()
+                TrackerColumns(tracker: nil, count: trackers.count, compact: compact, isDark: isDark)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 24).padding(.trailing, 16).padding(.vertical, 5)
+                Divider()
             }
-            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            .background(.background)
         }
     }
 
     var body: some View {
         let report = TrackerExchangeReport.decode(reportJSON, torrent: torrent)
         GeometryReader { proxy in
-            let compact = proxy.size.width < 540
             ScrollView {
-                VStack(spacing: 16) {
+                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
                     if let report {
-                        ExchangeSummary(report: report, isPrivate: isPrivate, isDark: isDark)
+                        ExchangeSummary(report: report, isPrivate: isPrivate, isDark: isDark,
+                                        compact: proxy.size.height < 330)
                     }
                     if trackers.isEmpty {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
                             Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 24, weight: .light)).accessibilityHidden(true)
+                                .font(.title).accessibilityHidden(true)
                             Text(noTrackers ? "No Trackers" : "Tracker Information")
                                 .font(.headline)
                             Text(emptyNotice).font(.callout).multilineTextAlignment(.center)
                         }
                         .foregroundStyle(.secondary)
-                        .padding(.vertical, 28)
+                        .padding(.vertical, 24)
                         .frame(maxWidth: .infinity)
                     } else {
-                        rows(report, compact: compact)
+                        rows(report, compact: proxy.size.width < 750)
                     }
                 }
-                .padding(compact ? 12 : 18)
             }
             .id(torrent)
         }

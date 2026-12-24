@@ -69,7 +69,8 @@ final class TorrentDropBatch {
 }
 
 struct TorrentDropModifier: ViewModifier {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    let ready: Bool
     @StateObject private var opens = TorrentOpenQueue()
     @StateObject private var location = TorrentLocationFlow()
 
@@ -134,7 +135,7 @@ struct TorrentDropModifier: ViewModifier {
         }
         .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         .onOpenURL { url in opens.enqueue(url) }
-        .onChange(of: !location.busy && opens.ready(in: store.state), initial: true) { _, ready in
+        .onChange(of: ready && !location.busy && opens.ready(in: store.state), initial: true) { _, ready in
             if ready { presentPendingOpen() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in

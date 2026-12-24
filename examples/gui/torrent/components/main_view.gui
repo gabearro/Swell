@@ -2,61 +2,15 @@ component TorrentApp {
   @Environment(.colorScheme) colorScheme: ColorScheme
   let isDark = colorScheme == ColorScheme.dark
 
-  VStack(spacing: 0) {
-    Toolbar(isDark: isDark)
-
-    // Keep the detail tabs below the macOS titlebar material.
-    HSplitView {
-      if sidebarVisible {
-        TorrentSidebar(isDark: isDark)
-          .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
-      }
-      if hasSelection {
-        TorrentDetail(isDark: isDark)
-          .frame(minWidth: 360, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-      } else {
-        // Empty state — detail pane
-        VStack(spacing: 20) {
-          Spacer()
-          ZStack {
-            Circle()
-              .fill(isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
-              .frame(width: 96, height: 96)
-            Image(systemName: "arrow.down.circle")
-              .font(.system(size: 40, weight: Font.Weight.light))
-              .foregroundColor(isDark ? Color(red: 0.44, green: 0.44, blue: 0.47) : Color.black.opacity(0.15))
-          }
-          VStack(spacing: 6) {
-            Text("No Torrent Selected")
-              .font(.system(size: 15, weight: Font.Weight.medium))
-              .foregroundColor(isDark ? Color(red: 0.66, green: 0.66, blue: 0.69) : Color.black.opacity(0.35))
-            Text("Select a torrent from the sidebar or add a new one")
-              .font(.system(size: 12))
-              .foregroundColor(isDark ? Color(red: 0.54, green: 0.54, blue: 0.57) : Color.black.opacity(0.2))
-          }
-          Spacer()
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.controlBackgroundColor))
-      }
-    }
-
-    StatusBar(isDark: isDark)
-  }
+  TorrentBrowser(isDark: isDark)
   // Keep the window's declared minimum stable as each tab is measured.
-  .frame(minWidth: 800, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
+  .frame(minWidth: 720, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
   .background(isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.windowBackgroundColor))
 
-  .sheet(isPresented: showAddTorrent) { AddTorrentSheet(isDark: isDark) }
-  .sheet(isPresented: showSettings) { SettingsSheet(isDark: isDark) }
-
-  .alert(removalPrompt(torrents, actionTorrentId, showRemoveConfirm), isPresented: showRemoveConfirm) {
-    Button("Cancel", role: ButtonRole.cancel, action: HideRemoveConfirm) {}
-    Button("Remove", role: ButtonRole.destructive, action: ConfirmRemove) {}
-  }
-
+  .modifier(TorrentDialogs(store: store, isDark: isDark, adding: showAddTorrent, removing: showRemoveConfirm, removalID: removalTargetId))
+  .modifier(TorrentSettingsHosting(store: store))
   .modifier(TorrentLibraryScope())
-  .modifier(TorrentDropModifier(store: store))
+  .modifier(TorrentDropModifier(store: store, ready: pollActive && !showAddTorrent && !showSettings && !showRemoveConfirm))
   .modifier(TorrentDesktopHosting(store: store))
   .onAppear(perform: StartPoll)
 }

@@ -121,21 +121,39 @@ proc rebalance[T](budget: var PeerBudget[T], now = default(MonoTime)) =
   # An older swarm can still be above its new share. Never give its open
   # sockets to another client until disconnects actually free those slots.
   # Distribute capacity left by small explicit limits among larger swarms.
-  # Equal demand keeps the original equal split. Active and in-progress
-  # connections stay charged until their actual disconnect.
+  # Include the integer remainder. With 100 torrents and 472 slots,
+  # rounding every allowance down would leave 72 connections unused.
   var reclaimable = 0
   for entry in budget.entries: reclaimable += max(0, share - requestedSlots(entry))
   # Separate the steady-state target from the number we can admit now.
   # Otherwise a small newcomer can briefly halve the incumbent's cap,
   # disconnecting useful peers only to dial replacements a second later.
   let targetLevel = if reclaimable == 0: share
-                    else: budget.fairLevel(slots, share + reclaimable, false)
+                    else: budget.fairLevel(slots,
+                      share + reclaimable + slots mod budget.entries.len, false)
   let available = budget.fairLevel(slots, targetLevel, true)
   budget.draining = available < targetLevel
+  var remainder = slots
+  for entry in budget.entries: remainder -= min(requestedSlots(entry), targetLevel)
+  var free = slots
   for entry in budget.entries:
-    let target = min(requestedSlots(entry), targetLevel)
-    entry.client.config.maxPeers = min(target, max(available, entry.client.occupied))
-    if entry.client.occupied > target: budget.draining = true
+    let occupied = entry.client.occupied
+    var target = min(requestedSlots(entry), targetLevel)
+    # Keep an already connected or dialing peer when this swarm can
+    # use a remainder slot. Preserve the target while excess peers drain.
+    if occupied > targetLevel and requestedSlots(entry) > targetLevel and remainder > 0:
+      inc target
+      dec remainder
+    entry.client.config.maxPeers = min(target, max(available, occupied))
+    free -= max(occupied, entry.client.config.maxPeers)
+    if occupied > target: budget.draining = true
+  # Hand out only genuinely free slots. The admission level may still
+  # be below the target if another transfer is closing connections.
+  for entry in budget.entries:
+    if free <= 0: break
+    if entry.client.config.maxPeers == available and requestedSlots(entry) > available:
+      inc entry.client.config.maxPeers
+      dec free
 
 proc registerTransfer*[T](budget: var PeerBudget[T], client: T, limit = 0) =
   ## Apply the current runtime allowance before a new client's first dial.

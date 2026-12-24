@@ -3,7 +3,7 @@ import std/strutils
 import cps/bittorrent/[metainfo, sha1]
 
 when declared(alternateInfoHash):
-  proc v2Fixture*(hybrid: bool): TorrentMetainfo =
+  proc v2Fixture*(hybrid: bool, isPrivate = true): TorrentMetainfo =
     let first = repeat('a', MerkleBlockSize)
     let last = "z"
     let layer = sha256(first).hashBytes & sha256(last).hashBytes
@@ -15,5 +15,6 @@ when declared(alternateInfoHash):
       raw.add "6:pieces40:"
       for data in [first, last]:
         for b in sha1(data): raw.add(char(b))
-    raw.add "7:privatei1ee"
+    if isPrivate: raw.add "7:privatei1e"
+    raw.add "e"
     parseTorrent("d4:info" & raw & "12:piece layersd32:" & root & "64:" & layer & "ee")

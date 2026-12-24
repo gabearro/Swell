@@ -1,6 +1,193 @@
 import Foundation
 import SwiftUI
 
+struct TransferInformation: View {
+    let store: GUIStore
+    let torrent: Torrent
+    fileprivate static let labelWidth: CGFloat = 110
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                if torrent.hasTransferTotals {
+                    totals
+                    Divider()
+                }
+                location
+            }
+            .padding(16)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
+            details
+            Divider()
+            network
+        }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(label).foregroundStyle(.secondary).frame(width: TransferInformation.labelWidth, alignment: .leading)
+            Text(value).monospacedDigit().textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout)
+    }
+
+    private func total(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+            Text(value).font(.title3.weight(.medium)).monospacedDigit().lineLimit(1)
+                .minimumScaleFactor(0.8).textSelection(.enabled)
+        }
+    }
+
+    private var totals: some View {
+        HStack(alignment: .top, spacing: 9) {
+            total("Downloaded", formatBytes(torrent.downloaded))
+            Spacer(minLength: 0)
+            total("Uploaded", formatBytes(torrent.uploaded))
+            if torrent.downloaded > 0 || torrent.progress >= 1 || torrent.wantedProgress >= 1 {
+                Spacer(minLength: 0)
+                total("Ratio", formatRatio(torrent.ratio))
+            }
+        }
+    }
+
+    private var location: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !torrent.seedSource.isEmpty {
+                Text(torrent.seedSource == "file" ? "Original file · Read-only" : "Original folder · Read-only")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill").foregroundStyle(.cyan.gradient)
+                    .font(.title3).accessibilityHidden(true)
+                Text(torrent.downloadDir.isEmpty ? "Unavailable" : torrent.downloadDir)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(torrent.downloadDir)
+                    .textSelection(.enabled)
+            }
+            HStack(spacing: 8) {
+                Button { store.send(.openInFinder(torrentId: torrent.id)) } label: {
+                    Label("Show in Finder", systemImage: "folder")
+                }
+                .disabled(torrent.downloadDir.isEmpty || torrent.changingLocation)
+                TorrentLocationButton(store: store, torrent: torrent)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            heading("Details")
+            if torrent.seedRatio > 0 || torrent.seedMinutes > 0 {
+                row("Seeding goal", torrent.seedingSummary)
+            }
+            if torrent.totalSize > 0 { row("Total size", formatBytes(torrent.totalSize)) }
+            if !torrent.torrentFormat.isEmpty { row("Format", torrent.torrentFormat) }
+            if torrent.state == "checking" && torrent.piecesToCheck > 0 {
+                row("Pieces checked", "\(torrent.checkedPieces) / \(torrent.piecesToCheck)")
+            } else if torrent.pieceCount > 0 && torrent.state != "checking" {
+                row("Verified pieces", "\(torrent.verifiedPieces) / \(torrent.pieceCount)")
+            }
+            if torrent.trackerCount > 0 || torrent.hasProtocolDetails {
+                row("Trackers", torrent.trackerCount.formatted())
+            }
+            if torrent.hasProtocolDetails { row("Tracker seeds", torrent.trackerSeedLabel) }
+            if !torrent.addedDate.isEmpty { row("Added", torrent.addedDate) }
+            if !torrent.lastActivity.isEmpty { row("Last activity", torrent.lastActivity) }
+            if !torrent.completedDate.isEmpty { row("Completed", torrent.completedDate) }
+            if !torrent.infoHash.isEmpty { OverviewHash(hash: torrent.infoHash) }
+        }
+    }
+
+    private var network: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            heading("Protocols")
+            if torrent.hasProtocolDetails {
+                if !torrent.hasTransferTotals { row("Connected peers", torrent.peerCount.formatted()) }
+                row("Enabled", torrent.enabledProtocolsLabel)
+                row("Transport", "uTP \(torrent.protocolUtpPeers) / TCP \(torrent.protocolTcpPeers)")
+                row("Encryption", torrent.encryptionLabel)
+                if !torrent.protocolPrivate {
+                    row("Local discovery", torrent.lsdStatusLabel).help(torrent.lsdHelp)
+                    if torrent.protocolLsdEnabled && !torrent.protocolLsdLastError.isEmpty {
+                        row("Discovery error", torrent.protocolLsdLastError)
+                            .help(torrent.protocolLsdLastError)
+                    }
+                }
+                if torrent.protocolWebSeedEnabled {
+                    row("Web seeds", "\(formatBytes(torrent.protocolWebSeedBytes)) · \(torrent.protocolWebSeedFailures) failures")
+                }
+                if torrent.protocolHolepunchEnabled {
+                    row("Hole punching", torrent.holepunchActiveLabel)
+                        .help("Current peer connections established by a relay introduction. H in the Peers tab means a peer supports hole punching.")
+                    row("This run", torrent.holepunchStatusLabel)
+                    if torrent.protocolDhtProbes > 0 {
+                        row("DHT relays", torrent.dhtRelayLabel).help(torrent.dhtRelayHelp)
+                    }
+                    if !torrent.protocolHolepunchLastError.isEmpty {
+                        row("Last relay error", torrent.holepunchErrorLabel)
+                            .help("The last unsuccessful introduction. A different relay may still be able to reach that peer.")
+                    }
+                }
+            } else {
+                Text(torrent.protocolNotice).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if torrent.protocolPrivate {
+                row("Private torrent", "DHT, PEX, LSD and hole punching disabled")
+            }
+        }
+    }
+}
+
+/// Standard word wrapping can insert a hyphen into a 40- or 64-digit hash.
+/// Break an overlong value explicitly and copy the original in either layout.
+private struct OverviewHash: View {
+    let hash: String
+    @ChartState private var copied = false
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Info hash").foregroundStyle(.secondary)
+                Button {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    copied = pasteboard.setString(hash, forType: .string)
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .accessibilityLabel(copied ? "Info hash copied" : "Copy info hash")
+                }
+                .buttonStyle(.borderless)
+                .help(copied ? "Copied" : "Copy info hash")
+                .task(id: copied) {
+                    guard copied else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    if !Task.isCancelled { copied = false }
+                }
+            }
+            .frame(width: TransferInformation.labelWidth, alignment: .leading)
+            ViewThatFits(in: .horizontal) {
+                Text(hash).fixedSize().textSelection(.enabled)
+                let half = hash.count / 2
+                Text(hash.prefix(half) + "\n" + hash.dropFirst(half))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(.caption, design: .monospaced))
+            .fixedSize(horizontal: false, vertical: true)
+            .help(hash)
+        }
+        .font(.callout)
+    }
+}
+
 // Use SwiftUI's property wrapper directly on the command-line macOS SDK.
 private typealias ChartState = SwiftUI.State
 
@@ -69,14 +256,14 @@ enum ActivityMetric: String, CaseIterable {
     }
 
     func signals(dark: Bool) -> [Signal] {
-        let blue = transferLabelColor("downloading", dark)
-        let green = transferLabelColor("working", dark)
+        let blue = dark ? Color(red: 0.30, green: 0.73, blue: 1) : Color(red: 0.02, green: 0.43, blue: 0.88)
+        let green = dark ? Color(red: 0.25, green: 0.86, blue: 0.63) : Color(red: 0.01, green: 0.57, blue: 0.39)
         let amber = transferLabelColor("updating", dark)
         switch self {
         case .traffic:
             return [Signal(name: "Download", color: blue) { $0.down },
                     Signal(name: "Upload", color: green) { $0.up },
-                    Signal(name: "Verified", color: amber) { $0.verified }]
+                    Signal(name: "Verified", color: dark ? .mint : .indigo) { $0.verified }]
         case .storage:
             return [Signal(name: "Write", color: blue) { $0.disk },
                     Signal(name: "Read", color: green) { $0.read },
@@ -106,7 +293,19 @@ struct ActivityPlot: Equatable {
     struct Line: Equatable {
         let name: String
         let color: Color
+        let ordinal: Int
         let values: [Double?]
+
+        func stroke(distinct: Bool) -> StrokeStyle {
+            // Different patterns keep overlapping signals legible without color.
+            let dash: [CGFloat]
+            switch ordinal {
+            case 1 where distinct: dash = [5, 3]
+            case 2: dash = [1, 3]
+            default: dash = []
+            }
+            return StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round, dash: dash)
+        }
     }
     let metric: ActivityMetric
     let lines: [Line]
@@ -119,13 +318,13 @@ struct ActivityPlot: Equatable {
         self.seconds = Double(max(1, seconds))
         let visible = trace.recent(seconds: seconds)
         times = visible.map(\.time)
-        lines = metric.signals(dark: dark).compactMap { signal in
+        lines = metric.signals(dark: dark).enumerated().compactMap { ordinal, signal in
             let values = visible.map { sample -> Double? in
                 guard let value = signal.value(sample), value.isFinite && value >= 0 else { return nil }
                 return value
             }
             guard values.contains(where: { $0 != nil }) else { return nil }
-            return Line(name: signal.name, color: signal.color, values: values)
+            return Line(name: signal.name, color: signal.color, ordinal: ordinal, values: values)
         }
         maximum = lines.reduce(0.0) { peak, line in max(peak, line.values.compactMap { $0 }.max() ?? 0) }
     }
@@ -149,6 +348,7 @@ private func shortTime(_ timestamp: Double) -> String {
 /// doesn't require drawing all lines again.
 struct ActivityGraph: View, Equatable {
     let plot: ActivityPlot
+    var distinct = false
 
     // Draw bounded series in a single canvas. No animation clock or per-point views.
     var body: some View {
@@ -163,22 +363,45 @@ struct ActivityGraph: View, Equatable {
             let scale = plot.maximum > 0 ? plot.maximum : 1
             for line in plot.lines {
                 var path = Path()
+                var area = Path()
                 var dots = Path()
+                var last: CGPoint?
                 var previous: Int?
+                // Close each contiguous run at the baseline. A pause must
+                // leave clear space, including in the fill below the line.
+                func closeRun() {
+                    guard let end = last else { return }
+                    area.addLine(to: CGPoint(x: end.x, y: size.height))
+                    area.closeSubpath()
+                    last = nil
+                }
                 for (index, value) in line.values.enumerated() {
-                    guard let value else { previous = nil; continue }
+                    guard let value else { previous = nil; closeRun(); continue }
                     let point = CGPoint(x: plot.position(index) * size.width,
-                                        y: (1 - value / scale) * size.height)
+                                        y: (1 - value / scale) * (size.height - 4) + 2)
                     if let previous, plot.times[index] - plot.times[previous] <= 2.5 {
                         path.addLine(to: point)
+                        area.addLine(to: point)
                     } else {
+                        closeRun()
                         path.move(to: point)
+                        area.move(to: CGPoint(x: point.x, y: size.height))
+                        area.addLine(to: point)
                         dots.addEllipse(in: CGRect(x: point.x - 1.5, y: point.y - 1.5, width: 3, height: 3))
                     }
+                    last = point
                     previous = index
                 }
-                context.stroke(path, with: .color(line.color),
-                               style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                if let end = last {
+                    dots.addEllipse(in: CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5))
+                }
+                closeRun()
+                if line.ordinal < 2 {
+                    let colors = [line.color.opacity(0.29), line.color.opacity(0.025)]
+                    context.fill(area, with: .linearGradient(Gradient(colors: colors), startPoint: .zero,
+                                                           endPoint: CGPoint(x: 0, y: size.height)))
+                }
+                context.stroke(path, with: .color(line.color), style: line.stroke(distinct: distinct))
                 context.fill(dots, with: .color(line.color))
             }
         }
@@ -189,24 +412,42 @@ struct ActivityGraph: View, Equatable {
 private struct ActivityChart: View {
     let plot: ActivityPlot
     @ChartState private var cursor: CGFloat?
+    @ChartState private var selectedTime: Double?
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var distinct
+    @FocusState private var focused: Bool
+
+    private func step(from index: Int, by offset: Int) {
+        let next = max(0, min(index + offset, plot.times.count - 1))
+        cursor = nil
+        selectedTime = next == plot.times.count - 1 ? nil : plot.times[next]
+    }
+
+    private func clearSelection() {
+        cursor = nil
+        selectedTime = nil
+    }
 
     @ViewBuilder var body: some View {
         if let latest = plot.times.indices.last, !plot.lines.isEmpty {
-            let index = cursor.flatMap { plot.nearest(to: $0) } ?? latest
-            VStack(alignment: .leading, spacing: 7) {
+            // The pointer follows a location. A sample chosen with the keyboard
+            // stays pinned to its timestamp as new readings enter the window.
+            let selected = selectedTime.flatMap { plot.times.firstIndex(of: $0) }
+                ?? cursor.flatMap { plot.nearest(to: $0) }
+            let index = selected ?? latest
+            VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text("Peak " + plot.metric.format(plot.maximum))
                     Spacer()
                     Text(shortTime(plot.times[index]))
                 }
-                .font(.system(size: 10).monospacedDigit())
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
 
                 GeometryReader { geo in
-                    ActivityGraph(plot: plot)
+                    ActivityGraph(plot: plot, distinct: distinct)
                         .equatable()
                         .overlay(alignment: .leading) {
-                            if cursor != nil {
+                            if selected != nil {
                                 Rectangle().fill(Color.secondary).frame(width: 1)
                                     .offset(x: plot.position(index) * geo.size.width)
                             }
@@ -216,29 +457,30 @@ private struct ActivityChart: View {
                             switch phase {
                             case .active(let point):
                                 let x = min(1, max(0, point.x / max(1, geo.size.width)))
-                                if cursor == nil || plot.nearest(to: cursor ?? 0) != plot.nearest(to: x) {
+                                if cursor == nil || index != plot.nearest(to: x) {
+                                    selectedTime = nil
                                     cursor = x
                                 }
                             case .ended: cursor = nil
                             }
                         }
                 }
-                .frame(height: 86)
-                .padding(.horizontal, 2)
+                .frame(height: 116)
+                .padding(.horizontal, 3)
                 HStack {
                     Text("−\(Int(plot.seconds)) s")
                     Spacer()
                     Text("Latest sample")
                 }
-                .font(.system(size: 10))
+                .font(.caption)
                 .foregroundStyle(.secondary)
 
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 24) {
                         ForEach(plot.lines, id: \.name) { line in
                             VStack(alignment: .leading, spacing: 3) {
                                 key(line)
-                                Text(plot.metric.format(line.values[index])).monospacedDigit()
+                                Text(plot.metric.format(line.values[index])).font(.headline).monospacedDigit()
                             }
                         }
                     }.fixedSize()
@@ -247,14 +489,38 @@ private struct ActivityChart: View {
                             HStack {
                                 key(line)
                                 Spacer()
-                                Text(plot.metric.format(line.values[index])).monospacedDigit()
+                                Text(plot.metric.format(line.values[index])).font(.headline).monospacedDigit()
                             }
                         }
                     }
                 }
-                .font(.system(size: 11))
+                .font(.callout)
             }
             .accessibilityElement(children: .ignore)
+            .focusable()
+            .focused($focused)
+            .onChange(of: focused) { _, active in if !active { clearSelection() } }
+            .onKeyPress(.leftArrow) {
+                step(from: index, by: -1)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                step(from: index, by: 1)
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard selected != nil else { return .ignored }
+                clearSelection()
+                return .handled
+            }
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .decrement: step(from: index, by: -1)
+                case .increment: step(from: index, by: 1)
+                @unknown default: break
+                }
+            }
+            .accessibilityHint("Use the arrow keys to inspect samples. Press Escape for the latest sample.")
             .accessibilityLabel(plot.metric.rawValue)
             .accessibilityValue(([shortTime(plot.times[index])] + plot.lines.map {
                 $0.name + " " + plot.metric.format($0.values[index])
@@ -268,7 +534,12 @@ private struct ActivityChart: View {
 
     private func key(_ line: ActivityPlot.Line) -> some View {
         HStack(spacing: 5) {
-            Circle().fill(line.color).frame(width: 7, height: 7)
+            Path { path in
+                path.move(to: CGPoint(x: 0, y: 1))
+                path.addLine(to: CGPoint(x: 14, y: 1))
+            }
+            .stroke(line.color, style: line.stroke(distinct: distinct))
+            .frame(width: 14, height: 2)
             Text(line.name).foregroundStyle(.secondary)
         }
     }
@@ -306,7 +577,7 @@ private struct ActivityHistory: View {
         let events = trace.history(kind: kind)
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text("Event history").font(.callout.weight(.medium))
+                Text("Event category")
                 Spacer()
                 Picker("Event category", selection: $kind) {
                     Text("All events").tag("all")
@@ -353,7 +624,7 @@ private struct ActivityHistory: View {
                 }
             }
         }
-        .font(.system(size: 11))
+        .font(.callout)
     }
 }
 
@@ -385,12 +656,14 @@ private struct ActivityDiagnostics: View {
     }
 
     private func row(_ label: String, _ detail: String) -> some View {
-        LabeledContent(label) {
-            Text(detail).monospacedDigit().multilineTextAlignment(.trailing)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(detail)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityValue(detail)
     }
 
     var body: some View {
@@ -450,7 +723,7 @@ private struct ActivityDiagnostics: View {
                     .lineLimit(4)
             }
         }
-        .font(.system(size: 11))
+        .font(.callout)
         .accessibilityElement(children: .contain)
     }
 }
@@ -465,7 +738,7 @@ private struct ActivityDashboard: View {
     @ChartState private var showEvents = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Picker("Activity graph", selection: $metric) {
                     ForEach(ActivityMetric.allCases, id: \.self) { item in
@@ -473,7 +746,11 @@ private struct ActivityDashboard: View {
                     }
                 }
                 .labelsHidden()
-                .frame(maxWidth: 150)
+                .pickerStyle(.menu)
+                .buttonStyle(.borderless)
+                .controlSize(.regular)
+                .font(.headline)
+                .fixedSize()
                 Spacer(minLength: 0)
                 Picker("Time window", selection: $seconds) {
                     Text("30s").tag(30)
@@ -490,7 +767,7 @@ private struct ActivityDashboard: View {
 
             if let diagnosis = trace.diagnosis, !diagnosis.isEmpty {
                 Label(diagnosis, systemImage: "info.circle")
-                    .font(.system(size: 11))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(5)
                     .help(diagnosis)
@@ -519,8 +796,6 @@ private struct ActivityDashboard: View {
                 }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 8).fill(dark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)))
     }
 }
 
@@ -541,13 +816,10 @@ struct TransferActivity: View, Equatable {
 
     var body: some View {
         if let trace = TransferTrace.decode(encoded, for: id) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("ACTIVITY")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(transferSecondaryColor(isDark))
-                    .tracking(0.6)
-                ActivityDashboard(trace: trace, checks: checks, dark: isDark).id(id)
-            }
+            ActivityDashboard(trace: trace, checks: checks, dark: isDark)
+                .id(id)
+                .padding(16)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 }

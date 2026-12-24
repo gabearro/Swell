@@ -1,105 +1,24 @@
-component FileRow(file: TorrentFile, isDark: Bool, readOnly: Bool, updating: Bool, multiple: Bool) {
-  let fg = isDark ? Color(red: 0.86, green: 0.86, blue: 0.88) : Color.primary
-  let fgSecondary = isDark ? Color(red: 0.66, green: 0.66, blue: 0.69) : Color.secondary
-  let fgTertiary = transferSecondaryColor(isDark)
-  let priorityColor = file.priority == "high" ? Color(token.color.warning)
-                    : file.priority == "skip" ? fgTertiary
-                    : Color(token.color.accent)
+component DetailFiles(isDark: Bool, rows: PaneRows) {
+  let torrent = rows.torrent
 
-  HStack(spacing: 10) {
-    // File icon
-    ZStack {
-      RoundedRectangle(cornerRadius: 5)
-        .fill(isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
-        .frame(width: 28, height: 28)
-      Image(systemName: fileIcon(file.path))
-        .font(.system(size: 12))
-        .foregroundColor(file.priority == "skip" ? fgTertiary : fgSecondary)
-    }
-
-    VStack(alignment: HorizontalAlignment.leading, spacing: 3) {
-      Text(file.path)
-        .font(.system(size: 12))
-        .foregroundColor(file.priority == "skip" ? fgTertiary : fg)
-        .lineLimit(1)
-        .truncationMode(Text.TruncationMode.middle)
-        .help(file.path)
-
-      HStack(spacing: 8) {
-        Text(formatBytes(file.size))
-          .font(.system(size: 10))
-          .foregroundColor(fgTertiary)
-
-        if file.priority != "skip" && file.progress < 0 {
-          Text(updating ? "Updating…" : "Unverified")
-            .font(.system(size: 10))
-            .foregroundColor(fgTertiary)
-        } else if file.priority != "skip" {
-          ProgressView(value: file.progress, total: 1.0)
-            .tint(file.progress >= 1.0 ? Color(token.color.success) : Color(token.color.downloading))
-            .scaleEffect(x: 1.0, y: 0.4, anchor: UnitPoint.center)
-            .frame(width: 50)
-
-          Text(formatPercent(file.progress))
-            .font(.system(size: 10, weight: Font.Weight.medium))
-            .foregroundColor(file.progress >= 1.0 ? transferLabelColor("seeding", isDark) : fgSecondary)
-        }
+  if rows.files.count == 0 {
+    VStack(spacing: 8) {
+      Image(systemName: "doc.text")
+        .font(Font.title)
+        .foregroundStyle(Color.secondary)
+      Text((torrent?.openingSource ?? false) ? "Opening Torrent" : "File List Unavailable")
+        .font(Font.headline)
+      if let torrent = torrent {
+        Text(torrent.fileListNotice)
+          .foregroundStyle(Color.secondary)
+          .multilineTextAlignment(TextAlignment.center)
       }
     }
-
-    Spacer()
-
-    if !readOnly {
-      Menu(file.priority == "sequential" ? "Sequential" : file.priority == "high" ? "High" : file.priority == "skip" ? "Skip" : "Normal") {
-        Button("Sequential", action: SetFilePriority(index: file.index, priority: "sequential"))
-        Button("High", action: SetFilePriority(index: file.index, priority: "high"))
-        Button("Normal", action: SetFilePriority(index: file.index, priority: "normal"))
-        Button("Skip", action: SetFilePriority(index: file.index, priority: "skip"))
-        if multiple {
-          Divider()
-          Button("Download Only This File", action: DownloadOnlyFile(index: file.index))
-        }
-      }
-      .font(.system(size: 10, weight: Font.Weight.medium))
-      .foregroundColor(priorityColor.opacity(0.9))
-    }
-  }
-  .padding(vertical: 8, horizontal: 14)
-}
-
-component DetailFiles(isDark: Bool) {
-  let fgTertiary = transferSecondaryColor(isDark)
-  let selectedID = selectedTorrentId
-  let torrent = torrents.first(where: { $0.id == selectedID })
-
-  if files.count == 0 {
-    VStack(spacing: 16) {
-      Spacer()
-      ZStack {
-        Circle()
-          .fill(isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03))
-          .frame(width: 64, height: 64)
-        Image(systemName: "doc.text")
-          .font(.system(size: 24, weight: Font.Weight.light))
-          .foregroundColor(isDark ? Color(red: 0.44, green: 0.44, blue: 0.47) : Color.black.opacity(0.15))
-      }
-      VStack(spacing: 4) {
-        Text((torrent?.openingSource ?? false) ? "Opening torrent" : "File list unavailable")
-          .font(.system(size: 14, weight: Font.Weight.medium))
-        if let torrent = torrent {
-          Text(torrent.fileListNotice)
-            .font(.system(size: 12))
-            .foregroundColor(fgTertiary)
-            .multilineTextAlignment(TextAlignment.center)
-            .padding(horizontal: 20)
-        }
-      }
-      Spacer()
-    }
+    .padding(16)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   } else {
-    TorrentFiles(store: store, isDark: isDark, files: files, transferID: selectedTorrentId, torrent: torrent)
+    TorrentFiles(store: store, isDark: isDark, files: rows.files, transferID: rows.id, torrent: torrent)
       .equatable()
-      .id(selectedTorrentId)
+      .id(rows.id)
   }
 }

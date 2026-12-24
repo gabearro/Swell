@@ -53,10 +53,16 @@ block snapshots:
   let single = tcpOnly.snapshot()
   doAssert single.protocol == "UPnP IGD" and single.forwarded and single.active == 1
   doAssert single.udp == "Disabled" and single.detail.len == 0
-  let missing = newPortMappingSession(mgr, 0, 6882, true).snapshot()
+  let udpOnly = newPortMappingSession(mgr, 0, 6882, true).snapshot()
+  doAssert udpOnly.tcp == "Disabled" and udpOnly.udp == "6882 → 49000"
+  doAssert udpOnly.active == 1 and udpOnly.forwarded and udpOnly.detail.len == 0
+  let missing = newPortMappingSession(mgr, 0, 6882, true, tcpEnabled = true).snapshot()
   doAssert missing.tcp == "No listener" and "TCP" in missing.detail
   doAssert missing.active == 1 and not missing.forwarded
-  echo "PASS: shared listener status, distinct ports, lease expiry and TCP only"
+  let noUdp = newPortMappingSession(mgr, 6881, 0, true).snapshot()
+  doAssert noUdp.udp == "No listener" and "UDP" in noUdp.detail
+  doAssert noUdp.active == 1 and not noUdp.forwarded
+  echo "PASS: shared listener status, distinct ports, lease expiry and single transports"
 
 block upstream:
   let mgr = NatManager(protocol: npNatPmp, doubleNat: true, externalIp: "10.0.0.3",
@@ -77,6 +83,9 @@ block upstream:
   let complete = session.snapshot()
   doAssert complete.forwarded and complete.active == 2
   doAssert complete.udp == "6882 → 49000 → 51001" and "different" in complete.detail
+  let udpOnly = newPortMappingSession(mgr, 0, 6882, true)
+  doAssert udpOnly.snapshot().forwarded and udpOnly.snapshot().detail.len == 0
+  doAssert udpOnly.snapshot().udp == complete.udp and udpOnly.snapshot().active == 1
   mgr.mappings[1].externalPort = 49001
   udp.internalPort = 49001
   udp.externalPort = 51000
@@ -86,6 +95,7 @@ block upstream:
   outer.externalIp = "203.0.113.5"
   udp.createdAt -= 3601
   doAssert not session.snapshot().forwarded and session.snapshot().active == 2
+  doAssert not udpOnly.snapshot().forwarded and "upstream" in udpOnly.snapshot().detail
   echo "PASS: double NAT requires both live upstream grants and compares WAN ports"
 
 # Only run discovery on runtimes that let us redirect every probe to the fixture.
@@ -245,7 +255,7 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     boundGatewayPort = server.localPort()
     newPortMappingControl(6881, 6882, true, enabled, capture, attach, loopbackManager)
 
-  proc firstRequest(server: UdpSocket, local = 6881'u16): Datagram =
+  proc firstRequest(server: UdpSocket, local = 6881'u16, tcp = true): Datagram =
     let probe = server.receive()
     doAssert probe.data.len == 24 and probe.data.startsWith("\2\0")
     server.reply(probe, "\0\x80\0\1\0\0\0\1")
@@ -253,7 +263,8 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     doAssert address.data == "\0\0"
     server.reply(address, "\0\x80\0\0\0\0\0\1\xcb\0\x71\5")
     result = server.receive()
-    doAssert result.data.startsWith("\0\2") and result.data.readUint16BE(4) == local
+    doAssert result.data.startsWith(if tcp: "\0\2" else: "\0\1")
+    doAssert result.data.readUint16BE(4) == local and result.data.readUint16BE(6) == local
     doAssert result.data.readUint32BE(8) == 7200
 
   proc grant(server: UdpSocket, control: PortMappingControl, port: uint16) =
@@ -281,6 +292,80 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     server.close()
     discard getEventLoop().poll()
     doAssert not getEventLoop().hasWork()
+
+  block unboundListeners:
+    let server = newUdpSocket()
+    server.bindAddr("127.0.0.1", 0)
+    boundGatewayPort = server.localPort()
+    sessions = 0
+    updates.setLen(0)
+    let inactive = MappingStatus(protocol: "Disabled", tcp: "Disabled", udp: "Disabled")
+    let idle = newPortMappingSession(nil, 0, 0, false, capture)
+    let started = idle.start()
+    doAssert started.finished and idle.start() == started and updates == @[inactive]
+    finish(idle.stop())
+    let control = newPortMappingControl(0, 0, false, true, capture, attach, loopbackManager)
+    doAssert sessions == 0 and attached.protocol == npNone and updates[^1] == inactive
+    control.setEnabled(false)
+    doAssert updates[^1] == MappingStatus(protocol: "Disabled")
+    control.setEnabled(true)
+    doAssert updates[^1] == inactive
+    control.updateListeners(0, 0, true, true)
+    doAssert updates[^1].protocol == "Not available" and updates[^1].tcp == "Disabled"
+    doAssert updates[^1].detail == "UDP listener unavailable."
+    control.updateListeners(0, 0, true, true, tcpEnabled = true)
+    doAssert updates[^1].detail == "TCP listener unavailable. UDP listener unavailable."
+    doAssert sessions == 0 and control.session == nil
+
+    # A successful UDP bind must recover without another Auto-NAT toggle.
+    control.updateListeners(0, 6882, true, true)
+    let udp = server.firstRequest(6882, tcp = false)
+    doAssert sessions == 1 and updates[^1].tcp == "Disabled" and updates[^1].udp == "Pending"
+    server.mappingReply(udp, 0, code = 2)
+    finish(control.session.discovery)
+    doAssert updates[^1].udp == "Failed" and "UDP:" in updates[^1].detail
+    doAssert "TCP" notin updates[^1].detail and not updates[^1].forwarded
+    control.updateListeners(0, 0, false, true)
+    finish(control.stopping)
+    doAssert updates[^1] == inactive and sessions == 1
+    finish(control.stop())
+    server.noMoreRequests()
+    echo "PASS: no gateway discovery without listeners, bind recovery and UDP-only refusal"
+
+  block udpOnlyReplacement:
+    let server = newUdpSocket()
+    server.bindAddr("127.0.0.1", 0)
+    let control = server.controller(true)
+    server.grant(control, 49000)
+    let old = attached
+    control.updateListeners(0, 6882, true, true)
+    var pending = {1'u8, 2'u8}
+    while pending.len > 0:
+      server.mappingReply(server.receiveDelete(pending), 0)
+      doAssert sessions == 1
+    finish(control.stopping)
+    doAssert old.mappings.len == 0 and sessions == 2
+    server.mappingReply(server.firstRequest(6882, tcp = false), 49001)
+    finish(control.session.discovery)
+    doAssert attached.mappings.len == 1 and attached.mappings[0].proto == mpUdp
+    doAssert updates[^1].tcp == "Disabled" and updates[^1].udp == "6882 → 49001"
+    doAssert updates[^1].forwarded and updates[^1].active == 1 and updates[^1].detail.len == 0
+    control.updateListeners(6881, 6882, true, true, tcpEnabled = false)
+    doAssert sessions == 2 and updates[^1].forwarded
+    control.updateListeners(0, 0, false, true)
+    pending = {1'u8}
+    server.mappingReply(server.receiveDelete(pending), 0)
+    finish(control.stopping)
+    doAssert sessions == 2 and control.session == nil and updates[^1].protocol == "Disabled"
+    control.updateListeners(6881, 6882, true, true)
+    server.grant(control, 49002)
+    doAssert sessions == 3
+    let stopping = control.stop()
+    pending = {1'u8, 2'u8}
+    while pending.len > 0: server.mappingReply(server.receiveDelete(pending), 0)
+    finish(stopping)
+    server.noMoreRequests()
+    echo "PASS: switching to UDP-only retires obsolete mappings and restores both listeners on demand"
 
   block unrelatedSession:
     let foreign = NatManager(protocol: npNatPmp,
@@ -395,6 +480,36 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     echo "PASS: disabling during discovery stops the probe without opening ports"
 
   when compiles(default(NatManager).shutdownError):
+    for keepUdp in [false, true]:
+      # A refused delete for the old TCP port must remain visible after
+      # switching to UDP-only, even when the new UDP mapping succeeds.
+      let server = newUdpSocket()
+      server.bindAddr("127.0.0.1", 0)
+      let control = server.controller(true)
+      server.grant(control, 49000)
+      let old = attached
+      control.updateListeners(0, 6882, keepUdp, true)
+      var pending = {1'u8, 2'u8}
+      while pending.len > 0:
+        let deletion = server.receiveDelete(pending)
+        server.mappingReply(deletion, 0, code = if deletion.data[1].byte == 2: 2 else: 0)
+      finish(control.stopping)
+      doAssert "TCP" in old.shutdownError
+      if keepUdp:
+        server.mappingReply(server.firstRequest(6882, tcp = false), 49001)
+        finish(control.session.discovery)
+        doAssert updates[^1].forwarded and updates[^1].active == 1
+      else:
+        doAssert sessions == 1 and updates[^1].protocol == "Disabled"
+      doAssert updates[^1].detail == old.shutdownError
+      let stopping = control.stop()
+      if keepUdp:
+        pending = {1'u8}
+        server.mappingReply(server.receiveDelete(pending), 0)
+      finish(stopping)
+      server.noMoreRequests()
+    echo "PASS: failed TCP cleanup remains visible after disabling one or both transports"
+
     for reboot in [false, true]:
       let server = newUdpSocket()
       server.bindAddr("127.0.0.1", 0)

@@ -306,12 +306,13 @@ struct TorrentDrivesButton: View {
             showing = true
         } label: {
             let warning = monitor.drives.first.map { $0.low || $0.capacity == nil } ?? false
-            HStack(spacing: 4) {
-                Image(systemName: warning ? "exclamationmark.triangle.fill" : "externaldrive")
-                    .foregroundStyle(warning ? Color.orange : Color.secondary)
-                Text(label)
+            let icon = Image(systemName: warning ? "exclamationmark.triangle.fill" : "externaldrive")
+                .foregroundStyle(warning ? Color.orange : Color.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) { icon; Text(label) }.fixedSize()
+                icon
             }
-            .font(.system(size: 10)).fixedSize()
+            .font(.caption)
         }
         .buttonStyle(.plain)
         .help("Space available for selected files")

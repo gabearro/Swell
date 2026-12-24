@@ -74,7 +74,8 @@ proc profiles(root: string) =
   let defaults = defaultConnectionProfile()
   doAssert parseConnectionProfile(nil) == defaults
   doAssert defaults.diskCacheMiB == 32 and defaults.verifyWorkers == 2 and defaults.writeWorkers == 1
-  doAssert defaults.diskPendingMiB == 64
+  doAssert defaults.diskPendingMiB == 64 and defaults.uploadSlots == 0
+  doAssert parseConnectionProfile(%*{"uploadSlots": 64}).uploadSlots == 64
   doAssert parseConnectionProfile(%*{"diskCacheMiB": 8}).diskPendingMiB == 64
   let shared = parseConnectionProfile(%*{"diskPendingMiB": 96})
   doAssert parseConnectionProfile(shared.profileJson) == shared
@@ -82,7 +83,8 @@ proc profiles(root: string) =
     doAssert shared.createSharedDisk().diskResourceStats().pendingLimit == 96 * 1024 * 1024
   for bad in [ %*{"proxyKind": 3}, %*{"proxyKind": 1, "proxyHost": "example.invalid"},
                %*{"proxyKind": 2, "proxyPort": 443}, %*{"proxyKind": 1, "proxyPort": 65536},
-               %*{"uploadPolicy": -1}, %*{"diskCacheMiB": 513}, %*{"verifyWorkers": 0},
+               %*{"uploadPolicy": -1}, %*{"uploadSlots": -1}, %*{"uploadSlots": 65},
+               %*{"diskCacheMiB": 513}, %*{"verifyWorkers": 0},
                %*{"diskPendingMiB": 0}, %*{"diskPendingMiB": 1025},
                %*{"writeWorkers": 5}, %*{"persistPeers": 1}, %*{"bindInterface": "a\0b"} ]:
     local(-1, "apply-profile", bad, ok = false)
@@ -91,7 +93,7 @@ proc profiles(root: string) =
   let list = root / "filter.txt"
   let geo = root / "locations.csv"
   let settings = %*{"blocklistPath": list, "locationsPath": geo, "persistPeers": true,
-                    "uploadPolicy": 2, "dhtReadOnly": true}
+                    "uploadPolicy": 2, "uploadSlots": 7, "dhtReadOnly": true}
   let profile = parseConnectionProfile(settings)
   reject: discard prepareNetwork(profile)  # missing blocklist
   writeFile(list, "# no active ranges\n")
@@ -108,6 +110,7 @@ proc profiles(root: string) =
   doAssert cfg.peerFilter.blocks("192.0.2.7") and not cfg.peerFilter.blocks(Host)
   doAssert cfg.peerLocations.lookup(Host).provider == "Example ISP"
   doAssert cfg.peerCacheDir == root / "Peers" and cfg.dhtReadOnly and cfg.uploadPolicy.ord == 2
+  when compiles(cfg.uploadSlots): doAssert cfg.uploadSlots == 7
   doAssert cfg.enableDht and cfg.enableLsd and cfg.enableUtp and cfg.listenPort == 6881
 
   const secret = " space sensitive "
@@ -352,7 +355,8 @@ proc trackerControls(id: int, tc: TorrentClient) =
   let swarm = low(tc.trackers.routes)
   type Route = typeof(tc.trackers.routes[swarm][Primary])
   privateAccess(Route)
-  let sleeping = Route(url: Primary, delay: newCpsVoidFuture())
+  let sleeping = Route(url: Primary, delay: newCpsVoidFuture(), interrupted: newCpsVoidFuture(),
+                       announce: newCpsVoidFuture())
   tc.trackers.routes[swarm][Primary] = sleeping
   runTask(id, tc, queued(id, "reannounce"))
   doAssert sleeping.forced and sleeping.delay.finished
@@ -368,6 +372,22 @@ proc trackerControls(id: int, tc: TorrentClient) =
   runTask(id, tc, queued(id, "set-trackers", %*{"restore": true}))
   doAssert not tc.config.overrideTrackers and not row.connections.overrideTrackers
   doAssert row.announceUrls == @[Original] and tc.trackerTiers == @[@[Original]]
+
+proc peerProgressSnapshots() =
+  let peer = newPeerConn(Host, 6881, default(array[20, byte]), default(array[20, byte]), nil)
+  peer.peerBitfield = @[0xa0'u8, 0x3f]  # 3 of 11 pieces, all padding bits set.
+  doAssert buildPeerSnapshotEntry(peer, 0).progress == 0
+  doAssert buildPeerSnapshotEntry(peer, 11).progress == 3.0 / 11.0
+  when declared(recountPeerPieces): peer.recountPeerPieces(11)
+  let raw = copyRawPeerData(peer, totalPieces = 11)
+  static: doAssert not compiles(raw.peerBitfield)
+  peer.peerBitfield[0] = 0xff
+  when declared(recountPeerPieces): peer.recountPeerPieces(11)
+  doAssert buildPeerSnapshotFromRaw(raw, 11).progress == 3.0 / 11.0
+  doAssert buildPeerSnapshotEntry(peer, 11).progress == 9.0 / 11.0
+  peer.isSuperSeeder = true
+  doAssert buildPeerSnapshotEntry(peer, 11).progress == 1
+  echo "PASS: peer progress snapshots retain a scalar count across subsequent bitfield changes"
 
 proc liveConnections() =
   reset()
@@ -407,10 +427,18 @@ proc liveConnections() =
   doAssert detail["provider"].getStr == "Example ISP" and detail["limit"].getInt == 31
   doAssert detail["direction"].getStr == "Incoming" and detail["transport"].getStr == "uTP"
   doAssert not detail["holepunched"].getBool
-  p.source = srcHolepunch
+  when compiles(p.pendingIntroductions):
+    p.source = srcHolepunch
+    doAssert not sampleConnection(tc, p).holepunched
+    p.source = srcIncoming
+  else: p.source = srcHolepunch
   p.introducedBy = "[::1]:6882"
   let latest = sampleConnection(tc, p)
   doAssert latest.holepunched and latest.direction == "Incoming" and latest.via == "[::1]:6882"
+  p.transport = ptTcp
+  let tcpRoute = sampleConnection(tc, p)
+  doAssert not tcpRoute.holepunched and tcpRoute.via == ""
+  p.transport = ptUtp
   p.source = srcIncoming
   p.introducedBy = ""
   doAssert detail["encryption"].getStr == "MSE · RC4" and detail["remotePort"].getInt == 7001
@@ -558,6 +586,13 @@ proc exchangeInspector() =
   doAssert trackerOrigin("udp://[2001:db8::1]:6969/announce?private") == "udp://[2001:db8::1]:6969"
   doAssert trackerOrigin("not a URL") == ""
   doAssert exchangeEndpoint("https://example.invalid:4300").len == 0
+  when compiles(ClientConfig(disableTrackerUrlData: true)):
+    gRuntime.protocols.trackerUrlDataEnabled = false
+    var pending = TorrentState(clientActive: true, announceUrls: @[Original, Backup])
+    pending.protocol.isPrivate = true
+    buildTrackerInfo(pending)
+    doAssert gTrackers[0].status == "standby" and gTrackers[1].status == "disabled"
+    gRuntime.protocols.trackerUrlDataEnabled = true
   buildTrackerInfo(TorrentState(magnetUri: "magnet:", trackerStates: @[
     TrackerState(url: Original, source: "Original")]))
   doAssert gTrackers[0].source == "Magnet"  # cached-metadata constructor
@@ -575,6 +610,22 @@ proc exchangeInspector() =
   let tc = newTorrentClient(TorrentMetainfo(info: info, announce: Original),
       ClientConfig(enableTrackerExchange: true))
   tc.state = csDownloading
+  when compiles(ClientConfig(disableTrackerUrlData: true)):
+    const bare = "udp://three.invalid:6969"
+    var privateInfo = info
+    privateInfo.isPrivate = true
+    let restricted = newTorrentClient(TorrentMetainfo(info: privateInfo, announce: Original,
+      announceList: @[@[Original, Backup, bare]]), ClientConfig(disableTrackerUrlData: true))
+    restricted.trackerRuntime[Original] = TrackerRuntime(status: "working", externalIp: "192.0.2.7")
+    let privateRows = snapshotTrackers(restricted, false)
+    doAssert privateRows[0].status == "working" and privateRows[0].observedIp == "192.0.2.7"
+    doAssert privateRows[1].status == "disabled" and privateRows[2].status == "standby"
+    doAssert snapshotTrackers(restricted, true)[0].observedIp.len == 0
+    restricted.config.disableTrackerIpHints = true
+    doAssert snapshotTrackers(restricted, false)[0].observedIp.len == 0
+    restricted.config.disableTrackerUrlData = false
+    doAssert snapshotTrackers(restricted, false)[1].status == "standby"
+    doAssert snapshotTrackers(tc, false)[0].status == "pending"
   let p = attachPeer(tc)
   doAssert 'X' notin buildPeerSnapshotEntry(p, 1).flags
   p.extensions.decodeExtHandshake("d1:md6:lt_texi12eee")
@@ -614,9 +665,10 @@ proc exchangeInspector() =
   stats.recent[1].peer = "[2001:db8::1]:5000"
   stats.recent[1].url = secret
   stats.recent[1].reason = "failure: " & secret
-  let raw = @[RawTrackerData(url: secret, source: "Original"),
+  const observed = "2001:db8::ca"
+  let raw = @[RawTrackerData(url: secret, source: "Original", observedIp: observed),
               RawTrackerData(url: Primary, source: "Peer Exchange", contributor: peer,
-                             exchangeVerified: true)]
+                             exchangeVerified: true, observedIp: secret)]
   let tracks = @[TrackerState(url: secret, source: "Original", status: "error", errorText: secret),
                  TrackerState(url: Primary, source: "Peer Exchange", status: "working")]
   template sample(): UiEvent =
@@ -629,6 +681,9 @@ proc exchangeInspector() =
   for unsafe in ["alice", "pw@", "abcdef", "private-value", "key="]:
     doAssert unsafe notin body and unsafe notin list and unsafe notin frame.diagnostics
   let value = parseJson(body)
+  doAssert value["observations"] == %*[{"index": 0, "address": observed}]
+  doAssert observed notin list and observed notin frame.diagnostics
+  doAssert observed notin frame.stringValue(fldTorrents) and observed notin buildSessionJson()
   doAssert value["urlsAccepted"].getInt == 1 and value["urlsRejected"].getInt == 6
   doAssert value["messagesReceived"].getInt == 3 and value["urlsReceived"].getInt == 7
   doAssert value["invalidMessages"].getInt == 1 and value["successfulUrls"].getInt == 1
@@ -656,6 +711,7 @@ proc exchangeInspector() =
   let stopped = parseJson(issue(tagPoll).stringValue(88))
   doAssert not stopped["available"].getBool and stopped["lastPeer"].getStr.len == 0
   doAssert stopped["activeUrls"].getInt == 0 and stopped["recent"].len == 0
+  doAssert stopped["observations"].len == 0
   doAssert "trackerExchangeReport" notin buildSessionJson()
   echo "PASS: tracker exchange flags, source attribution, private URL redaction and selected-only patches"
 
@@ -672,6 +728,7 @@ proc main() =
   profiles(root)
   protocolDefaults()
   pausedSettings()
+  peerProgressSnapshots()
   liveConnections()
   privateMagnet()
   exchangeInspector()

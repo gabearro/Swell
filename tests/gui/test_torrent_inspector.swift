@@ -1,8 +1,27 @@
 import Combine
 import Foundation
+import SwiftUI
 
 extension TorrentLibraryTests {
     @MainActor static func testTrackerExchangeViewModel() {
+        let store = GUIStore(initial: GUIState())
+        var torrent = Torrent(id: 7, state: "seeding")
+        let empty = ConnectionBar(store: store, torrent: torrent, trackers: true)
+        let exchanged = ConnectionBar(store: store, torrent: torrent, trackers: true, hasTrackerRows: true)
+        precondition(empty != exchanged && !empty.canReannounce && exchanged.canReannounce)
+        torrent.state = "paused"
+        precondition(!ConnectionBar(store: store, torrent: torrent, trackers: true, hasTrackerRows: true).canReannounce)
+        precondition(ConnectionBar(store: store, torrent: torrent, trackers: true).canEditConnections)
+        torrent.state = "moving"
+        precondition(!ConnectionBar(store: store, torrent: torrent, trackers: true).canEditConnections)
+        precondition(!ConnectionBar(store: store, torrent: torrent, trackers: false).canEditConnections)
+        torrent.state = "downloading"
+        torrent.trackerCount = 1
+        precondition(ConnectionBar(store: store, torrent: torrent, trackers: true).canReannounce)
+        torrent.openingSource = true
+        precondition(!ConnectionBar(store: store, torrent: torrent, trackers: true).canReannounce)
+        precondition(!ConnectionBar(store: store, torrent: torrent, trackers: false).canEditConnections)
+
         let capable = PeerInfo(flags: "HPX")
         precondition(capable.accessibilityStatus.contains("Tracker exchange advertised"))
         precondition(capable.accessibilityStatus.contains("Peer exchange supported"))
@@ -18,7 +37,9 @@ extension TorrentLibraryTests {
                     "url":"https://example.test/secret?token=hidden","reason":"Already listed","count":2},
                    {"time":1701010100,"action":"announced","peer":"[::1]:6881",
                     "url":"https://user:pass@example.test:444/secret?token=hidden","reason":"","count":1}],
-         "suggestions":[{"index":1,"peer":"[::1]:6881","verified":true}]}
+         "suggestions":[{"index":1,"peer":"[::1]:6881","verified":true}],
+         "observations":[{"index":0,"address":"192.0.2.1"},{"index":1,"address":"2001:db8::42"},
+                         {"index":2,"address":"fe80::1%en0"},{"index":3,"address":"user@tracker.invalid"}]}
         """#
         let report = TrackerExchangeReport.decode(sample, torrent: 7)!
         precondition(report.hasMessages && report.messagesSent == 2 && report.urlsSent == 4)
@@ -32,6 +53,10 @@ extension TorrentLibraryTests {
         precondition(report.suggestion(at: 0, source: "Peer Exchange") == nil)
         precondition(report.suggestion(at: 1, source: "Original") == nil)
         precondition(report.suggestion(at: 1, source: "Peer Exchange")?.verified == true)
+        precondition(report.observation(at: 0) == "192.0.2.1")
+        precondition(report.observation(at: 1) == "2001:db8::42")
+        precondition(report.observation(at: 2) == nil && report.observation(at: 3) == nil)
+        precondition(report.observation(at: 4) == nil)
         precondition(TrackerExchangeReport.decode(sample, torrent: 8) == nil)
         precondition(TrackerExchangeReport.decode("{}", torrent: 7) == nil)
         precondition(TrackerExchangeReport.decode("", torrent: 7) == nil)
@@ -75,10 +100,23 @@ extension TorrentLibraryTests {
             "dhtDials": ["attempts": 2, "handshakes": 1],
             "recentDhtFailures": ["endpoints": 1, "resets": 1, "timeouts": 0, "refusals": 0]])
         precondition(single.limitSummary == "Current limit · 1 peer")
+        precondition(single.uploadSummary == nil)
+        precondition(PeerActivity(["uploadSlots": 14, "uploadGrants": 13, "automaticSlots": true]).uploadSummary ==
+            "Upload slots · 13 of 14 granted · Automatic")
         precondition(single.swarmSummary == "Swarm estimate · 1 seed · 0 peers from 1 DHT reply")
         precondition(single.dialSummary == "DHT peers · 2 attempts · 1 successful handshake")
         precondition(single.dhtErrorSummary == "Recent DHT errors on 1 endpoint · 1 reset")
         precondition(activity.dhtErrorSummary == nil)
+        let origin = "192.0.2.1:51001"
+        let decline = PeerActivity.Event(["endpoint": endpoint, "timestamp": 1.0,
+            "detail": "Relay declined — NotConnected", "via": origin])!
+        precondition(decline.detail == "Relay had no connection to the target")
+        precondition(decline.endpoints(relativeTo: origin) == ["Target · " + endpoint])
+        let intro = PeerActivity.Event(["endpoint": endpoint, "timestamp": 1.0, "detail": "Introduction", "via": origin])!
+        precondition(intro.endpoints(relativeTo: nil) == [endpoint, "Introducer · " + origin])
+        precondition(intro.endpoints(relativeTo: endpoint) == ["Introducer · " + origin])
+        precondition(intro.endpoints(relativeTo: origin) == ["Target · " + endpoint])
+        precondition(reset.events[0].endpoints(relativeTo: endpoint).isEmpty)
         print("PASS: peer history explains handshake errors and shows each address once")
     }
 
@@ -156,6 +194,18 @@ extension TorrentLibraryTests {
         ])
         precondition(model.requests.count == 1 && model.requests.first?.piece == 41)
         precondition(model.requests.first?.deadline == Date(timeIntervalSince1970: 123))
+        let blocks = model.requests + model.uploads
+        precondition(Set(blocks.map(\.id)).count == 2, "Download and upload rows need distinct SwiftUI IDs")
+        precondition(model.requests.first?.ageText == "1.50 s")
+        precondition(model.uploads.first?.ageText == "—")
+        precondition(PeerInspection.extensionName("lt_tex (15)") == "Tracker exchange")
+        precondition(PeerInspection.extensionName("ut_holepunch (3)") == "Hole punching")
+        precondition(PeerInspection.extensionName("ut_pex_vendor (5)") == nil)
+        precondition(PeerInspection(["roundTripMs": 0.02]).latencyText == "<0.1 ms")
+        precondition(PeerInspection(["completed": 0, "score": 20]).scoreText == "No samples")
+        precondition(PeerInspection(["score": 64, "timedOut": 1, "reliability": 0.72]).scoreText ==
+                     "64 / 100 · " + formatPercent(0.72) + " reliable")
+        print("PASS: concurrent download and upload rows, peer latency and extension labels")
         precondition(model.uploads.first?.length == 63)
         precondition(model.activity.events.first?.via == "relay" && model.activity.limit == 47)
         precondition(model.activity.nodes6 == 12 && model.activity.seeds == 3)
@@ -181,5 +231,148 @@ extension TorrentLibraryTests {
         receiver.cancel()
         observed.cancel()
         print("PASS: inspector identity, tracker tiers, connection replies and transient bridge messages")
+    }
+    @MainActor static func testPeerTable() {
+        var peers = [
+            PeerInfo(address: "[2001:db8::1]:6881", client: "Alpha", downloadRate: 4096,
+                     progress: 0.125, flags: "HPTX", source: "Incoming", transport: "uTP",
+                     connectionID: "one", inbound: true),
+            PeerInfo(address: "192.0.2.4:49000", client: "Beta", downloadRate: 2048,
+                     progress: 0.75, flags: "P", source: "PEX", transport: "TCP", connectionID: "two")
+        ]
+        let target = CurrentValueSubject<PeerTarget?, Never>(nil)
+        let binding = Binding<PeerTarget?>(get: { target.value }, set: { target.send($0) })
+        func view(_ torrent: Int = 6) -> PeerTable {
+            PeerTable(peers: peers, torrent: torrent, inspector: binding)
+        }
+        let coordinator = view().makeCoordinator()
+        let scroll = coordinator.make()
+        let table = scroll.documentView as! PeerTable.Table
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 824, height: 300),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        defer { window.close() }
+
+        func resize(_ width: CGFloat, _ expected: PeerTable.Layout) {
+            window.setContentSize(NSSize(width: width, height: 300))
+            window.contentView!.layoutSubtreeIfNeeded()
+            table.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            precondition(table.mode == expected, "Unexpected peer layout at \(width)")
+            let last = table.column(withIdentifier: PeerTable.Column.signals.identifier)
+            precondition(table.rect(ofColumn: last).maxX <= scroll.contentSize.width + 2,
+                         "Peer controls clipped at \(width) points")
+        }
+        func cell(_ field: PeerTable.Column, at row: Int = 0) -> PeerTable.TextCell {
+            let column = table.column(withIdentifier: field.identifier)
+            precondition(column >= 0 && !table.tableColumns[column].isHidden)
+            return table.view(atColumn: column, row: row, makeIfNecessary: true) as! PeerTable.TextCell
+        }
+
+        resize(824, .standard)
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        let origin = cell(.source)
+        precondition(origin.lines.first?.text == "Incoming IPv6")
+        let speed = cell(.down)
+        let menu = coordinator.menu(row: 0)!
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let copy = menu.item(withTitle: "Copy Address")!
+        precondition(copy.action != nil && copy.target === coordinator)
+        let endpoint = copy.representedObject as! PeerTarget
+        precondition(endpoint.copy(to: board) && board.string(forType: .string) == peers[0].address)
+        peers[0].downloadRate = 8192
+        peers[0].source = "Holepunch"
+        coordinator.update(view(), table: table)
+        precondition(origin === cell(.source) && speed === cell(.down))
+        precondition(origin.lines.first?.text == "Holepunch")
+        precondition(speed.lines.first?.text == formatRate(8192))
+
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.down.rawValue, ascending: false)]
+        peers[1].downloadRate = 16384
+        coordinator.update(view(), table: table)
+        precondition(table.selectedRow == 1)
+        precondition(cell(.address).lines.first?.text == peers[1].address)
+        precondition(cell(.source, at: 1).lines.first?.text == "Holepunch")
+        // The menu keeps the generation clicked before the rate sort moved the row.
+        menu.performActionForItem(at: 0)
+        precondition(target.value?.connection == "one")
+        coordinator.inspect(0)
+        precondition(target.value?.connection == "two")
+        resize(1200, .wide)
+        precondition(cell(.client).lines.first?.text == "Beta")
+        resize(540, .compact)
+        precondition(cell(.down).lines.first?.text == "↓ " + formatRate(16384))
+        precondition((cell(.down).accessibilityValue() as? String)?.contains("Upload") == true)
+        resize(688, .medium)
+        precondition(cell(.down).lines.first?.text == "↓ " + formatRate(16384))
+        precondition(cell(.progress).lines.first?.text == "75.0%")
+        resize(460, .compact)
+        let column = table.column(withIdentifier: PeerTable.Column.signals.identifier)
+        let indicators = table.view(atColumn: column, row: 1, makeIfNecessary: true) as! PeerTable.SignalsCell
+        let details = indicators.subviews.compactMap { $0 as? NSButton }.first!
+        details.performClick(nil)
+        precondition(target.value?.connection == "one")
+        peers[0].flags = "WHPTXG"
+        coordinator.update(view(), table: table)
+        precondition(indicators.accessibilityLabel()?.contains("Unchoked, no outstanding requests") == true)
+        precondition(indicators.accessibilityLabel()?.contains("Upload slot granted") == true)
+        peers[0].flags = "QHPTX"
+        coordinator.update(view(), table: table)
+        precondition(indicators.accessibilityLabel()?.contains("Waiting for requested blocks") == true)
+        resize(824, .standard)
+        precondition(cell(.down).lines.first?.text == formatRate(16384))
+        peers[0].connectionID = "reconnected"
+        peers[0].source = "Incoming"
+        coordinator.update(view(), table: table)
+        precondition(table.selectedRow == -1, "A new peer at the same endpoint inherited selection")
+        precondition(cell(.source, at: 1).lines.first?.text == "Incoming IPv6")
+        peers.removeFirst()
+        coordinator.update(view(), table: table)
+        precondition(table.numberOfRows == 1 && coordinator.menu(row: 1) == nil)
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        coordinator.update(view(7), table: table)
+        precondition(table.selectedRow == -1)
+        coordinator.inspect(0)
+        precondition(target.value?.torrent == 7)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: "Connection Details…"))
+        precondition(target.value?.torrent == 7, "An old menu reopened details from another transfer")
+        peers[0].address = "[2001:0db8:fedc:ba98:7654:3210:1234:5678]:65535"
+        peers[0].source = "Incoming"
+        peers[0].connectionID = "full-length"
+        coordinator.update(view(7), table: table)
+        for (width, mode) in [(446, PeerTable.Layout.compact), (688, .medium), (800, .standard), (1200, .wide)] {
+            resize(CGFloat(width), mode)
+            let host = cell(.address)
+            let chunks = host.lines.filter { $0.text != peers[0].client }
+            precondition(chunks.map(\.text).joined() == peers[0].address)
+            precondition(chunks.allSatisfy {
+                ($0.text as NSString).size(withAttributes: [.font: $0.font]).width <= host.bounds.width - 4
+            }, "Full IPv6 endpoint doesn't fit at \(width)")
+            precondition((host.accessibilityValue() as? String)?.contains(peers[0].address) == true,
+                         "Read out a complete endpoint including the port")
+        }
+        peers = [
+            PeerInfo(address: "192.0.2.1:6881", downloadRate: 4096, flags: "X", source: "DHT", connectionID: "a"),
+            PeerInfo(address: "192.0.2.2:6881", uploadRate: 8192, flags: "H", source: "DHT", connectionID: "b"),
+            PeerInfo(address: "192.0.2.3:6881", uploadRate: 16384, flags: "P", source: "DHT", connectionID: "c")
+        ]
+        coordinator.update(view(7), table: table)
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.signals.rawValue, ascending: true)]
+        precondition(coordinator.rows.map(\.flags) == ["H", "P", "X"])
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.signals.rawValue, ascending: false)]
+        precondition(coordinator.rows.map(\.flags) == ["X", "P", "H"])
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.down.rawValue, ascending: false)]
+        precondition(coordinator.rows.first?.connectionID == "a")
+        resize(460, .compact)
+        precondition(coordinator.rows.map(\.connectionID) == ["c", "b", "a"] && table.selectedRow == 2)
+        peers[1].uploadRate = 32768
+        coordinator.update(view(7), table: table)
+        precondition(coordinator.rows.map(\.connectionID) == ["b", "c", "a"])
+        resize(824, .standard)
+        precondition(coordinator.rows.first?.connectionID == "a" && table.selectedRow == 0)
+        print("PASS: live peer cell updates, responsive columns, connection identity and sorting")
     }
 }

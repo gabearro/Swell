@@ -205,7 +205,7 @@ block independentTrackerStats:
     clientActive: true, seedCount: 9))
   doAssert gTrackers.len == 2
   for row in gTrackers:
-    doAssert row.status == "updating" and row.seeders == -1 and row.completed == -1
+    doAssert row.status == "pending" and row.seeders == -1 and row.completed == -1
   let info = TorrentInfo(name: "demo", totalLength: 4, pieceLength: 4,
     pieces: repeat('x', 20), files: @[FileEntry(path: "a", length: 4)])
   let tc = newTorrentClient(TorrentMetainfo(info: info, announce: a, announceList: @[@[b,a]]))
@@ -758,19 +758,53 @@ block peerSamples:
     discard processUiEvents()
     buildPeerInfoFromSnapshot(id)
   pollPeers(id, 1, 100)
+  doAssert 'D' notin gPeers[0].flags
   pollPeers(id, 2, 400)
   let rate = gPeers[0].downloadRate
-  doAssert rate > 0
+  doAssert rate > 0 and 'D' in gPeers[0].flags
   buildPeerInfoFromSnapshot(id)
-  doAssert gPeers[0].downloadRate == rate
+  doAssert gPeers[0].downloadRate == rate and 'D' in gPeers[0].flags
   pollPeers(id, 3, 400)
-  doAssert gPeers[0].downloadRate < rate
+  doAssert gPeers[0].downloadRate < rate and 'D' notin gPeers[0].flags
   doAssert injectEvent(gRuntime, UiEvent(kind: uiTorrentPaused, torrentId: id))
   discard processUiEvents()
   doAssert gTorrents[0].protocol.utpPeers == 0 and gPeerSnapshots.len == 0
   doAssert gLastPeerPollTimes.len == 0 and gPeerSmoothedRates.len == 0
 
 echo "PASS: idle peer decay, stable redraws and final transport counts"
+
+block peerPayloadState:
+  bridgeResetForTest()
+  let id = registerTorrent("peer states", "", true, @[])
+  let peer = PeerConn(ip: "127.0.0.1", port: 6882, connGeneration: 1,
+                      amInterested: true, peerInterested: true)
+  let ts = findTorrentById(id)
+  template sample(time: float) =
+    gPeerSnapshots[id] = @[buildPeerSnapshotEntry(peer, 1)]
+    ts.peerSnapshotTime = time
+    buildPeerInfoFromSnapshot(id)
+  sample(1.0)
+  doAssert 'W' in gPeers[0].flags and 'G' in gPeers[0].flags
+  doAssert 'D' notin gPeers[0].flags and 'U' notin gPeers[0].flags
+  peer.pendingRequests = 3
+  sample(2.0)
+  doAssert 'Q' in gPeers[0].flags and "3 outstanding block requests" in gPeers[0].flagsTooltip
+  peer.bytesDownloaded += 16_384
+  peer.bytesUploaded += 16_384
+  sample(3.0)
+  doAssert 'D' in gPeers[0].flags and 'U' in gPeers[0].flags
+  doAssert 'Q' notin gPeers[0].flags and 'G' notin gPeers[0].flags
+  peer.pendingRequests = 0
+  peer.amChoking = true
+  peer.peerChoking = true
+  sample(4.0)
+  doAssert 'd' in gPeers[0].flags and 'u' in gPeers[0].flags
+  doAssert gPeers[0].downloadRate > 0 and 'D' notin gPeers[0].flags
+  inc peer.connGeneration
+  peer.bytesUploaded += 16_384
+  sample(5.0)
+  doAssert gPeers[0].uploadRate == 0 and 'U' notin gPeers[0].flags
+  echo "PASS: idle grants, requests and payload samples remain distinct across redraws and reconnects"
 
 block peerSourcePatch:
   bridgeResetForTest()
@@ -783,6 +817,9 @@ block peerSourcePatch:
   doAssert gVisibleDetails.load() == dmPeers
   let peer = PeerConn(ip: "127.0.0.1", port: 6881, transport: ptUtp, source: srcIncoming,
                       pexHasHolepunch: true, bytesDownloaded: 1024, bytesUploaded: 512)
+  # The listener sets direction when it accepts the socket. Route
+  # attribution may change later without changing that direction.
+  when compiles(peer.inbound): peer.inbound = true
   proc pollPeer(sample: float): JsonNode =
     doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
       snapshotMask: dmPeers, peerSnapshotTime: sample, intParam2: 1,
@@ -801,18 +838,23 @@ block peerSourcePatch:
   doAssert incoming["source"].getStr == "Incoming" and 'H' in incoming["flags"].getStr
   doAssert "No matching relay introduction" in incoming["flagsTooltip"].getStr
   doAssert incoming["address"].getStr == "127.0.0.1:6881" and incoming["transport"].getStr == "uTP"
-  # A confirmed rendezvous changes only the source of the same connection.
-  peer.source = srcHolepunch
+  # Confirmation wins even if the discovery label is still Incoming.
+  when compiles(peer.pendingIntroductions):
+    peer.introducedBy = "[::1]:6882"
+  else: peer.source = srcHolepunch
   let punched = pollPeer(2)
   incoming["source"] = %"Holepunch"
+  doAssert punched["inbound"].getBool and incoming["inbound"].getBool
   doAssert "Connected through a hole punch" in punched["flagsTooltip"].getStr
   incoming["flagsTooltip"] = punched["flagsTooltip"]
   doAssert punched == incoming
+  peer.source = srcHolepunch
   peer.pexHasHolepunch = false
   let noFlag = pollPeer(3)
   doAssert noFlag["source"].getStr == "Holepunch" and 'H' notin noFlag["flags"].getStr
   when compiles(peer.relayedConnections):
     peer.source = srcIncoming
+    when compiles(peer.introducedBy): peer.introducedBy = ""
     peer.transport = ptTcp
     peer.pexHasHolepunch = true
     let tcp = pollPeer(4)
@@ -1785,6 +1827,13 @@ block bulkSelection:
   doAssert cmds.len == 2 and cmds[0].kind == cmdSetFilePriority and cmds[0].intParam == id
   doAssert cmds[0].priorities == @["sequential", "sequential", "sequential"]
   doAssert cmds[1].priorities.len == 0 and gTorrents[0].filePriorities[1] == "high"
+  discard sendAction(tagSetAllFilePriorities, [strField(fldActionPriority, "stream")])
+  discard sendAction(tagSetFilePriority, [intField(fldActionTorrentId, 1), strField(fldActionPriority, "high")])
+  let streaming = gCommandQueue.drainAll()
+  doAssert streaming.len == 2 and streaming[0].priorities == @["stream", "stream", "stream"]
+  let saved = @["stream", "high", "stream"]
+  doAssert startCommand(gTorrents[0], resume = true).priorities == saved
+  doAssert parseJson(buildSessionJson())["torrents"][0]["filePriorities"] == %saved
   gTorrents[0].metadataPending = true
   discard sendAction(tagSetAllFilePriorities, [strField(fldActionPriority, "skip")])
   doAssert gTorrents[0].filePriorities[1] == "high" and gCommandQueue.drainAll().len == 0

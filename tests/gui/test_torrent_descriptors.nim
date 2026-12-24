@@ -73,10 +73,13 @@ block normalSession:
   budget.registerTransfer(fifth)
   doAssert fifth.config.maxPeers == budget.peerSlots - 1600
   for active in clients:
-    doAssert active.config.maxPeers == budget.peerSlots div 5
+    doAssert active.config.maxPeers in budget.peerSlots div 5 .. budget.peerSlots div 5 + 1
     active.connectedPeerCount = 290
   budget.refreshPeerLimits()
   doAssert fifth.config.maxPeers == budget.peerSlots div 5
+  var total = fifth.config.maxPeers
+  for active in clients: total += active.config.maxPeers
+  doAssert total == budget.peerSlots
   budget.releaseTransfer(fifth)
   for active in clients: doAssert active.config.maxPeers == 400
   budget.setRequestedPeers(32)
@@ -134,6 +137,36 @@ block reclaimOnlyNecessarySlots:
   doAssert incumbent.config.maxPeers == target and small.config.maxPeers == 2
   echo "PASS: unequal limits keep useful incumbents and charge closing peers"
 
+block distributeRemainder:
+  var budget = PeerBudget[TestTransfer](descriptorLimit: 4096)
+  var clients: seq[TestTransfer]
+  for i in 0 ..< 100:
+    let c = transfer(50)
+    budget.registerTransfer(c)
+    clients.add(c)
+  doAssert budget.peerSlots == 472
+  var assigned = 0
+  for c in clients:
+    doAssert c.config.maxPeers in 4 .. 5
+    assigned += c.config.maxPeers
+  doAssert assigned == budget.peerSlots
+  # A full peer, including a dial still in flight, gets to keep its
+  # fifth slot even if an earlier transfer has spare capacity.
+  clients[^1].connectedPeerCount = 4
+  clients[^1].halfOpenCount = 1
+  budget.setRequestedPeers(50)
+  doAssert clients[^1].config.maxPeers == 5
+  assigned = 0
+  for c in clients: assigned += c.config.maxPeers
+  doAssert assigned == budget.peerSlots
+  # The final swarm can also use more than one leftover slot when all
+  # the others have small explicit limits.
+  for i in 0 ..< clients.high:
+    doAssert budget.setTransferLimit(clients[i], 1)
+  budget.setRequestedPeers(500)
+  doAssert clients[^1].config.maxPeers == budget.peerSlots - 99
+  echo "PASS: remainder slots stay usable under equal and unequal demand"
+
 block narrowSession:
   var budget = PeerBudget[TestTransfer](descriptorLimit: 256)
   doAssert budget.pendingPeerLimit == 8
@@ -151,9 +184,12 @@ block narrowSession:
   let fourth = transfer(400)
   budget.registerTransfer(third)
   budget.registerTransfer(fourth)
+  var assigned = 0
   for client in [first, second, third, fourth]:
-    doAssert client.config.maxPeers == budget.peerSlots div 4
+    doAssert client.config.maxPeers in budget.peerSlots div 4 .. budget.peerSlots div 4 + 1
     doAssert client.config.maxPeers > 0
+    assigned += client.config.maxPeers
+  doAssert assigned == budget.peerSlots
   # With one available slot a second client waits until the first is released.
   budget.clearTransfers()
   budget.descriptorLimit = 32

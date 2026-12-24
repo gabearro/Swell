@@ -1,8 +1,6 @@
 ## Included by bridge.nim. All live objects belong to the network executor.
 ## Only an open peer inspector samples the queue, routing and disk details.
 
-when declared(DhtPeerDials): import ./peer_diagnostics
-
 proc closeNetworkSockets() =
   closePendingIncomingPeers()
   gIncomingPeers = nil
@@ -39,7 +37,33 @@ proc startNetwork(options: NetworkOptions, prepared: PreparedNetwork = nil): Pre
     gWorkerNetwork.profile.error = err.msg
     if result == nil: result = gWorkerNetwork
   startPortMapping(options)
-  if gSharedListener != nil or gSharedUtpMgr != nil: startSharedIncomingPeers(options.incomingPeersEnabled)
+  # Keep a dispatcher even with both listeners off so a later settings
+  # change can attach TCP without restarting transfers or discovery.
+  if gWorkerNetwork.profile.error.len == 0 and gWorkerNetwork.profile.proxyKind == 0:
+    startSharedIncomingPeers(options.incomingPeersEnabled)
+
+proc updatePeerListeners(cmd: BridgeCommand) =
+  # Runs on the same executor as accepts and torrent startup. Only retire
+  # the listener and incomplete greetings, never established peer streams.
+  if gIncomingPeers != nil and cmd.incomingPeersEnabled != (gSharedListener != nil):
+    if not cmd.incomingPeersEnabled:
+      gIncomingPeers.setAccepting(false)
+      gIncomingPeers.replaceTcpListener(nil)
+      let retired = move gSharedListener
+      retired.close()
+    else:
+      try:
+        gSharedListener = openSharedTcp(cmd.config.listenPort)
+        gIncomingPeers.setAccepting(true)
+        gIncomingPeers.replaceTcpListener(gSharedListener)
+      except CatchableError as err:
+        pushEvent(UiEvent(kind: uiInfo, torrentId: -1,
+          text: "Incoming connections remain off. " & err.msg))
+    when declared(updateSharedPeerListener):
+      for client in gClients.values:
+        client.updateSharedPeerListener(gSharedListener)
+  startPortMapping(NetworkOptions(listenPort: cmd.config.listenPort, utp: cmd.config.enableUtp,
+    incomingPeersEnabled: cmd.incomingPeersEnabled, portMapping: cmd.portMappingEnabled))
 
 proc stopForNetworkChange(queue: TransferCommands, requested: seq[int]) =
   # Include starts whose source has not opened and clients the UI has yet
@@ -148,7 +172,7 @@ proc sampleConnection(client: TorrentClient, p: PeerConn): ConnectionSample =
   result.transport = if p.transport == ptUtp: "uTP" else: "TCP"
   # A late CONNECT can change the route while the inspector stays open.
   # The direction records who accepted the socket and never changes.
-  result.holepunched = p.transport == ptUtp and p.source == srcHolepunch
+  result.holepunched = p.transport == ptUtp and p.livePeerSource == srcHolepunch
   result.encryption = if p.mseEncrypted: "MSE · RC4" else: "Plaintext"
   result.remotePort = int(p.remoteListenPort)
   result.choking = p.amChoking
@@ -162,7 +186,8 @@ proc sampleConnection(client: TorrentClient, p: PeerConn): ConnectionSample =
   result.extensionProtocol = p.peerSupportsExtensions
   result.metadata = p.extensions.supportsExtension("ut_metadata")
   when compiles(p.usingV2): result.v2 = p.usingV2
-  when compiles(p.introducedBy): result.via = p.introducedBy
+  when compiles(p.introducedBy):
+    if result.holepunched: result.via = p.introducedBy
   when compiles(p.relayedConnections): result.introductions = p.relayedConnections
   when compiles(p.extensions.reqqAdvertised):
     if p.extensions.reqqAdvertised: result.queueLimit = p.extensions.reqq
@@ -258,6 +283,8 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
       reply.text = "This transfer is not running."
     else:
       var sample: ConnectionSample
+      when declared(uploadSlotLimit):
+        var granted, slots: int
       when declared(PeerRecord):
         var records: seq[PeerRecord]
       when declared(DhtPeerDials):
@@ -265,6 +292,10 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
       await lock(client.mtx)
       try:
         connectionAction(id, client, task, reply, sample)
+        when declared(uploadSlotLimit):
+          if task.operation in ["history", "inspect"]:
+            granted = client.unchokedPeerCount
+            slots = client.uploadSlotLimit
         when declared(PeerRecord):
           if task.operation in ["history", "inspect"]:
             records = client.recentPeerEvents()
@@ -280,6 +311,10 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
               history.add(%entry)
         report["history"] = history
         report["limit"] = %client.config.maxPeers
+        when declared(uploadSlotLimit):
+          report["uploadSlots"] = %slots
+          report["uploadGrants"] = %granted
+          report["automaticSlots"] = %(client.config.uploadSlots == 0)
         when declared(DhtPeerDials):
           report["dhtDials"] = %dials
           if task.operation == "history":

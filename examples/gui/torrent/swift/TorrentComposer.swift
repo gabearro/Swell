@@ -28,12 +28,9 @@ struct ComposerFiles: Sendable {
         var count = 0
         var selected = 0
         var bytes: Int64 = 0
+        var priority: String?   // nil for a folder containing mixed priorities
 
         var checked: Bool { selected == count }
-        var symbol: String {
-            if checked { return "checkmark.square.fill" }
-            return selected == 0 ? "square" : "minus.square.fill"
-        }
     }
 
     private struct PathKey: Hashable {
@@ -41,7 +38,7 @@ struct ComposerFiles: Sendable {
         let name: String
     }
 
-    static let choices = ["normal", "high", "sequential", "skip"]
+    static let choices = ["normal", "high", "sequential", "stream", "skip"]
     let name: String
     let infoHash: String
     let files: [File]
@@ -51,6 +48,7 @@ struct ComposerFiles: Sendable {
     private var roots: [Int] = []
     private(set) var nodes: [Node] = []
     private(set) var priorities: [String]
+    private(set) var commonPriority: String?
     private var preferred: [String]
     private(set) var selectedCount = 0
     private(set) var selectedBytes: Int64 = 0
@@ -197,6 +195,11 @@ struct ComposerFiles: Sendable {
         return String(decoding: try JSONEncoder().encode(priorities), as: UTF8.self)
     }
 
+    private func commonPriority(in ids: [Int]) -> String? {
+        guard let first = ids.first, let priority = nodes[first].priority else { return nil }
+        return ids.dropFirst().allSatisfy { nodes[$0].priority == priority } ? priority : nil
+    }
+
     private mutating func recount() {
         selectedCount = 0
         selectedBytes = 0
@@ -244,11 +247,16 @@ struct ComposerFiles: Sendable {
         for id in nodes.indices.reversed() {
             if let index = nodes[id].file {
                 nodes[id].selected = priorities[index] == "skip" ? 0 : 1
+                nodes[id].priority = priorities[index]
             } else {
                 let count = nodes[id].children.reduce(0) { $0 + nodes[$1].selected }
+                let priority = commonPriority(in: nodes[id].children)
                 nodes[id].selected = count
+                nodes[id].priority = priority
             }
         }
+        // Include hidden and collapsed files without walking the tree on every redraw.
+        commonPriority = commonPriority(in: roots)
     }
 }
 
@@ -500,119 +508,211 @@ final class ComposerReview: ObservableObject {
     }
 }
 
+/// Keep the action row in the same position in the add, create and review flows.
+struct TorrentSheetActions<Actions: View>: View {
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8, content: actions)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+        }
+    }
+}
+
+struct TorrentSourceSummary: View {
+    let name: String
+    let path: String
+    let symbol: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.title2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: name).font(.headline)
+                Text(verbatim: path).font(.callout).foregroundStyle(.secondary)
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(path)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct TorrentSheetIssue: View {
+    let message: String
+
+    var body: some View {
+        Label {
+            Text(verbatim: message)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .help(message)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }
+        .font(.callout)
+    }
+}
+
 private struct ComposerFileList: View {
     @ObservedObject var review: ComposerReview
     let readOnly: Bool
 
     var body: some View {
         if let model = review.files {
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    let total = model.files.count == 1 ? "1 file" : "\(model.files.count) files"
-                    let count = readOnly ? total : "\(model.selectedCount) of \(total)"
-                    let size = readOnly ? model.payloadBytes : model.selectedBytes
-                    Text("\(count) · \(formatBytes(Double(size)))")
-                        .font(.subheadline.monospacedDigit().weight(.medium))
-                        .fixedSize()
-                    Spacer(minLength: 0)
-                    if model.files.count > 8 {
-                        if review.searching { ProgressView().controlSize(.small) }
-                        TextField("Search files", text: $review.query)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(maxWidth: 170)
-                            .accessibilityLabel("Search torrent contents")
+            VStack(alignment: .leading, spacing: 8) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        summary(model)
+                        Spacer(minLength: 0)
+                        controls(model)
                     }
-                    if readOnly {
-                        Label("Read-only", systemImage: "lock.fill").font(.caption).fixedSize()
-                    } else {
-                        Menu("All Files") {
-                            Button("Download All Files") { review.setSelected(true) }
-                            Button("Set All to Normal") { review.apply("normal") }
-                            Button("Set All to High") { review.apply("high") }
-                            Button("Download All Sequentially") { review.apply("sequential") }
-                            Button("Skip All Files") { review.apply("skip") }
-                        }
-                        .fixedSize()
-                        .controlSize(.small)
-                        .help("Apply to the entire torrent, including files outside search results")
+                    VStack(alignment: .leading, spacing: 6) {
+                        summary(model)
+                        HStack(spacing: 8) { controls(model) }
                     }
                 }
-
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        if model.visible.isEmpty {
-                            Text("No matching files").foregroundStyle(.secondary).padding(.top, 14)
-                        } else {
-                            ForEach(model.visible, id: \.self) { id in
-                                row(id, in: model)
-                            }
-                        }
-                    }
+                List(model.visible, id: \.self) { id in
+                    row(id, in: model)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 12))
                 }
-                .frame(height: min(174, max(34, CGFloat(model.nodes.count) * 30 + 4)))
+                .listStyle(.bordered(alternatesRowBackgrounds: true))
+                .environment(\.defaultMinListRowHeight, 30)
+                .frame(height: CGFloat(min(6, max(1, model.nodes.count))) * 30 + 2)
                 .disabled(review.searching)
-                .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityLabel("Torrent contents")
+                .overlay {
+                    if model.visible.isEmpty {
+                        Text("No matching files").foregroundStyle(.secondary)
+                    }
+                }
             }
         }
     }
 
+    private func summary(_ model: ComposerFiles) -> some View {
+        let total = model.files.count == 1 ? "1 file" : "\(model.files.count) files"
+        let count = readOnly ? total : "\(model.selectedCount) of \(total) selected"
+        let bytes = readOnly ? model.payloadBytes : model.selectedBytes
+        return HStack(spacing: 8) {
+            Text(count).font(.headline)
+            Text(formatBytes(Double(bytes))).foregroundStyle(.secondary)
+            if model.files.count > 8 {
+                // Reserve the spinner's space so searching never moves the field.
+                ZStack {
+                    if review.searching {
+                        ProgressView().controlSize(.small).accessibilityLabel("Searching files")
+                    }
+                }
+                .frame(width: 16, height: 16)
+            }
+        }
+        .monospacedDigit()
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func controls(_ model: ComposerFiles) -> some View {
+        if model.files.count > 8 {
+            TextField("Search files", text: $review.query)
+                .textFieldStyle(.roundedBorder)
+                .frame(minWidth: 132, idealWidth: 148, maxWidth: 212)
+                .accessibilityLabel("Search torrent contents")
+        }
+        if readOnly {
+            Label("Read-only", systemImage: "lock").foregroundStyle(.secondary).fixedSize()
+        } else {
+            Menu("All Files") {
+                Button("Download All Files") { review.setSelected(true) }
+                    .disabled(model.selectedCount == model.files.count)
+                Divider()
+                FilePriorityPicker(priority: model.commonPriority) { review.apply($0) }
+            }
+            .fixedSize()
+            .help("Apply to the entire torrent, including files outside search results")
+        }
+    }
+
+    private func selection(_ id: Int, node: ComposerFiles.Node, label: String) -> some View {
+        // The two aggregate states (all and any) let the native checkbox
+        // display mixed folders without building a binding for each child.
+        let mixed = node.selected > 0 && !node.checked
+        let all = Binding(get: { node.checked }, set: { review.setSelected(mixed || $0, at: id) })
+        let states = mixed ? [all, .constant(true)] : [all]
+        return Toggle("Download " + label, sources: states, isOn: \.self)
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .accessibilityValue("\(node.selected) of \(node.count) selected")
+    }
+
+    private func priority(_ id: Int, current: String?, label: String) -> some View {
+        Picker("Priority for " + label, selection: Binding(
+            get: { current }, set: { if let value = $0 { review.apply(value, at: id) } }
+        )) {
+            if current == nil { Text("Mixed").tag(String?.none).disabled(true) }
+            ForEach(ComposerFiles.choices, id: \.self) { choice in
+                Text(choice.capitalized).tag(Optional(choice))
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .help(current == nil
+            ? "Apply one priority to every file in this folder."
+            : "Stream prioritizes upcoming pieces by deadline. Sequential requests pieces in file order.")
+    }
+
     private func row(_ id: Int, in model: ComposerFiles) -> some View {
         let node = model.nodes[id]
-        let label = !model.query.isEmpty ? node.file.map { model.files[$0].path } ?? node.name : node.name
-        let priority = node.file.map { model.priorities[$0].capitalized } ?? "Priority"
-        return HStack(spacing: 8) {
+        let fullPath = node.file.map { model.files[$0].path } ?? node.name
+        let label = model.query.isEmpty ? node.name : fullPath
+        let collapsed = model.collapsed.contains(id)
+        return HStack(spacing: 7) {
             Group {
                 if node.file == nil {
                     Button { review.toggle(id) } label: {
-                        Image(systemName: model.collapsed.contains(id) ? "chevron.right" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .frame(width: 14, height: 22)
+                        Image(systemName: collapsed ? "chevron.forward" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 14, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel((model.collapsed.contains(id) ? "Expand " : "Collapse ") + node.name)
+                    .accessibilityLabel((collapsed ? "Expand " : "Collapse ") + node.name)
                 } else {
-                    Color.clear.frame(width: 14)
+                    Color.clear.frame(width: 14).accessibilityHidden(true)
                 }
             }
             .padding(.leading, model.query.isEmpty ? CGFloat(min(6, node.depth)) * 14 : 0)
 
-            if !readOnly {
-                Button { review.setSelected(!node.checked, at: id) } label: {
-                    Image(systemName: node.symbol)
-                        .foregroundStyle(node.selected > 0 ? Color.accentColor : Color.secondary)
-                        .frame(width: 16, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel((node.checked ? "Skip " : "Download ") + label)
-                .accessibilityValue("\(node.selected) of \(node.count) selected")
-            }
+            if !readOnly { selection(id, node: node, label: fullPath) }
             Image(systemName: node.file == nil ? "folder.fill" : fileIcon(node.name))
                 .foregroundStyle(node.file == nil ? Color.accentColor : Color.secondary)
                 .frame(width: 16)
-            Text(label)
+                .accessibilityHidden(true)
+            Text(verbatim: label)
+                .fontWeight(node.file == nil ? .medium : .regular)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .foregroundStyle(!readOnly && node.selected == 0 ? Color.secondary : Color.primary)
-                .help(node.file.map { model.files[$0].path } ?? label)
+                .help(fullPath)
             Spacer(minLength: 4)
-            Text(formatBytes(Double(node.bytes))).monospacedDigit().foregroundStyle(.secondary)
+            Text(formatBytes(Double(node.bytes)))
+                .monospacedDigit().foregroundStyle(.secondary).fixedSize()
             if !readOnly {
-                Menu(priority) {
-                    ForEach(ComposerFiles.choices, id: \.self) { value in
-                        Button(value.capitalized) { review.apply(value, at: id) }
-                    }
-                }
-                .controlSize(.small)
-                .frame(width: 92)
-                .accessibilityLabel("Priority for " + label)
-                .accessibilityValue(priority)
+                priority(id, current: node.priority, label: fullPath)
+                    .controlSize(.small)
+                    .frame(width: 110, alignment: .trailing)
             }
         }
-        .font(.system(size: 12))
-        .padding(.horizontal, 9)
-        .frame(height: 30)
+        .frame(minHeight: 28)
     }
 }
 
@@ -624,26 +724,45 @@ struct TorrentComposer: View {
     @ComposerState private var creating = false
     @ComposerState private var volume = ComposerVolume.unknown
     @ComposerState private var mountGeneration = 0
+    @FocusState private var magnetFocused: Bool
 
     private var path: String { store.state.addTorrentPath }
     private var source: String { ComposerReview.input(store.state) }
     private var created: ComposerSeed? { review.created }
     private var readOnly: Bool { created?.mode(in: store.state) != nil }
+    private var title: String {
+        if creating { return creator.saved == nil ? "Create Torrent" : "Torrent Saved" }
+        if readOnly { return "Seed Existing Files" }
+        return review.files == nil ? "Add Torrent" : "Review Torrent"
+    }
+
     private var addTitle: String {
         if readOnly { return "Add Seed" }
-        return path.isEmpty ? "Add Magnet" : "Add File"
+        return path.isEmpty && !source.isEmpty ? "Add Magnet" : "Add Torrent"
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            Picker("Torrent action", selection: $creating) {
-                Text("Add Torrent").tag(false)
-                Text("Create Torrent").tag(true)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: creating ? "doc.badge.plus" : readOnly ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                    .font(.system(size: 28, weight: .medium))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Picker("Torrent action", selection: $creating) {
+                    Text("Add").tag(false).help("Add a torrent file or magnet link")
+                    Text("Create").tag(true).help("Create a torrent from a file or folder")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .disabled(creator.busy)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .frame(width: 300)
-            .disabled(creator.busy)
+            .padding(20)
 
             if creating {
                 TorrentCreationForm(creator: creator, close: close, review: openCreatedFile)
@@ -651,9 +770,8 @@ struct TorrentComposer: View {
                 addContent
             }
         }
-        .padding(20)
-        .frame(width: 586, alignment: .leading)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .controlSize(.regular)
+        .frame(minWidth: 560, idealWidth: 640, maxWidth: 800, alignment: .leading)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .environmentObject(panels)
         .onChange(of: source, initial: true) { _, value in review.changeSource(value, in: store) }
@@ -683,71 +801,99 @@ struct TorrentComposer: View {
         creating = false
     }
 
-    private var addContent: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                TorrentFilePickerButton(store: store, selectedPath: path) { selected in
-                    review.changeSource(selected, in: store, refresh: true)
-                }
-                if path.isEmpty {
-                    Text("or").foregroundStyle(.secondary)
+    private var filePicker: some View {
+        TorrentFilePickerButton(store: store, selectedPath: path) { selected in
+            review.changeSource(selected, in: store, refresh: true)
+        }
+    }
+
+    private var sourceEntry: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if path.isEmpty {
+                Text(review.files?.name ?? "Magnet Link or Torrent File")
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(review.files?.name ?? "Add a magnet link or a .torrent file")
+                HStack(spacing: 10) {
                     TextField("Paste a magnet link", text: $store.state.addMagnetLink)
                         .accessibilityLabel("Magnet link")
                         .textFieldStyle(.roundedBorder)
-                } else {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(review.files?.name ?? lastPathComponent(path)).fontWeight(.medium)
-                        Text(path).font(.caption).foregroundStyle(.secondary)
-                    }
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(path)
-                    Spacer(minLength: 4)
-                    Button { store.send(.torrentFileSelected(path: "")) } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        .autocorrectionDisabled()
+                        .focused($magnetFocused)
+                        .defaultFocus($magnetFocused, true)
+                    Text("or").foregroundStyle(.secondary)
+                    filePicker
+                }
+            } else {
+                HStack(spacing: 10) {
+                    TorrentSourceSummary(name: review.files?.name ?? lastPathComponent(path),
+                                         path: path, symbol: "doc")
+                    filePicker
+                    Button {
+                        store.send(.torrentFileSelected(path: ""))
+                    } label: {
+                        Label("Clear selected torrent file", systemImage: "xmark.circle.fill")
+                            .labelStyle(.iconOnly)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Clear selected torrent file")
+                    .help("Clear this file to enter a magnet link")
                 }
             }
 
             if review.pending {
-                HStack {
-                    ProgressView().controlSize(.small)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(path.isEmpty ? "Fetching metadata from peers…" : "Reading torrent file…")
-                        .foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button("Stop") { review.stop(in: store) }
                 }
-            } else if let files = review.files {
-                if path.isEmpty { Text(files.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle) }
-                ComposerFileList(review: review, readOnly: readOnly)
-            } else if path.isEmpty && !source.isEmpty {
+            } else if path.isEmpty && review.files == nil && !source.isEmpty {
                 HStack(spacing: 12) {
                     Button("Fetch File List") { review.request(in: store) }
                     Text("Uses cached metadata or contacts peers. You can also add the magnet now.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if !review.error.isEmpty {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(review.error).foregroundStyle(.red).lineLimit(2).help(review.error)
-                    if !path.isEmpty { Button("Retry") { review.request(in: store) } }
+                HStack(spacing: 12) {
+                    TorrentSheetIssue(message: review.error)
+                    if !path.isEmpty {
+                        Spacer(minLength: 0)
+                        Button("Retry") { review.request(in: store) }
+                    }
                 }
             }
-            Divider()
-            destination
-            HStack(spacing: 10) {
+        }
+    }
+
+    private var addContent: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                sourceEntry
+                if !review.pending, review.files != nil {
+                    ComposerFileList(review: review, readOnly: readOnly)
+                }
+                destination
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
+
+            TorrentSheetActions {
                 Toggle("Start paused", isOn: $store.state.addPaused)
                     .toggleStyle(.checkbox)
                 Spacer()
-                Button("Cancel", action: close).keyboardShortcut(.cancelAction)
-                Button(addTitle) {
-                    review.submit(in: store)
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!review.canSubmit(store.state))
+                Button("Cancel", role: .cancel, action: close)
+                    .keyboardShortcut(.cancelAction)
+                Button(addTitle) { review.submit(in: store) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!review.canSubmit(store.state))
             }
         }
     }
@@ -758,19 +904,21 @@ struct TorrentComposer: View {
         let working = seedParent ?? route?.working ?? store.state.addDownloadDir
         let displayedFolder = Binding(get: { seedParent ?? store.state.addDownloadDir },
                                       set: { store.state.addDownloadDir = $0 })
-        return VStack(alignment: .leading, spacing: 6) {
+        let label = readOnly ? "Seed from" : (route == nil ? "Download to" : "Default folder")
+        return VStack(alignment: .leading, spacing: 7) {
+            Text(label).font(.headline)
             HStack(spacing: 10) {
-                Text(readOnly ? "Seed from" : (route == nil ? "Download to" : "Default folder"))
-                    .font(.subheadline.weight(.medium))
+                Image(systemName: "folder.fill").foregroundStyle(.cyan.gradient).accessibilityHidden(true)
                 TextField("~/Downloads", text: displayedFolder)
                     .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Folder for this torrent")
+                    .autocorrectionDisabled()
+                    .accessibilityLabel(label)
                 DownloadFolderPicker(store: store, perTransfer: true)
                 if let created, created.isCreatedTorrent(path), !readOnly {
                     Button("Use Source Folder") {
                         store.state.addDownloadDir = created.parent
                     }
-                    .controlSize(.small)
+                    .fixedSize()
                     .help("Recheck and seed the original files in read-only mode from " + created.parent)
                 }
             }
@@ -790,37 +938,47 @@ struct TorrentComposer: View {
             }
             if let route {
                 HStack(spacing: 5) {
-                    Text("In progress").foregroundStyle(.secondary)
+                    Text("Download to").foregroundStyle(.secondary).fixedSize()
                     Text(route.working).lineLimit(1).truncationMode(.middle).help(route.working)
-                    Image(systemName: "arrow.right").foregroundStyle(.secondary)
+                    Text("then move to").foregroundStyle(.secondary).fixedSize()
                     Text(route.completed).lineLimit(1).truncationMode(.middle).help(route.completed)
                 }
+                .font(.callout)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Download to \(route.working), then move verified files to \(route.completed)")
                 .help("After verification the files move to \(route.completed). Choose another folder to override these settings.")
             }
-            if !store.state.addError.isEmpty {
-                Text(store.state.addError).foregroundStyle(.red).lineLimit(2).help(store.state.addError)
-            } else if !readOnly && review.files?.selectedCount == 0 {
-                Text("Select at least one file to add this torrent.").foregroundStyle(.secondary)
-            } else if case .missing(let drive) = volume {
-                Label("Reconnect “\(drive)” or choose another download folder.", systemImage: "externaldrive.badge.exclamationmark")
-                    .foregroundStyle(.orange).lineLimit(2)
-            } else if readOnly {
-                Text("Rechecks all existing files before seeding. No extra disk space needed.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            } else if case .available(let availableBytes) = volume {
-                let required = review.files?.requiredBytes ?? 0
-                let low = Double(required) > availableBytes
-                HStack(spacing: 6) {
-                    if low { Image(systemName: "exclamationmark.triangle.fill") }
-                    if required > 0 { Text("Up to \(formatBytes(Double(required))) needed ·") }
-                    Text("\(formatBytes(availableBytes)) available")
-                }
-                .foregroundStyle(low ? Color.orange : Color.secondary)
-                .help("Includes pieces shared with skipped files. Existing data may reduce the space needed.")
-            } else {
-                Text("Available space unknown").foregroundStyle(.secondary)
-            }
+            destinationStatus
+                .font(.callout)
         }
-        .font(.caption)
+    }
+
+    @ViewBuilder private var destinationStatus: some View {
+        if !store.state.addError.isEmpty {
+            TorrentSheetIssue(message: store.state.addError)
+        } else if !readOnly && review.files?.selectedCount == 0 {
+            Text("Select at least one file to add this torrent.").foregroundStyle(.secondary)
+        } else if case .missing(let drive) = volume {
+            TorrentSheetIssue(message: "Reconnect “\(drive)” or choose another download folder.")
+        } else if readOnly {
+            Text("Files are verified before seeding. Choose another folder to download a copy.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else if case .available(let availableBytes) = volume {
+            let required = review.files?.requiredBytes ?? 0
+            let low = Double(required) > availableBytes
+            HStack(spacing: 6) {
+                if low {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).accessibilityHidden(true)
+                    Text("Low disk space").fontWeight(.medium)
+                }
+                if required > 0 { Text("Up to \(formatBytes(Double(required))) needed ·") }
+                Text("\(formatBytes(availableBytes)) available")
+            }
+            .foregroundStyle(low ? Color.primary : Color.secondary)
+            .help("Includes pieces shared with skipped files. Existing data may reduce the space needed.")
+        } else {
+            Text("Available space unknown").foregroundStyle(.secondary)
+        }
     }
 }

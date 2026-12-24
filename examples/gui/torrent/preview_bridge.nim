@@ -66,11 +66,7 @@ when declared(cekMetadataReady):
   proc previewMagnet(service: MetadataPreview, cmd: BridgeCommand,
                      source: PreparedSource): CpsVoidFuture {.cps.} =
     let client = discoveryClient(cmd, source.magnet, preview = true)
-    if gSharedBandwidthLimiter != nil:
-      when declared(newTransferLimiter):
-        client.bandwidthLimiter = newTransferLimiter(gSharedBandwidthLimiter)
-      else:
-        client.bandwidthLimiter = gSharedBandwidthLimiter
+    client.bandwidthLimiter = transferBandwidth()
     service.current = client
     let started = client.start()
     let received = withTimeout(waitForMetadata(client), 45_000)
@@ -136,6 +132,12 @@ proc playbackRead(text: string): PlaybackRead =
     raise newException(ValueError, "Invalid media range.")
 
 when declared(readPlayback) and declared(setPlaybackWindow):
+  proc prioritizePlayback(tc: TorrentClient, file: int, offset, span, rate: int64): CpsVoidFuture =
+    when declared(setStreamingWindow):
+      tc.setStreamingWindow(file, offset, span, rate)
+    else:
+      tc.setPlaybackWindow(file, offset, span, rate)
+
   proc retryablePlayback(err: ref CatchableError): bool =
     when declared(PlaybackPendingError):
       err of PlaybackPendingError
@@ -164,7 +166,7 @@ when declared(readPlayback) and declared(setPlaybackWindow):
         let jumpAhead = req.offset > service.nextOffset and req.offset - service.nextOffset > 65_536
         if service.current != tc or service.file != req.file or service.rate != req.rate or jumpAhead or
             req.offset < service.anchor or req.offset - service.anchor >= span div 4:
-          await tc.setPlaybackWindow(req.file, req.offset, span, rate)
+          await tc.prioritizePlayback(req.file, req.offset, span, rate)
           service.current = tc
           service.anchor = req.offset
           service.file = req.file

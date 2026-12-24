@@ -1,7 +1,30 @@
 import SwiftUI
 
-/// Keep the connection identity and capability indicators independent of
-/// changing byte counters. Only the visible rows perform rate formatting.
+// An endpoint can reconnect while its previous inspector is open. Selection
+// and table actions must refer to the same generation as the displayed row.
+extension PeerInfo: Identifiable {
+    struct ID: Hashable {
+        let address: String
+        let connection: String
+    }
+    var id: ID { ID(address: address, connection: connectionID) }
+
+    // Keep both the IPv6 prefix and the endpoint visible in narrow windows.
+    // Retain every delimiter so the two lines reproduce the exact address.
+    var compactAddress: [String] {
+        guard usesIPv6, address.utf8.count > 23 else { return [address] }
+        let half = address.count / 2
+        let middle = address.index(address.startIndex, offsetBy: half)
+        let boundary = address.indices.filter { address[$0] == ":" }.min {
+            abs(address.distance(from: $0, to: middle)) < abs(address.distance(from: $1, to: middle))
+        }
+        let cut = boundary.map { address.index(after: $0) } ?? middle
+        let split = max(address.distance(from: address.startIndex, to: cut),
+                        address.distance(from: cut, to: address.endIndex)) <= 24 ? cut : middle
+        return [String(address[..<split]), String(address[split...])]
+    }
+}
+
 struct TorrentPeerList: View, Equatable {
     let store: GUIStore
     let isDark: Bool
@@ -16,78 +39,34 @@ struct TorrentPeerList: View, Equatable {
             LibraryIndex.sharesStorage(lhs.peers, rhs.peers)
     }
 
-    // Keep the action on a stable connection snapshot. A per-row closure
-    // capturing the list would change with every peer's rate sample.
-    private struct Indicators: View {
-        let store: GUIStore
-        let isDark: Bool
-        let flags: String
-        let target: PeerTarget
-        let inspector: Binding<PeerTarget?>
-
-        var body: some View {
-            HStack(spacing: 8) {
-                Component_PeerIndicators(store: store, flags: flags, isDark: isDark)
-                Button("Connection details", systemImage: "info.circle") { inspector.wrappedValue = target }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(transferSecondaryColor(isDark))
-                    .help("Client and connection details")
-            }
-        }
-    }
-
-    private struct Row: View {
-        let store: GUIStore
-        let isDark: Bool
-        let peer: PeerInfo
-        let compact: Bool
-        let torrent: Int
-        let inspector: Binding<PeerTarget?>
-
-        private var identity: some View {
-            Component_PeerIdentity(store: store, remoteAddress: peer.address, remoteTransport: peer.transport,
-                                   remoteClient: peer.client, remoteSource: peer.sourceLabel, isDark: isDark)
-        }
-
-        private var rates: some View {
-            Component_PeerRates(store: store, remoteDownloadRate: peer.downloadRate,
-                                remoteUploadRate: peer.uploadRate, remoteProgress: peer.progress, isDark: isDark)
-                .lineLimit(1)
-        }
-
-        private var indicators: some View {
-            Indicators(store: store, isDark: isDark, flags: peer.flags,
-                       target: PeerTarget(peer, torrent: torrent), inspector: inspector)
-        }
-
-        var body: some View {
-            VStack(spacing: 0) {
-                Group {
-                    if compact {
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) { identity; Spacer(minLength: 0); indicators }
-                            rates
-                        }
-                    } else {
-                        HStack(spacing: 6) { identity; Spacer(minLength: 0); rates; indicators }
-                    }
+    var body: some View {
+        // Keep the presentation anchor alive when the last peer drops.
+        VStack(spacing: 0) {
+            if peers.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "person.2").font(.title).accessibilityHidden(true)
+                    Text("No Peers").font(.headline)
+                    Text(emptyNotice).font(.callout).multilineTextAlignment(.center)
                 }
-                .padding(.vertical, 8)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(peer.accessibilityTitle)
-                .accessibilityValue(peer.accessibilityStatus)
-                .accessibilityAction(named: "Connection details") {
-                    inspector.wrappedValue = PeerTarget(peer, torrent: torrent)
-                }
-                .help(peer.flagsTooltip)
+                .foregroundStyle(.secondary)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                PeerTable(peers: peers, torrent: torrent, inspector: $inspector)
                 Divider()
+                PeerSummary(peers: peers)
             }
-            .padding(.horizontal, 14)
         }
+        .sheet(item: $inspector) { PeerInspector(store: store, peer: $0) }
+        .onChange(of: torrent) { inspector = nil }
     }
+}
 
-    private var populated: some View {
+private struct PeerSummary: View {
+    let peers: [PeerInfo]
+    @LibraryState private var showLegend = false
+
+    private var totals: some View {
         var ipv4 = 0, ipv6 = 0, active = 0
         for peer in peers {
             if peer.holepunched { active += 1 }
@@ -95,57 +74,62 @@ struct TorrentPeerList: View, Equatable {
                 if peer.usesIPv6 { ipv6 += 1 } else { ipv4 += 1 }
             }
         }
-        return VStack(spacing: 0) {
-            GeometryReader { proxy in
-                let compact = proxy.size.width < 682
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(peers, id: \.address) { peer in
-                            Row(store: store, isDark: isDark, peer: peer, compact: compact,
-                                torrent: torrent, inspector: $inspector)
-                        }
-                    }
-                }
+        return HStack(spacing: 12) {
+            Text("\(peers.count) \(peers.count == 1 ? "peer" : "peers")")
+                .fontWeight(.medium)
+            Text("Accepted · IPv4 \(ipv4)  IPv6 \(ipv6)")
+                .accessibilityLabel("Accepted locally, IPv4 \(ipv4), IPv6 \(ipv6)")
+                .help("Connections accepted on this Mac, including uTP peers introduced by a relay.")
+            if active > 0 {
+                Text("Holepunch · \(active)")
+                    .help("Peers currently connected through a relay introduction.")
             }
-            Divider()
-            HStack(spacing: 12) {
-                Text("\(peers.count) peer\(peers.count == 1 ? "" : "s") connected")
-                    .foregroundStyle(transferSecondaryColor(isDark))
-                    .fixedSize()
-                Text("Incoming · IPv4 \(ipv4)  IPv6 \(ipv6)")
-                    .monospacedDigit()
-                    .fixedSize()
-                    .accessibilityLabel("Incoming connections, IPv4 \(ipv4), IPv6 \(ipv6)")
-                    .help("Current connections accepted locally for this torrent, including hole punches accepted here.")
-                if active > 0 {
-                    Text("Holepunch · \(active)")
-                        .fontWeight(.medium)
-                        .foregroundStyle(transferLabelColor("checking", isDark))
-                        .fixedSize()
-                        .help("Peers currently connected through a relay introduction.")
-                }
-                Spacer(minLength: 0)
-                ViewThatFits(in: .horizontal) {
-                    Component_PeerLegend(store: store, isDark: isDark).fixedSize()
-                    Image(systemName: "info.circle")
-                        .help("PEX and TEX indicate advertised peer and tracker exchange support. H means hole punching is supported. Holepunch marks a direct uTP connection. Relayed appears on its TCP introducer only while exchanging file data.")
-                }
-            }
-            .font(.system(size: 10))
-            .padding(.vertical, 6)
-            .padding(.horizontal, 14)
-            .background(isDark ? Color.white.opacity(0.03) : Color.black.opacity(0.02))
         }
+        .font(.callout).monospacedDigit()
     }
 
     var body: some View {
-        // Keep the presentation anchor alive when the last peer drops.
-        // The user can still inspect the last sample and copy its address.
-        VStack(spacing: 0) {
-            if peers.isEmpty { Component_EmptyPeers(store: store, isDark: isDark, notice: emptyNotice) }
-            else { populated }
+        HStack {
+            totals
+            Spacer(minLength: 4)
+            Button("Legend", systemImage: "questionmark.circle") { showLegend.toggle() }
+                .buttonStyle(.borderless)
+                .help("Peer activity, capabilities and connection sources")
+                .popover(isPresented: $showLegend) { legend }
         }
-        .sheet(item: $inspector) { PeerInspector(store: store, peer: $0) }
-        .onChange(of: torrent) { inspector = nil }
+        .padding(.horizontal, 12).padding(.vertical, 5)
+    }
+
+    private var legend: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+            GridRow {
+                HStack { Image(systemName: "arrow.down.circle.fill"); Image(systemName: "arrow.up.circle.fill") }
+                Text("Receiving or sending data. Outlined circles mean choked.")
+            }
+            GridRow {
+                HStack { Image(systemName: "arrow.down"); Image(systemName: "arrow.up") }
+                Text("Unchoked with no requests, or an idle upload slot")
+            }
+            GridRow {
+                Image(systemName: "clock")
+                Text("Waiting for requested blocks")
+            }
+            GridRow {
+                HStack { Image(systemName: "checkmark.seal.fill"); Image(systemName: "circle.dashed") }
+                Text("Seed or incomplete peer")
+            }
+            GridRow {
+                HStack { Image(systemName: "lock.fill"); Image(systemName: "lock.open") }
+                Text("Encrypted or unencrypted")
+            }
+            GridRow { Text("O / H / T"); Text("Upload only, hole punching and uTP support") }
+            GridRow { Text("PEX / TEX"); Text("Peer exchange and tracker exchange support") }
+            Divider()
+            GridRow { Text("Holepunch"); Text("A direct uTP connection established through an introduction.") }
+            GridRow { Text("Relayed"); Text("The TCP introducer, shown only while exchanging file data.") }
+        }
+        .font(.callout)
+        .padding(16).frame(width: 350)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

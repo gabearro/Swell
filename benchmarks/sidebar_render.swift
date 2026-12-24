@@ -7,16 +7,7 @@ private struct TestWindow: View {
     let store: GUIStore
 
     var body: some View {
-        VStack(spacing: 0) {
-            Component_Toolbar(store: store, isDark: false)
-            HSplitView {
-                Component_TorrentSidebar(store: store, isDark: false)
-                    .frame(minWidth: 280, idealWidth: 320, maxWidth: 420)
-                Component_TorrentDetail(store: store, isDark: false)
-                    .frame(minWidth: 360, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-            }
-            Component_StatusBar(store: store, isDark: false)
-        }
+        Component_TorrentBrowser(store: store, isDark: false)
     }
 }
 
@@ -45,6 +36,22 @@ struct SidebarRender {
         state.selectedTorrentId = 3
         state.detailTab = 4
         state.pieceMapData = maps[3]
+        state.files = (0..<240).map { i in
+            TorrentFile(index: i, path: "Season 1/Clip \(i).mp4", size: 1_048_576,
+                        progress: 0.375, priority: "normal")
+        }
+        state.peers = (0..<80).map { i in
+            PeerInfo(address: "192.0.2.\(i + 1):6881", client: "Test peer \(i + 1)",
+                     progress: 0.6, flags: "DHT", source: i == 0 ? "Holepunch" : "PEX", transport: "uTP")
+        }
+        state.trackers = (0..<12).map { i in
+            var tracker = TrackerInfo()
+            tracker.url = "https://tracker-\(i).example.org/announce"
+            tracker.status = "working"
+            tracker.source = "Original"
+            return tracker
+        }
+        let opened = DispatchTime.now().uptimeNanoseconds
         let store = GUIStore(initial: state)
         let controls = TorrentLibraryControls()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
@@ -60,6 +67,24 @@ struct SidebarRender {
             CATransaction.flush()
         }
         render()
+        print("Initial window µs", (DispatchTime.now().uptimeNanoseconds - opened) / 1_000)
+        // Include the first table construction in the cold number, never
+        // in the repeat-switch samples. Every tab uses the same transfer.
+        var tabs = Array(repeating: [UInt64](), count: 5)
+        for _ in 0..<21 {
+            for tab in TransferTab.allCases {
+                autoreleasepool {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    store.state.detailTab = tab.rawValue
+                    render()
+                    tabs[tab.rawValue].append((DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+                }
+            }
+        }
+        for tab in TransferTab.allCases {
+            let values = tabs[tab.rawValue], repeats = values.dropFirst().sorted()
+            print(tab.title, "µs first", values[0], "repeat median", repeats[10], "p95", repeats[18])
+        }
         func measure(_ name: String, _ update: (Int, inout GUIState) -> Void) {
             var samples = [UInt64]()
             var cpu = [UInt64]()
@@ -105,10 +130,7 @@ struct SidebarRender {
             bytes[i * 19] = bytes[i * 19] == 51 ? 48 : 51
             next.pieceMapData = String(decoding: bytes, as: UTF8.self)
         }
-        var peers = (0..<80).map { i in
-            PeerInfo(address: "192.0.2.\(i + 1):6881", client: "Test peer \(i + 1)",
-                     progress: 0.6, flags: "DHT", source: i == 0 ? "Holepunch" : "PEX", transport: "uTP")
-        }
+        var peers = state.peers
         var next = store.state
         next.peers = peers
         next.detailTab = 2
@@ -120,6 +142,17 @@ struct SidebarRender {
         }
         measure("Busy peers") { _, next in
             for i in peers.indices { peers[i].downloadRate += 131072 }
+            next.peers = peers
+        }
+        measure("Peer activity") { tick, next in
+            for i in peers.indices {
+                peers[i].flags = (tick + i).isMultiple(of: 2) ? "DUSEHTPX" : "duHTPX"
+                peers[i].downloadRate += 131072
+            }
+            next.peers = peers
+        }
+        measure("Peer reorder") { _, next in
+            peers.append(peers.removeFirst())
             next.peers = peers
         }
     }

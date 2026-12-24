@@ -3,9 +3,6 @@ component StatusBar(isDark: Bool) {
   let dividerColor = isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04)
   let fgTertiary = transferSecondaryColor(isDark)
   let disconnectedDot = isDark ? Color(red: 0.49, green: 0.49, blue: 0.52) : Color(red: 0.72, green: 0.72, blue: 0.74)
-  let mapping = store.state.mappingStatus
-  let selectedID = selectedTorrentId
-  let selected = torrents.first(where: { $0.id == selectedID })
 
   VStack(spacing: 0) {
     Rectangle().fill(dividerColor).frame(height: 1)
@@ -14,10 +11,10 @@ component StatusBar(isDark: Bool) {
       // Download rate
       HStack(spacing: 4) {
         Image(systemName: "arrow.down")
-          .font(.system(size: 8, weight: Font.Weight.semibold))
+          .font(.system(size: 10, weight: Font.Weight.semibold))
           .foregroundColor(statusDownRate > 0 ? Color(token.color.downloading) : disconnectedDot)
         Text(formatRate(statusDownRate))
-          .font(.system(size: 10, design: Font.Design.monospaced))
+          .font(.system(size: 11, design: Font.Design.monospaced))
           .foregroundColor(statusDownRate > 0 ? (isDark ? Color(red: 0.76, green: 0.76, blue: 0.78) : Color.black.opacity(0.65)) : fgTertiary)
       }
       .fixedSize()
@@ -26,10 +23,10 @@ component StatusBar(isDark: Bool) {
       // Upload rate
       HStack(spacing: 4) {
         Image(systemName: "arrow.up")
-          .font(.system(size: 8, weight: Font.Weight.semibold))
+          .font(.system(size: 10, weight: Font.Weight.semibold))
           .foregroundColor(statusUpRate > 0 ? Color(token.color.success) : disconnectedDot)
         Text(formatRate(statusUpRate))
-          .font(.system(size: 10, design: Font.Design.monospaced))
+          .font(.system(size: 11, design: Font.Design.monospaced))
           .foregroundColor(statusUpRate > 0 ? (isDark ? Color(red: 0.76, green: 0.76, blue: 0.78) : Color.black.opacity(0.65)) : fgTertiary)
       }
       .fixedSize()
@@ -37,98 +34,21 @@ component StatusBar(isDark: Bool) {
 
       TorrentDrivesButton(store: store)
 
-      // Thin divider
-      Rectangle()
-        .fill(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
-        .frame(width: 1, height: 10)
+      TransferNetworkButton(store: store, isDark: isDark)
 
-      // DHT nodes
-      HStack(spacing: 4) {
-        Circle()
-          .fill(statusDhtNodes > 0 ? Color(token.color.success) : disconnectedDot)
-          .frame(width: 5, height: 5)
-        Text("DHT nodes \(statusDhtNodes)")
-          .font(.system(size: 10))
-          .foregroundColor(fgTertiary)
-      }
-      .fixedSize()
-      .help("Routing nodes shared by all torrents. See Peers → History for this torrent’s DHT connections.")
-
-      if let torrent = selected {
-        if torrent.showsProtocolFlags {
-          HStack(spacing: 5) {
-            if torrent.protocolPexEnabled {
-              Text("PEX").help("Peer exchange enabled for this torrent")
-            }
-            if torrent.showsLsdFlag {
-              Text(torrent.lsdBadge)
-                .foregroundColor(torrent.lsdBadgeColor(isDark))
-                .help(torrent.lsdHelp)
-                .accessibilityLabel("Local service discovery")
-                .accessibilityValue(torrent.lsdHelp)
-            }
-            if torrent.protocolUtpEnabled {
-              Text("uTP").help("uTP enabled for this torrent")
-            }
-            if torrent.protocolHolepunchEnabled {
-              Text("HP").help("Holepunch enabled for this torrent")
-            }
-          }
-          .font(.system(size: 9, weight: Font.Weight.semibold))
-          .foregroundColor(isDark ? Color(token.color.success) : Color(red: 0.06, green: 0.42, blue: 0.20))
-          .fixedSize()
-        }
-      }
-
-      // Thin divider
-      Rectangle()
-        .fill(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
-        .frame(width: 1, height: 10)
-
-      // NAT status
-      HStack(spacing: 4) {
-        Image(systemName: mapping.symbol)
-          .font(.system(size: 9, weight: Font.Weight.semibold))
-          .foregroundColor(mapping.color(isDark))
-
-        Text(store.state.mappingLabel)
-          .font(.system(size: 10))
-          .foregroundColor(fgTertiary)
-          .fixedSize()
-
-        if statusText == "" && gatewayDetected(natProtocol) && natExternalIp != "" {
-          Text(natExternalIp)
-            .font(.system(size: 9, design: Font.Design.monospaced))
-            .foregroundColor(fgTertiary)
-            .lineLimit(1)
-            .truncationMode(Text.TruncationMode.middle)
-            .frame(maxWidth: 100, alignment: Alignment.leading)
-            .help(natExternalIp)
-        }
-      }
-      .help(store.state.mappingHelp)
-      .accessibilityElement(children: AccessibilityChildBehavior.ignore)
-      .accessibilityLabel("Automatic port mapping")
-      .accessibilityValue(store.state.mappingHelp)
-
-      Spacer()
+      Spacer(minLength: 0)
 
       // Status text
       if statusText.count > 0 {
         Text(statusText)
-          .font(.system(size: 10))
+          .font(.system(size: 11))
           .foregroundColor(fgTertiary)
           .lineLimit(1)
+          .layoutPriority(1)
           .help(statusText)
       }
-
-      // Torrent count
-      Text("\(torrents.count) torrent\(torrents.count == 1 ? "" : "s")")
-        .font(.system(size: 10))
-        .foregroundColor(fgTertiary)
-        .fixedSize()
     }
-    .padding(horizontal: 14, vertical: 6)
+    .padding(horizontal: 14, vertical: 7)
     .frame(maxWidth: Double.infinity, alignment: Alignment.leading)
     .background(barBg)
   }

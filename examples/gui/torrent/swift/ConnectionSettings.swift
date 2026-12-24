@@ -25,12 +25,14 @@ struct ConnectionReport: Decodable {
 
     struct Disk: Decodable {
         let cacheLimit, cacheBytes, cacheEntries, cacheHits, cacheMisses, cacheEvictions: Int
+        let cacheTargetBytes, cacheProtectedBytes, cachePromotions: Int?
         let pendingLimit, pendingBytes, pendingWaiters, pendingWaits: Int?
         let verifyLimit, writeLimit, scanLimit, verifying, writing, scanning, verificationWaits, writeWaits: Int
     }
 
     struct DHT: Decodable {
         let nodes4, nodes6, pending, storedItems, storedSwarms, bootstrapAttempts, bootstrapFailures: Int
+        let recentContacts, sampleReplies, sampleFailures: Int?
         let readOnly, ready: Bool
         let lastResponse: Double
     }
@@ -39,6 +41,7 @@ struct ConnectionReport: Decodable {
     let bindInterface, bindAddress, proxyHost, proxyUsername, blocklistPath, locationsPath: String
     let hasPassword, dhtReadOnly, persistPeers: Bool
     let proxyKind, proxyPort, uploadPolicy, diskCacheMiB, diskPendingMiB, verifyWorkers, writeWorkers: Int
+    let uploadSlots: Int?
     let disk: Disk?
     let dht: DHT?
     let ranges: Int?
@@ -49,6 +52,7 @@ struct ConnectionReport: Decodable {
               let raw = try? JSONSerialization.data(withJSONObject: data),
               let report = try? JSONDecoder().decode(Self.self, from: raw),
               (0...2).contains(report.proxyKind), (0...2).contains(report.uploadPolicy),
+              (0...64).contains(report.uploadSlots ?? 0),
               (0...512).contains(report.diskCacheMiB), (1...8).contains(report.verifyWorkers),
               (1...1024).contains(report.diskPendingMiB),
               (1...4).contains(report.writeWorkers) else { return nil }
@@ -100,6 +104,16 @@ struct ConnectionDraft {
     var blocklistPath = "", locationsPath = ""
     var dhtReadOnly = false, persistPeers = false
     var uploadPolicy = 0, verifyWorkers = 2, writeWorkers = 1
+    var automaticUploadSlots = true, fixedUploadSlots = 4
+    // The engine uses zero for automatic. Keep the last fixed count in the
+    // draft so previewing Automatic doesn't discard the user's choice.
+    var uploadSlots: Int {
+        get { automaticUploadSlots ? 0 : fixedUploadSlots }
+        set {
+            automaticUploadSlots = newValue == 0
+            if newValue > 0 { fixedUploadSlots = newValue }
+        }
+    }
     var cacheMiB = "32", pendingMiB = "64"
 
     init(_ report: ConnectionReport? = nil) {
@@ -112,10 +126,42 @@ struct ConnectionDraft {
         dhtReadOnly = report.dhtReadOnly
         persistPeers = report.persistPeers
         uploadPolicy = report.uploadPolicy
+        uploadSlots = report.uploadSlots ?? 0
         cacheMiB = String(report.diskCacheMiB)
         pendingMiB = String(report.diskPendingMiB)
         verifyWorkers = report.verifyWorkers
         writeWorkers = report.writeWorkers
+    }
+
+    mutating func refresh(from previous: ConnectionReport?, to report: ConnectionReport, passwordEntered: Bool) {
+        guard let previous else {
+            self = Self(report)
+            return
+        }
+        // Saving replaces the whole profile. Follow changes to untouched fields
+        // while preserving edits, including partially entered text.
+        let old = Self(previous), new = Self(report)
+        if binding == old.binding { binding = new.binding }
+        // Never retarget a password typed for another proxy.
+        if !passwordEntered && proxy == old.proxy { proxy = new.proxy }
+        if blocklistPath == old.blocklistPath { blocklistPath = new.blocklistPath }
+        if locationsPath == old.locationsPath { locationsPath = new.locationsPath }
+        if dhtReadOnly == old.dhtReadOnly { dhtReadOnly = new.dhtReadOnly }
+        if persistPeers == old.persistPeers { persistPeers = new.persistPeers }
+        if uploadPolicy == old.uploadPolicy { uploadPolicy = new.uploadPolicy }
+        if uploadSlots == old.uploadSlots { uploadSlots = new.uploadSlots }
+        if cacheMiB == old.cacheMiB { cacheMiB = new.cacheMiB }
+        if pendingMiB == old.pendingMiB { pendingMiB = new.pendingMiB }
+        if verifyWorkers == old.verifyWorkers { verifyWorkers = new.verifyWorkers }
+        if writeWorkers == old.writeWorkers { writeWorkers = new.writeWorkers }
+    }
+
+    mutating func restoreDiskDefaults() {
+        let defaults = Self()
+        cacheMiB = defaults.cacheMiB
+        pendingMiB = defaults.pendingMiB
+        verifyWorkers = defaults.verifyWorkers
+        writeWorkers = defaults.writeWorkers
     }
 
     var cacheValue: Int? { Int(cacheMiB.trimmingCharacters(in: .whitespaces)) }
@@ -139,6 +185,9 @@ struct ConnectionDraft {
                 return "Route · Enter the proxy password for this session."
             }
         }
+        if !automaticUploadSlots && !(1...64).contains(fixedUploadSlots) {
+            return "Peers · Choose 1 to 64 upload slots per torrent."
+        }
         if !(0...512).contains(cacheValue ?? -1) {
             return "Disk · Enter a read cache size from 0 to 512 MiB."
         }
@@ -155,6 +204,7 @@ struct ConnectionDraft {
             "bindInterface": binding.interface, "bindAddress": binding.address,
             "proxyKind": proxy.kind, "blocklistPath": blocklistPath, "locationsPath": locationsPath,
             "dhtReadOnly": dhtReadOnly, "persistPeers": persistPeers, "uploadPolicy": uploadPolicy,
+            "uploadSlots": uploadSlots,
             "diskCacheMiB": size, "diskPendingMiB": pending,
             "verifyWorkers": verifyWorkers, "writeWorkers": writeWorkers
         ]
@@ -170,31 +220,40 @@ struct ConnectionDraft {
 
 struct ConnectionSettingsSection: View {
     let store: GUIStore
-    @ConnectionState private var editing = false
+    @ConnectionState private var editing: ConnectionEditor.Pane?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CONNECTIONS").font(.system(size: 10, weight: .bold))
-                .tracking(0.8).foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Image(systemName: "network").font(.title2).foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Route, proxy, peers and disk").font(.system(size: 12, weight: .medium))
-                    Text("Save separately to reconnect running transfers.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        Section {
+            ForEach(ConnectionEditor.Pane.allCases) { pane in
+                LabeledContent(pane.detail) {
+                    Button(pane.rawValue + "…") { editing = pane }
+                        .help(pane.detail)
                 }
-                Spacer(minLength: 0)
-                Button("Connections…") { editing = true }
             }
-            .padding(14).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+        } header: {
+            Text("Advanced")
+        } footer: {
+            Text("Save these options separately to reconnect running transfers.")
         }
-        .sheet(isPresented: $editing) { ConnectionEditor(store: store) }
+        .sheet(item: $editing) { pane in
+            ConnectionEditor(store: store, pane: pane)
+        }
     }
 }
 
 private struct ConnectionEditor: View {
-    enum Pane: String, CaseIterable { case route = "Route", peers = "Peers", disk = "Disk", status = "Status" }
+    enum Pane: String, CaseIterable, Identifiable {
+        case route = "Route", peers = "Peers", disk = "Disk", status = "Status"
+        var id: String { rawValue }
+        var detail: String {
+            switch self {
+            case .route: "Network interface and proxy"
+            case .peers: "Upload slots, DHT and peer lists"
+            case .disk: "Disk cache and workers"
+            case .status: "Current route, DHT and disk activity"
+            }
+        }
+    }
 
     let store: GUIStore
     @Environment(\.dismiss) private var dismiss
@@ -203,7 +262,7 @@ private struct ConnectionEditor: View {
     @ConnectionState private var report: ConnectionReport?
     @ConnectionState private var draft = ConnectionDraft()
     @ConnectionState private var password = ""
-    @ConnectionState private var pane = Pane.route
+    @ConnectionState var pane = Pane.route
     @ConnectionState private var updated = Date()
     @ConnectionState private var applying = false
 
@@ -215,7 +274,7 @@ private struct ConnectionEditor: View {
                 channel.error = "Unable to read the connection settings. Refresh to try again."
                 return
             }
-            if report == nil { draft = ConnectionDraft(next) }
+            draft.refresh(from: report, to: next, passwordEntered: !password.isEmpty)
             report = next
             updated = Date()
         }
@@ -231,23 +290,24 @@ private struct ConnectionEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label("Connections", systemImage: "network").font(.headline)
+                Text("Connections").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if channel.busy {
-                    Text(applying ? "Reconnecting…" : "Refreshing…").font(.caption).foregroundStyle(.secondary)
+                    Text(applying ? "Reconnecting…" : "Refreshing…").font(.callout).foregroundStyle(.secondary)
                     ProgressView().controlSize(.small)
                 } else {
                     if report != nil {
                         Text("Updated \(updated.formatted(date: .omitted, time: .standard))")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                     }
                     Button(action: refresh) { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .controlSize(.small).help("Refresh interfaces and status while keeping edits")
+                        .keyboardShortcut("r", modifiers: .command)
+                        .help("Refresh interfaces and status while keeping edits")
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 14)
             Picker("Connection settings", selection: $pane) {
-                ForEach(Pane.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(Pane.allCases) { Text($0.rawValue).help($0.detail).tag($0) }
             }
             .labelsHidden().pickerStyle(.segmented).padding(.horizontal, 20).padding(.bottom, 14)
             .disabled(report == nil || (applying && channel.busy))
@@ -273,7 +333,7 @@ private struct ConnectionEditor: View {
             Divider()
             footer
         }
-        .frame(width: 548, height: 522)
+        .frame(width: 578, height: 586)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .interactiveDismissDisabled(applying && channel.busy)
         .onAppear { if report == nil { refresh() } }
@@ -293,7 +353,7 @@ private struct ConnectionEditor: View {
             if let message, !channel.busy {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(message).lineLimit(3).help(message)
+                        Text(message).textSelection(.enabled)
                         if let issue, !channel.error.isEmpty && issue != message { Text(issue) }
                     }
                 } icon: {
@@ -302,8 +362,8 @@ private struct ConnectionEditor: View {
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
-                Text("Saving restarts active transfers and applies only these settings.")
-                    .foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Text("Save these options separately. Transfers will restart.")
+                    .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction).disabled(applying && channel.busy)
@@ -319,17 +379,23 @@ private struct ConnectionEditor: View {
     private func routeForm(_ report: ConnectionReport) -> some View {
         Form {
             Section {
-                Picker("Bind to", selection: $draft.binding) {
+                Picker("Network interface", selection: $draft.binding) {
                     ForEach(report.choices(including: draft.binding), id: \.self) { choice in
-                        Text(choice.label + (choice.available(in: report.bindings) ? "" : " (unavailable)")).tag(choice)
+                        let available = choice.available(in: report.bindings)
+                        Text(choice.label + (available ? "" : " (unavailable)")).tag(choice)
+                            .disabled(!available)
                     }
                 }
-                if draft.binding != .automatic {
-                    note("Transfers require the selected interface or address. Binding turns off local peer discovery and automatic port mapping.")
+                .help(draft.binding.label)
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if draft.binding != .automatic {
+                        Text("Transfers require this interface or address. Binding turns off local peer discovery and automatic port mapping.")
+                    }
+                    Text("RSS and search use the system route.")
                 }
-                note("These settings route BitTorrent traffic. RSS and search still use the system route.")
             }
-            Section("Proxy") {
+            Section {
                 Picker("Connection", selection: $draft.proxy.kind) {
                     Text("Direct").tag(0)
                     Text("HTTP CONNECT").tag(1)
@@ -337,16 +403,23 @@ private struct ConnectionEditor: View {
                 }
                 .pickerStyle(.segmented)
                 if draft.proxy.kind != 0 {
-                    note("A proxy allows outgoing TCP only. Incoming connections, UDP trackers, uTP, DHT, holepunching, local discovery, port mapping and peer history are off.")
-                    HStack {
-                        TextField("Host", text: $draft.proxy.host, prompt: Text("Hostname or IP"))
-                        TextField("Port", text: $draft.proxy.port, prompt: Text("Required"))
-                            .frame(width: 128)
-                    }
+                    TextField("Host", text: $draft.proxy.host, prompt: Text("Hostname or IP address"))
+                        .autocorrectionDisabled()
+                    TextField("Port", text: $draft.proxy.port, prompt: Text("Required"))
+                        .monospacedDigit()
                     TextField("Username", text: $draft.proxy.user, prompt: Text("Optional"))
+                        .autocorrectionDisabled()
                     SecureField("Password", text: $password,
                                 prompt: Text(draft.proxy.hasSessionPassword(report) ? "Keep current password" : "For this session"))
-                    note("The username is saved. The password stays in memory until you quit. Leave it blank to keep the current password for this server and username.")
+                }
+            } header: {
+                Text("Proxy")
+            } footer: {
+                if draft.proxy.kind != 0 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("The username is saved. The password stays in memory until you quit. Leave it blank to keep the current password for this server and username.")
+                        Text("A proxy allows outgoing TCP only. It disables incoming connections, UDP trackers, uTP, DHT, hole punching, local discovery, port mapping and peer history.")
+                    }
                 }
             }
         }
@@ -366,25 +439,43 @@ private struct ConnectionEditor: View {
     private func peersForm(_ report: ConnectionReport) -> some View {
         Form {
             Section {
-                Picker("Upload slots", selection: $draft.uploadPolicy) {
+                Picker("Upload policy", selection: $draft.uploadPolicy) {
                     Text("Reciprocal").tag(0)
                     Text("Round-robin").tag(1)
                     Text("Fastest").tag(2)
                 }
+                .help("Reciprocal rewards peers that send useful data. Round-robin shares turns. Fastest favors peers that receive data quickly.")
+                Picker("Upload slots per torrent", selection: $draft.automaticUploadSlots) {
+                    Text("Automatic").tag(true)
+                    Text("Fixed").tag(false)
+                }
+                .help("Automatic adjusts the number of peers as upload speed and demand change. Choose Fixed and 4 for classic BitTorrent behavior.")
+                if !draft.automaticUploadSlots {
+                    Stepper(value: $draft.fixedUploadSlots, in: 1...64) {
+                        LabeledContent("Maximum recipients", value: String(draft.fixedUploadSlots))
+                    }
+                }
                 Toggle("Use DHT for lookups only", isOn: $draft.dhtReadOnly)
                 Toggle("Remember public peers on this Mac", isOn: $draft.persistPeers)
-                note(draft.proxy.kind == 0
-                     ? "Read-only DHT skips announcements and ignores incoming queries. Peer history stores addresses of verified contributors for public torrents."
-                     : "The proxy keeps DHT and peer history off. These preferences apply when you switch back to a direct connection.")
+            } footer: {
+                Text(draft.proxy.kind == 0
+                     ? "Read-only DHT skips announcements and ignores incoming queries. Peer history saves the addresses of verified contributors to public torrents."
+                     : "The proxy keeps DHT and peer history off. These preferences apply to direct connections.")
             }
-            Section("Local peer lists") {
+            .toggleStyle(.switch)
+            Section {
                 fileRow("Blocklist", path: $draft.blocklistPath)
-                note("Use one IP, CIDR or range per line. A missing or invalid blocklist prevents the profile from starting.")
-                fileRow("Locations", path: $draft.locationsPath)
-                note("CSV columns are network, country and provider. Both files stay local and reload on reconnect.")
                 if let ranges = report.ranges, !report.blocklistPath.isEmpty,
                    report.blocklistPath == draft.blocklistPath, ranges > 0 {
                     statusValue("Active blocked ranges", value: ranges.formatted())
+                }
+                fileRow("Locations", path: $draft.locationsPath)
+            } header: {
+                Text("Local peer lists")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("List one IP, CIDR or range per line. A missing or invalid blocklist prevents the profile from starting.")
+                    Text("The locations CSV uses network, country and provider columns. Both files stay on this Mac and reload on reconnect.")
                 }
             }
         }
@@ -421,36 +512,42 @@ private struct ConnectionEditor: View {
         .accessibilityElement(children: .contain)
     }
 
+    private func budget(_ name: String, value: Binding<String>) -> some View {
+        LabeledContent(name) {
+            HStack(spacing: 6) {
+                TextField(name + " in MiB", text: value)
+                    .labelsHidden().frame(width: 84).multilineTextAlignment(.trailing)
+                    .textFieldStyle(.roundedBorder).monospacedDigit()
+                Text("MiB").foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var diskForm: some View {
         Form {
-            Section("Shared disk resources") {
-                LabeledContent("Read cache") {
-                    TextField("MiB", text: $draft.cacheMiB)
-                        .labelsHidden().frame(width: 62).multilineTextAlignment(.trailing)
-                        .textFieldStyle(.roundedBorder).accessibilityLabel("Read cache in MiB")
-                    Text("MiB").foregroundStyle(.secondary)
+            Section {
+                budget("Read cache", value: $draft.cacheMiB)
+                budget("Pending pieces", value: $draft.pendingMiB)
+            } header: {
+                Text("Memory shared across transfers")
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Set a 0–512 MiB limit across transfers. The cache grows for repeated reads and shrinks during long sequential uploads. Zero turns it off.")
+                    Text("Use 1–1,024 MiB for complete pieces waiting for verification or writing. A larger piece can run on its own.")
                 }
-                note("Use 0–512 MiB across all transfers. Zero disables read caching.")
-                LabeledContent("Pending pieces") {
-                    TextField("MiB", text: $draft.pendingMiB)
-                        .labelsHidden().frame(width: 62).multilineTextAlignment(.trailing)
-                        .textFieldStyle(.roundedBorder).accessibilityLabel("Pending piece budget in MiB")
-                    Text("MiB").foregroundStyle(.secondary)
-                }
-                note("Use 1–1,024 MiB for complete pieces waiting for verification or writing. A larger piece can run on its own.")
+            }
+            Section {
                 Picker("Verification workers", selection: $draft.verifyWorkers) {
                     ForEach(1...8, id: \.self) { Text(String($0)).tag($0) }
                 }
                 Picker("Write workers", selection: $draft.writeWorkers) {
                     ForEach(1...4, id: \.self) { Text(String($0)).tag($0) }
                 }
-                note("Workers limit how many pieces can be checked or written at once. More workers can increase CPU and disk use.")
-            }
-            Button("Restore disk defaults") {
-                draft.cacheMiB = "32"
-                draft.pendingMiB = "64"
-                draft.verifyWorkers = 2
-                draft.writeWorkers = 1
+                Button("Restore Disk Defaults") { draft.restoreDiskDefaults() }
+            } header: {
+                Text("Concurrent work")
+            } footer: {
+                Text("Workers limit how many pieces can be checked or written at once. More workers can increase CPU and disk use.")
             }
         }
     }
@@ -458,54 +555,71 @@ private struct ConnectionEditor: View {
     private func statusForm(_ report: ConnectionReport) -> some View {
         Form {
             Section("Current profile") {
-                statusValue("Route", value: report.binding.label)
-                statusValue("Connection", value: report.proxyLabel)
-                if report.proxyKind != 0 && !report.proxyUsername.isEmpty && !report.hasPassword {
-                    note("Open Route to enter the proxy password for this session.")
-                }
-                if let ranges = report.ranges, !report.blocklistPath.isEmpty {
-                    statusValue("Blocked ranges", value: ranges.formatted())
+                VStack(alignment: .leading, spacing: 8) {
+                    statusValue("Route", value: report.binding.label)
+                    statusValue("Connection", value: report.proxyLabel)
+                    if report.proxyKind != 0 && !report.proxyUsername.isEmpty && !report.hasPassword {
+                        note("Open Route to enter the proxy password for this session.")
+                    }
+                    if let ranges = report.ranges, !report.blocklistPath.isEmpty {
+                        statusValue("Blocked ranges", value: ranges.formatted())
+                    }
                 }
             }
             Section("DHT") {
-                if report.proxyKind != 0 {
-                    note("DHT is off while the proxy is active.")
-                } else if let dht = report.dht {
-                    statusValue("Service", value: dht.ready ? (dht.readOnly ? "Ready · Read-only" : "Ready") : "Not ready")
-                    statusValue("Routing table", value: "\(dht.nodes4) IPv4  ·  \(dht.nodes6) IPv6")
-                    statusValue("Requests in progress", value: dht.pending.formatted())
-                    statusValue("Bootstrap", value: "\(dht.bootstrapAttempts) attempts  ·  \(dht.bootstrapFailures) failed")
-                    if dht.lastResponse > 0 {
-                        statusValue("Last response", value: Date(timeIntervalSince1970: dht.lastResponse)
-                            .formatted(date: .abbreviated, time: .standard))
+                VStack(alignment: .leading, spacing: 8) {
+                    if report.proxyKind != 0 {
+                        note("DHT is off while the proxy is active.")
+                    } else if let dht = report.dht {
+                        statusValue("Service", value: dht.ready ? (dht.readOnly ? "Ready · Read-only" : "Ready") : "Not ready")
+                        statusValue("Routing table", value: "\(dht.nodes4) IPv4  ·  \(dht.nodes6) IPv6")
+                        if let contacts = dht.recentContacts {
+                            statusValue("Responded in the last 15 min", value: contacts.formatted())
+                                .help("Distinct endpoints that answered. The routing table retains a smaller set for future lookups.")
+                        }
+                        if let replies = dht.sampleReplies, let failures = dht.sampleFailures {
+                            statusValue("Hash sampling", value: "\(replies.formatted()) replies  ·  \(failures.formatted()) failed")
+                                .help("Counts BEP 51 replies, including empty ones. Some nodes support ordinary lookups only.")
+                        }
+                        statusValue("Requests in progress", value: dht.pending.formatted())
+                        statusValue("Bootstrap", value: "\(dht.bootstrapAttempts) attempts  ·  \(dht.bootstrapFailures) failed")
+                        if dht.lastResponse > 0 {
+                            statusValue("Last response", value: Date(timeIntervalSince1970: dht.lastResponse)
+                                .formatted(date: .abbreviated, time: .standard))
+                        } else {
+                            note("No responses yet. Check the selected route and UDP connectivity if this continues.")
+                        }
                     } else {
-                        note("No responses yet. Check the selected route and UDP connectivity if this continues.")
+                        note("No active DHT service. Enable DHT in BitTorrent and start a public transfer to use it.")
                     }
-                } else {
-                    note("No active DHT service. Enable DHT in Network and start a public transfer to use it.")
                 }
             }
             Section("Disk activity") {
-                if let disk = report.disk {
-                    let cache = disk.cacheLimit == 0 ? "Off" :
-                        "\(formatBytes(Double(disk.cacheBytes))) of \(formatBytes(Double(disk.cacheLimit)))"
-                    statusValue("Read cache", value: cache)
-                    if disk.cacheLimit > 0 {
-                        statusValue("Cache lookups", value: "\(disk.cacheHits) hits  ·  \(disk.cacheMisses) misses")
-                        statusValue("Cached entries", value: "\(disk.cacheEntries) current  ·  \(disk.cacheEvictions) evicted")
+                VStack(alignment: .leading, spacing: 8) {
+                    if let disk = report.disk {
+                        let cache = disk.cacheLimit == 0 ? "Off" :
+                            "\(formatBytes(Double(disk.cacheBytes))) of \(formatBytes(Double(disk.cacheLimit)))"
+                        statusValue("Read cache", value: cache)
+                        if disk.cacheLimit > 0 {
+                            if let target = disk.cacheTargetBytes, let reused = disk.cacheProtectedBytes {
+                                statusValue("Adaptive target", value: "\(formatBytes(Double(target)))  ·  \(formatBytes(Double(reused))) protected")
+                            }
+                            statusValue("Cache lookups", value: "\(disk.cacheHits) hits  ·  \(disk.cacheMisses) misses")
+                            statusValue("Cached entries", value: "\(disk.cacheEntries) current  ·  \(disk.cacheEvictions) evicted")
+                        }
+                        if let used = disk.pendingBytes, let limit = disk.pendingLimit {
+                            statusValue("Pending pieces", value: "\(formatBytes(Double(used))) of \(formatBytes(Double(limit)))")
+                        }
+                        if let waiting = disk.pendingWaiters, let waits = disk.pendingWaits {
+                            statusValue("Buffer waits", value: "\(waiting) now  ·  \(waits) since reconnect")
+                        }
+                        statusValue("Active verification workers", value: "\(disk.verifying) of \(disk.verifyLimit)")
+                        statusValue("Active write workers", value: "\(disk.writing) of \(disk.writeLimit)")
+                        statusValue("Active scans", value: "\(disk.scanning) of \(disk.scanLimit)")
+                        statusValue("Waits since reconnect", value: "\(disk.verificationWaits) verification  ·  \(disk.writeWaits) write")
+                    } else {
+                        note("No disk statistics yet. Refresh once a transfer has started.")
                     }
-                    if let used = disk.pendingBytes, let limit = disk.pendingLimit {
-                        statusValue("Pending pieces", value: "\(formatBytes(Double(used))) of \(formatBytes(Double(limit)))")
-                    }
-                    if let waiting = disk.pendingWaiters, let waits = disk.pendingWaits {
-                        statusValue("Buffer waits", value: "\(waiting) now  ·  \(waits) since reconnect")
-                    }
-                    statusValue("Active verification workers", value: "\(disk.verifying) of \(disk.verifyLimit)")
-                    statusValue("Active write workers", value: "\(disk.writing) of \(disk.writeLimit)")
-                    statusValue("Active scans", value: "\(disk.scanning) of \(disk.scanLimit)")
-                    statusValue("Waits since reconnect", value: "\(disk.verificationWaits) verification  ·  \(disk.writeWaits) write")
-                } else {
-                    note("No disk statistics yet. Refresh once a transfer has started.")
                 }
             }
         }

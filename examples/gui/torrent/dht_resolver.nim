@@ -3,11 +3,12 @@
 
 import std/[monotimes, times]
 import cps/[runtime, eventloop]
-import cps/bittorrent/[client, metainfo]
+import cps/bittorrent/[client, metainfo, ratelimit]
 
 proc resolveDhtMetadata*(target: array[20, byte], cfg: ClientConfig,
                          stopped: CpsVoidFuture,
-                         timeoutMs: int = 15000): CpsFuture[ref TorrentMetainfo] =
+                         timeoutMs: int = 15000,
+                         bandwidth: BandwidthLimiter = nil): CpsFuture[ref TorrentMetainfo] =
   ## Run on the DHT executor. Return only authenticated public v1 or hybrid
   ## metadata. An unavailable route, unsupported engine, private metadata,
   ## timeout or stop signal yields nil. No peer diagnostics leave the lookup.
@@ -22,6 +23,7 @@ proc resolveDhtMetadata*(target: array[20, byte], cfg: ClientConfig,
     try:
       probe = newDhtMetadataClient(target, cfg)
       if probe == nil: return unavailable()
+      if bandwidth != nil: probe.bandwidthLimiter = bandwidth
       let running = probe.start()
       let response = newCpsFuture[ref TorrentMetainfo]()
       response.pinFutureRuntime()

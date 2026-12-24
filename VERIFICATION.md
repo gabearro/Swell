@@ -1,5 +1,820 @@
 # CPS Torrent verification
 
+## December 24, 2026 — Clean builds and CI
+
+The app and engine now pin their dependencies by Git revision. A fresh
+Nimble home reproduced the failures with the older tagged sources. The
+app's completion-folder code needed `sequtils` even with the older API.
+The older runtime also failed to compile the engine's asynchronous code.
+The [build instructions](README.md#install-dependencies) describe how to
+select the tested revisions without local sibling checkouts.
+
+The [GUI job](https://github.com/gabearro/cps-native-gui/actions/runs/51607778405)
+ran 18 generator suites under each of three memory managers and one
+Swift lifecycle suite. The expanded tests caught a generated SwiftUI
+`ProgressView` receiving a binding instead of a numeric value. The
+regression test compiles the generated Swift.
+
+For the [engine](https://github.com/gabearro/cps-bittorrent/commit/8ad4c3698006381f0ee19178bd1cdd789f2a31ac),
+all 97 offline suites passed locally under ARC, ORC and AtomicARC. All
+27 worker-pool suites passed. Diagnostic tools and public swarm downloads
+remain opt-in. The paced upload test had waited on a channel the writer
+could drain into a private queue before the test inspected it. It now
+checks the reserved blocks and the choke decision. The worker-pool
+transfer suite passed 12 consecutive runs on emulated x86-64 Linux and
+10 on Apple silicon with the original timeout.
+
+An additional loopback run passed 12 libtorrent 2.1.3.0 checks, including
+late CONNECT messages, relay disconnects and simultaneous connections.
+The HTTPS fixture exercised tracker announce and scrape, redirected web
+seeds and hostname checks through HTTP CONNECT and SOCKS5.
+
+A clean app build used only the locked dependencies. All 23 Nim suites,
+the CLI checks, 48 Swift checks and five remote-control and WebKit checks
+passed. The CLI verified 3,994,086 bytes across 44 files and a boundary
+fragment. An independent Python peer also supplied a verified tracker.
+The [CI workflow](.github/workflows/ci.yml) builds and checks the signed
+bundle and exercises Quit with disposable libraries. In six local runs
+the window hid in 12.8–23.8 ms and the process exited in 27.1–176.2 ms.
+Both the empty library and the 15-seed library reopened successfully.
+These times describe the local fixtures with responsive storage.
+
+The locked bridge verified 128 MiB apiece over TCP and uTP and sustained
+23.98 MiB/s under a 24 MiB/s cap across 15 private transfers. With TCP
+listening off, introduced uTP transfers still worked over IPv4 and IPv6.
+The Peers view showed the TCP introducer as Relayed only during payload
+exchange. In the delayed introduction test the existing IPv4 row changed
+from Incoming to Holepunch after the CONNECT message arrived.
+
+## December 24, 2026 — Quitting and menu behavior
+
+### Quit and resume
+
+An empty library could hang when Quit was called inside a main-queue block.
+AppKit entered its termination loop, while the callback needed to leave it
+was waiting for that same queue. The worker now starts its join directly
+on a background queue. Completion and the reply run in a mode serviced
+by [AppKit during deferred termination](https://developer.apple.com/documentation/appkit/nsapplication/terminatereply/terminatelater).
+The app hides its windows at the start of Quit. The menu bar preference
+still determines what happens when the user closes the last window.
+
+The bridge stops producers, cancels new starts and saves pending edits.
+Each transfer can publish its final verified counts as its own writes
+finish. Tracker cleanup and saving the resume state overlap. A final
+stopped announce gets 500 ms for a reply on Quit, with time already spent
+stopping deducted. A normal pause and a completion announcement retain
+their own grace periods. The bridge only unloads after a confirmed join.
+The three-second join budget cannot bound an operating system write that
+is itself blocked on a drive.
+
+| 15 private transfers, median time from bridge dispatch to join | Earlier | Updated |
+|---|---:|---:|
+| Downloading | 14.0 ms | 5.1 ms |
+| Seeding | 14.6 ms | 5.4 ms |
+| Responsive tracker | 13.9 ms | 4.8 ms |
+| Tracker ignores stopped requests | 1,461 ms | 510 ms |
+| Quit 100 ms into a pending pause | 1,352 ms | 406 ms |
+
+These are six alternating local runs per build and scenario. The updated
+bridge finished first in all 30 pairs. The benchmark checks unique stopped
+requests, verified progress and durable pauses. A separate diagnostic copy
+with a 350 ms storage delay and one silent tracker went from 1,816 ms to
+503 ms. There is no artificial delay in the client.
+
+An isolated AppKit harness exercised the generated delegate, a hidden
+library window and the packaged release bridge. Across 32 launches with
+15 private seeds, the median time from Quit to hidden windows was 12.7 ms.
+Median process exit was 32 ms, with a maximum of 44 ms. Ten empty-library
+launches also completed. These samples exclude public trackers, router
+cleanup and external storage. In an earlier staging run the parent process
+observed one exit after 12.25 seconds, even though AppKit had already
+announced termination after 22 ms. The delay did not recur under sampling.
+Its cause remains unknown.
+
+The permanent [quit and reopen test](tests/gui/loopback_quit.py) checks
+that changing selection while Transfer Limits is open, applying and
+immediately quitting saves the edit to the intended torrent. It verifies
+the library identities, restored limits and every payload hash. Separate
+bridge tests cover a stalled source, pending pause and removal, a zero
+timeout followed by a successful join, and no restart from late polls.
+
+### Menu and panel audit
+
+The sidebar Sort By menu could retain an old selection because SwiftUI
+read mutable controls inside closures without new values at the menu
+boundary. Its inputs now include the active choice, reverse order and
+row density. Before the fix six of eight reopen checks showed a stale state.
+All eight passed in each appearance on the updated build. The macOS menu
+bar held Queue Priority, Tags, Sort By and Layout open through 12 updates
+each and published the latest selection after tracking ended.
+
+The right-click Transfer Limits command could set an editor flag without
+presenting anything. After fixing presentation, a native sheet animation
+accounted for about 300 ms of closing time. The editor now uses a small
+[utility panel](https://developer.apple.com/design/human-interface-guidelines/panels).
+One panel stays attached to the original set of torrent IDs. Cancel
+discards the draft. Apply closes the window before dispatch and sends
+only changed fields. A busy or removed target blocks the batch.
+
+| Time to dismiss with 150 sample rows | Earlier sheet | Updated panel |
+|---|---:|---:|
+| Cancel | 311 ms | 4.9 ms |
+| Apply | 314 ms | 4.1 ms |
+
+These are diagnostic medians of eight clicks per button with live row
+updates and no network bridge. The earlier run included profiling.
+Separate release checks exercised 108 mouse actions and 36 keyboard actions
+with the real bridge. All closed and applied or discarded the right
+values. Invalid input expanded the panel to fit the explanation.
+
+| App-owned controls | What was checked |
+|---|---|
+| App, File, Help and the menu bar item | Settings, Add, Search, Help, Show, pause and resume, last-window preference and Quit. Actions that require a library respect focus and existing presentations. |
+| View, sidebar and transfer table | The active tab, sidebar visibility, layout, all 13 sort keys, Reverse Order, Compact Rows, all 11 statuses, groups, tags, clearing filters and selecting visible rows. |
+| Transfer, Actions and torrent shortcut menus | Pause, resume, retry, all-transfer actions, queue priority, limits, tags and group rules, reveal, magnet copy, recheck, move, locate and removal. Mixed states use native marks. Pending commands and a separate removal target prevent repeated or redirected operations. |
+| Files and playback | All five priorities, mixed selections, filtered rows, read-only seeds, download-only and playback actions, seek ranges and cancellation. |
+| Peers and Trackers | Sorting, capabilities, upload and download rates, address copy, inspection, history, disconnect and ban, editing, tiers, peer-suggested trackers and forced announcements. |
+| Pieces and Activity | Map layers, zoom, jumps and hit testing, chart windows, metrics and event filters. |
+| Add, Review, Create, Search and Sources | File and folder selection, priority choices, torrent formats and sizes, queued opens, DHT retry and clearing, search results, watch folders and feed capacity. |
+| Settings | Six panes and their shortcuts, draft preservation, all 20 protocol controls, network and proxy options, mapping state, upload slots, disk workers, bandwidth presets and schedules. |
+
+The audit combined source tracing, Swift and Nim assertions, native
+menu actions, simulated services and sample windows. It did not issue
+destructive commands on a live library, ban public peers, change the
+router, overwrite the user's clipboard or exercise every system-provided
+service. Clipboard and Finder effects were checked with stand-ins.
+
+The [local gallery](out/MacReview/index.html) contains 265 entries,
+237 comparisons and 1,304 light and dark screenshots. WebKit loaded
+every entry and image without errors. See the [checked sort menu](out/MacReview/Screenshots/After/menu-sort-dark.png)
+and [Transfer Limits panel](out/MacReview/Screenshots/After/edit-limits-light.png).
+
+### Regression checks on the second build
+
+The 48 Swift checks passed. The test bridge served 15 simultaneous private
+downloads at 23.97 MiB/s under a 24 MiB/s cap. All files verified. On
+loopback, libtorrent 2.1.3.0 exchanged verified payloads over TCP and uTP.
+With both IPv4 and IPv6, the uTP connection was marked Holepunch and the
+TCP introducer changed from Incoming to Relayed during payload exchange
+and back when idle. Tests with the TCP listener off also rejected an
+unrelated uTP source port. The build used all 207 inputs in the updated
+source manifest. The following section records the earlier build.
+
+## December 24, 2026 — Relay retries, scheduling and the Mac client
+
+The local release in `out/CpsTorrent.app` passed the bundle checks before
+and after installation. The existing session stayed open on its previous
+build. The measurements below use isolated sessions and sample data unless
+marked as observations of that running build.
+
+### Repeated requests to one relay
+
+The previous scheduler could send a second RENDEZVOUS in the same second
+that a connection closed while seeding. A successful introduction cleared
+the target's previous refusal. A queued or fresh PEX advertisement, or
+a direct DHT dial, could then select the same relay again.
+
+- A separate per-torrent record now remembers the target and relay across
+  successful connections, hangups, PEX withdrawal and relay reconnects.
+  A close after an introduction starts a 30-second wait. A refusal starts
+  at 90 seconds. The longer wait wins. Direct connections, reciprocal
+  invitations and alternative relays stay eligible.
+- Both outbound paths prefer less busy relays with PEX evidence. A relay
+  can receive three requests in a rolling five seconds per torrent.
+  Without a PEX hint, the limits are one guess per relay per 30 seconds
+  and one per torrent per five seconds.
+- The seeding regression covers a refusal followed by an independent
+  introduction, an immediate hangup and rediscovery. A three-client
+  loopback test also used an IPv6 TCP introducer, an IPv4 uTP connection
+  and a repeated PEX message on the original TCP connection. No immediate
+  repeat went out. The same route became eligible after the wait.
+- [BEP 55](https://www.bittorrent.org/beps/bep_0055.html) defines
+  `NotConnected` as a missing connection between the relay and target.
+  The earlier history did not establish why the uTP session ended.
+  History now distinguishes DHT guesses from PEX referrals and records
+  remote EOF when observed.
+
+The six holepunch suites passed 86 checks, including IPv6, ordering and
+simulated packet loss. Separate libtorrent 2.1.3.0 loopback checks verified
+the Swift labels over IPv4 and IPv6, including a late introduction, a TCP
+introducer exchanging payload, its return to the idle label, and uTP with
+the TCP listener disabled. These runs do not establish public NAT success.
+
+### Mac interface and responsiveness
+
+The two-pane library retains the full-height detail tabs. The sidebar has
+one native selection, search, tags and sorting. The optional transfer table
+is under **View → Layout**. Double-click a peer for its connection details,
+requests, capabilities and history. The narrow peer table combines rates
+and keeps client, address and connection information visible.
+
+All 45 Swift checks passed. Additional hidden-window runs passed 47 library
+and 15 peer-inspector interactions. With an injected focused scene, each
+of **Queue Priority**, **Tags**, **Sort By** and **Layout** stayed open
+through 12 updates. The previous scene rebuilt commands on all 12 rate
+updates. The new scene rebuilt them zero times and published the latest
+context on close. The live menu dismissal itself was not reproduced.
+
+The [local gallery](out/MacReview/index.html) contains sample states,
+including [peer history](out/MacReview/Screenshots/After/inspect-peer-history-dark.png).
+WebKit loaded 264 entries, 237 comparisons and 1,302 images without errors.
+It covers app-owned menus and dialogs. System menus and dynamic alternatives
+vary with the installed software and torrent state.
+
+The following are medians in milliseconds across three interleaved release
+runs of `benchmarks/sidebar_render.swift`. The baseline was the two-pane
+interface before the tab and menu optimizations. Each hidden native window
+held four transfers, up to 25,390 pieces, 240 files, 80 peers and 12 trackers.
+Each tab had one first visit and 20 repeats. Pieces was open at launch,
+so its first visit below is a return. Timing includes forced layout and
+display and excludes network and disk I/O.
+
+| Detail tab | First before | First after | Repeat before | Repeat after |
+|---|---:|---:|---:|---:|
+| Overview | 33.3 | 33.4 | 18.3 | 5.4 |
+| Files | 161.9 | 52.4 | 151.6 | 10.2 |
+| Peers | 175.4 | 63.1 | 162.7 | 7.8 |
+| Trackers | 45.2 | 38.5 | 40.6 | 4.0 |
+| Pieces | 33.8 | 6.8 | 34.0 | 6.2 |
+
+Initial window time was effectively unchanged at 346.3 vs 347.6 ms.
+Switching torrents on Pieces took 10.3 vs 9.4 ms. Busy peer updates took
+2.7 vs 2.1 ms. A single piece update took 5.0 vs 6.3 ms and an unrelated
+sidebar update took 2.4 vs 2.9 ms. These are local layout timings.
+
+### Runtime and storage
+
+On the running build, the approximately 24-second transfer gap coincided
+with a recorded unmount of the download volume. The library suspends
+affected transfers when their storage disappears. Separate samples showed
+heavy SwiftUI layout work and long bursts of UDP replies on the single
+network worker. They did not show the main thread waiting on the torrent
+lock. High system load alone does not establish CPU saturation.
+
+- Closing a peer now drains its command queue and wakes the keepalive
+  task. In a 300-session churn fixture, retained allocations after about
+  2.5 seconds fell from 11,593,056 to 5,200 bytes. Pending heartbeat
+  timers fell from 300 to zero. This demonstrates a lifetime problem in
+  isolation. The live heap samples cannot assign all memory to it.
+- The uTP worker yields between datagrams after a two-millisecond budget.
+  With an artificial three-millisecond callback and 64 queued datagrams,
+  competing work waited about 3–4 ms instead of 236–239 ms. No datagrams
+  were lost. An isolated TCP transfer also resumed after a forced
+  2.6-second process pause and verified all 48 MiB.
+
+### Scheduling and discovery
+
+- **Downloading** — In the 50-seed simulation with 4 MiB pieces and a
+  32 MiB partial-piece budget, the new allocator used all 50 eligible
+  seeds instead of eight. Equal-service throughput went from 3,241 to
+  9,942 simulated blocks per second. Eight fast and 42 moderate seeds
+  went from 3,580 to 6,849. An unchoke still requires useful pieces and
+  available queue, bandwidth and disk capacity to result in a request.
+- **Uploading** — Automatic sizing starts with four slots and measures
+  the effect of changes. Fixed limits of 1–64 remain available in Network
+  settings. The scheduler chooses the highest-ranked regular peers under
+  the current budget and rotates an optimistic grant. In 64 simulated
+  orderings, utilization for mixed receivers averaged 47.2% with four
+  slots and 94.6% with automatic sizing. At a 128 KiB/s cap both reached
+  100%. The mixed case increased control messages per round from 0.77
+  to 1.72. Contributors' share in the reciprocity case fell from 77.7%
+  to 76.7%. The policy is a feedback heuristic. No universal optimum or
+  public-swarm speedup is implied.
+- **Streaming** — Set a file's priority to **Stream** for rolling deadlines
+  based on [libtorrent's approach](https://libtorrent.org/streaming.html).
+  Seeking moves the window. Closing the player restores automatic progress.
+  A 64 MiB verified loopback run held 7.98–8.01 MiB/s after startup with an
+  8 MiB/s limit.
+- **DHT** — Separate routing, recent contacts, sampling and metadata work
+  counters make the [routing table](https://www.bittorrent.org/beps/bep_0005.html)
+  distinct from crawler coverage. The six-hour sampling history now holds
+  2,160 contacts at the configured cadence. A single local
+  [BEP 51](https://www.bittorrent.org/beps/bep_0051.html) reply with a
+  silent first candidate yielded six verified results in six seconds,
+  up from one. Public index growth depends on the responding nodes.
+
+### Release checks
+
+The final 12 engine test runs passed 273 checks, including repeated
+multithreaded variants and some of the holepunch checks above. The Swift
+store and packaged bridge verified concurrent weighted downloads at
+23.96 MiB/s under a 24 MiB/s limit. Each of the 128 MiB transport runs
+below was checked byte for byte against libtorrent 2.1.3.0 on loopback.
+Rates include connection setup through GUI completion.
+
+| Download limit | TCP runs (MiB/s) | uTP runs (MiB/s) |
+|---|---:|---:|
+| 24 MiB/s | 23.14, 22.92 | 23.03, 22.95 |
+| Unlimited | 122.93, 126.98 | 60.01, 55.96 |
+
+The build manifest matched all 206 source entries at build completion.
+Later edits to the runtime's `transform.nim` and `private/frame_wait.nim`
+are outside this tested bundle.
+
+## December 24, 2026 — Torrent sidebar
+
+The default layout restores the resizable sidebar, full-height detail tabs
+and progress ring from b116a55. The sortable transfer table is available
+under View → Layout. The two presentations share the queue and selection.
+
+- All 41 Swift checks passed. The mounted-window test checks live speed
+  updates, row density, selection and filtering across a layout change.
+- The gallery shows 20 sample states including 16 paired comparisons.
+  WebKit opened 72 full-resolution captures without errors.
+- An isolated AppKit check queried accessibility labels across all five
+  tabs and five other sample states. This does not establish that the
+  previous live accessibility stack overflow is resolved.
+- During concurrent build and preview work, the hidden-window render test
+  measured a median of 10.16 ms for a piece-map switch and 2.26 ms for
+  busy peer updates. The previous table layout used a smaller detail pane.
+  These separate runs are not a controlled comparison.
+
+## December 24, 2026 — Earlier table layout and visual refinement
+
+The standard table uses 48-point rows, with live speeds below filenames
+at narrow widths. **View → Filter and Sort → Compact Rows** switches to
+28-point rows. A new window defaults to 1180 × 760 points of content.
+
+- All 40 Swift checks passed, including changes to selection, row density
+  and available width. The resize test uses a simultaneous download and
+  upload and checks that widening the table restores the separate columns.
+- The release bundle passed the signature, bridge, document handler,
+  magnet handler and icon checks before and after installation.
+- In the hidden-window render benchmark, switching maps took 5.49 ms
+  median wall time (7.26 ms p95). Updating busy peers took 1.63 ms
+  (2.14 ms p95). These measure local layout work with synthetic data.
+  They exclude live network and storage latencies.
+
+The updated review covers 103 views, including 100 paired comparisons.
+WebKit opened all 670 full-size images in the light and dark gallery.
+The windows use sample data and inactive toolbar styling.
+
+
+## December 24, 2026 — Earlier Mac interface and remote controls
+
+The Mac app now uses a status and tag sidebar, a sortable transfer table
+and a resizable details pane. The app’s menu commands, toolbar, contextual
+menus and keyboard shortcuts share the current transfer selection. The
+toolbar compares visible capabilities and counts. A different transfer
+with the same controls can update the table and details without rebuilding
+the toolbar. A menu resolves targets when it opens and keeps those IDs
+until it closes. Each command rechecks whether its targets are still valid.
+
+The design follows Apple’s guidance for
+[Mac apps](https://developer.apple.com/design/human-interface-guidelines/designing-for-macos),
+[sidebars](https://developer.apple.com/design/human-interface-guidelines/sidebars),
+[tables](https://developer.apple.com/design/human-interface-guidelines/lists-and-tables),
+[toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars) and
+[settings](https://developer.apple.com/design/human-interface-guidelines/settings).
+See [Navigate the Mac app](README.md#navigate-the-mac-app) for shortcuts.
+
+### Interface checks
+
+- The [Swift tests](tests/gui/test_torrent_library.swift) mounted a native
+  window, selected and filtered transfers, changed sort order and checked
+  cell updates. They also changed the selection while a nested menu was
+  open and checked the targets on the next opening. Synthetic selection
+  tests run before the empty integration bridge is attached. Skipped
+  Nim dispatch warnings are expected during those isolated tests.
+- The [WebKit tests](tests/gui/test_torrent_remote_web.swift) covered
+  desktop and phone layouts, search, validation, Escape, pause and lock.
+  The native generator tests exercised custom scene commands and lifecycle.
+- The screenshot review used sample transfers and isolated windows in
+  light and dark appearances. All 1,346 full-resolution images opened in
+  WebKit across 269 views and states. The smallest main window used
+  800 × 500 points of content. System file pickers, permission prompts
+  and live media playback are outside the review.
+- The packaged bridge exchanged payloads with libtorrent 2.1.3.0 on
+  IPv4 and IPv6 loopback. Swift showed Holepunch on the introduced uTP
+  connection and Relayed only during active TCP relay traffic. The
+  installed build also passed both address families with the TCP
+  listener disabled and uTP introductions enabled.
+- The [loopback transfer test](tests/gui/loopback_priorities.py) ran
+  15 downloads in an isolated session using the installed bridge.
+  Across 95 selection changes it sustained 23.97 MiB/s under a
+  24 MiB/s limit. Each priority group received its expected share.
+  The test checked downloaded pieces on disk against generated data.
+  The measured rate applies to this local test.
+
+### Rendering comparison
+
+Each timing is in milliseconds. CPU is the median main-thread CPU time.
+P95 is the 95th percentile of elapsed time through forced layout and
+display. Each column uses 600 samples per workload and interface.
+
+| Workload | Previous CPU | New CPU | Previous p95 | New p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Switch between piece maps | 8.15 | 5.90 | 10.92 | 8.54 |
+| Update another transfer’s speed | 2.04 | 1.95 | 3.10 | 2.95 |
+| Update the request list | 2.12 | 2.03 | 2.87 | 2.92 |
+| Update one piece | 3.30 | 2.49 | 4.67 | 3.52 |
+| Update one peer | 1.46 | 1.10 | 2.16 | 1.65 |
+| Update 80 peers | 6.60 | 1.82 | 8.28 | 2.46 |
+
+The comparison used Swift 6 release builds on Apple silicon with macOS
+27.2.1 and separate 1,200 × 800 hidden windows in one process. A local
+comparison harness linked the pre-redesign and current generated views
+as separate modules. Both received the same updates from the
+[render benchmark](benchmarks/sidebar_render.swift). The order alternated
+after every update and reversed at the start of each trial. The first
+trial and the first six updates of each workload were excluded.
+Ten trials remained. The workload cycled through maps containing
+1,924, 2,904, 1,475 and 25,390 pieces. No torrent engine or network
+traffic contributed to the timings. They measure view updates only.
+System load and CPU scheduling affect absolute times.
+
+Run the current interface benchmark with
+`bash tests/gui/run_swift_tests.sh --render`. Use
+`bash tests/gui/run_swift_tests.sh` for the Swift suite and
+`bash tests/gui/run_remote_tests.sh --web` for the remote page.
+The standard benchmark times one build at a time.
+
+## December 24, 2026 — Sidebar selection
+
+The original sidebar drew a rounded background and border over the
+native selection. An isolated window with four synthetic transfers
+reproduced the double highlight. The initial fix covered a mouse click,
+six rate updates, Down Arrow, two selected rows and inactive selection
+in both appearances.
+
+The redesigned window moves transfers to a native table. AppKit draws
+one selection per row. The [Swift pixel test](tests/gui/test_torrent_library.swift)
+checks for transparent top and bottom padding in the progress cell at
+1× and 2× in both appearances.
+
+## December 24, 2026 — Download scheduling
+
+The scheduler could mistake a gap waiting for its own next batch of
+requests for a slow network. That reduced both the measured delivery rate
+and its estimate of the delay to cover. For example, an 8 MiB/s source
+with 300 ms of delay needs about 154 outstanding 16 KiB blocks just to
+cover the delay. The old queue could settle at nine. The new estimate
+uses the first reply as a lower bound, probes after a sustained burst and
+respects the peer's request ceiling and local storage and rate limits.
+
+The second problem was ownership of the final blocks. A fast peer could
+be idle while slow peers held every remaining request. The client now
+offers bounded backup requests in estimated delivery order and reuses
+freed capacity after a cancellation. A separate change reuses ranked
+piece candidates between small refills. Changes in peer availability or
+reopened work invalidate the ranking.
+
+The final change reduces the cost of telling every connected peer about
+every verified piece. A uTP peer that already has the piece can receive
+up to eight HAVE frames in one write. A peer missing the piece still gets
+the announcement immediately. In all cases the client sends ordinary
+BitTorrent frames, charges the full byte count and flushes before it
+retires interest.
+
+### Control traffic
+
+The engine test used 100 simulated uTP peers and 128 successive verified
+pieces. An in-memory stream recorded the bytes sent by the real peer
+writer. The test excluded UDP transport, encryption and socket costs.
+Each run checked all 115,200 bytes in order. With the app's one-worker
+scheduler the median of 40 measurements per case was as follows.
+
+| What the remote peers held | Upload allowance | Writes before → after | Time before → after |
+| --- | --- | ---: | ---: |
+| All pieces | Unlimited | 12,800 → 1,600 | 4.36 → 1.73 ms |
+| All pieces | 16 MiB/s | 12,800 → 1,600 | 6.95 → 1.91 ms |
+| No pieces | Unlimited | 12,800 → 12,800 | 4.42 → 4.44 ms |
+| No pieces | 16 MiB/s | 12,800 → 12,800 | 6.90 → 5.46 ms |
+
+These are stream writes. Actual network packet counts depend on uTP.
+The [pacing suite](../cps-bittorrent/tests/bittorrent/test_pacing.nim)
+also verifies a writer already waiting for work, plus a queue of 128
+requests. It took four writes at 16 MiB/s and 128 at 1 KiB/s. The writer
+limits ordinary batches to 10 ms of the tighter bandwidth allowance.
+
+### Tests with the packaged bridge
+
+These runs used generated data, isolated homes and loopback peers.
+The [Swift store test](tests/gui/loopback_download_store.swift) used the
+packaged bridge, the real session loader and the normal polling and action
+paths. It excludes window rendering. To run it again, use
+`bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/CpsTorrent.app"`.
+
+| Test | Result |
+| --- | --- |
+| 15 simultaneous downloads with 30 MiB/s at 80% | 23.989 MiB/s verified over 18 seconds after warmup. All 15 progressed through 97 switches between Peers and Pieces. The largest measured backlog was 1.83 seconds of that transfer's share. |
+| Five transfers per priority | Each Finish First transfer received 14.12–14.13% of all data, each Normal transfer 4.69–4.72% and each Background transfer 1.17%. The expected shares were 14.12%, 4.71% and 1.18%. |
+| Independent libtorrent 2.1.3.0 seed, 128 MiB at the same cap | Three runs per transport gave median rates of 23.01 MiB/s over TCP and 22.96 MiB/s over uTP, from dial to the GUI reporting completion. All six files matched byte for byte. |
+| Independent libtorrent seed, 256 MiB, no limit | Across three runs per transport per build, TCP rose from 146.02 to 155.59 MiB/s and uTP from 50.60 to 59.48 MiB/s. All twelve files matched. These short tests include the GUI polling interval and use local filesystem caches. |
+| Incoming connections disabled | IPv4 and IPv6 introductions each transferred 3 MiB over uTP. The Swift store showed Holepunch. TCP relay rows switched to Relayed only during payload exchange. |
+| External SSD, 512 MiB, two engine clients | Both builds sustained 23.98 MiB/s over the full one-second intervals after the initial burst. Both files matched byte for byte. This measures the capped transfer through the filesystem cache. |
+
+The uncapped test compared the packaged bridge installed before the
+scheduler changes with the updated bridge. The synthetic TCP trials
+below use the engine directly. The controlled measurements exclude
+internet conditions and cannot predict rates for any particular swarm.
+
+During development, 88 offline engine suites, 27 worker-pool suites,
+23 GUI suites and the Swift tests passed. After the final writer
+adjustment, all 20 targeted engine suites and eight worker-pool suites
+passed. The protocol, pacing and peer scheduling suites passed again
+under ORC. The CLI separately exercised a 2 MiB/s cap in both directions
+and averaged 1.998 MiB/s for each.
+
+### Controlled swarm comparison
+
+The [engine benchmark](../cps-bittorrent/docs/development.md#measuring-download-scheduling)
+used Nim 2.2.6 release builds with AtomicARC on an Apple M3 Max running
+macOS 27.2.1. Both builds used the same driver and runtime dependencies.
+The baseline was a snapshot of the working tree before the scheduler
+changes. The comparison preceded the uTP announcement change. Runs
+alternated build order and timed the first dial through
+completion, including hashing and storage. Each run also compared the
+saved bytes with the generator. Rates divide payload size by median
+elapsed time and exclude duplicate bytes. These controlled TCP tests
+measure scheduling under fixed service rates and delays. Public swarm
+availability, packet loss and internet routing will change the result.
+
+| Workload | Runs each | Before (s) | After (s) | Before (MiB/s) | After (MiB/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 MiB, 8 MiB/s at 300 ms | 4 | 30.63 | 3.13 | 0.52 | 5.11 |
+| 128 MiB, 8 MiB/s at 180 ms | 3 | 22.84 | 16.59 | 5.60 | 7.72 |
+| 32 MiB, 8 MiB/s at 120 ms | 4 | 4.57 | 4.28 | 7.01 | 7.47 |
+| 8 MiB, 150 ms, peer allows 32 requests | 4 | 3.06 | 2.74 | 2.61 | 2.92 |
+| 96 MiB, 120 ms, peer allows 250 requests | 4 | 4.98 | 4.20 | 19.26 | 22.84 |
+| 32 MiB, three peers at 0.5, 8 and 4 MiB/s | 4 | 4.63 | 3.05 | 6.90 | 10.48 |
+| 64 MiB, 24 peers plus a fast arrival | 4 | 3.12 | 2.74 | 20.50 | 23.33 |
+| 16 MiB, 12 slow peers plus a fast arrival | 4 | 8.12 | 1.85 | 1.97 | 8.63 |
+| 8 MiB, 32 slow peers claim all blocks first | 4 | 8.13 | 2.52 | 0.98 | 3.18 |
+| 1 MiB, first peer pauses for four seconds | 4 | 5.02 | 1.30 | 0.20 | 0.77 |
+| 8 MiB, one slow peer plus a fast arrival | 4 | 0.63 | 0.60 | 12.73 | 13.27 |
+| 32 MiB, 30 equal-rate peers | 10 | 1.65 | 1.68 | 19.38 | 19.04 |
+| 128 MiB, 30 equal-rate peers | 3 | 6.27 | 6.06 | 20.42 | 21.12 |
+| 64 MiB, 100 equal-rate peers | 10 | 2.86 | 2.90 | 22.37 | 22.10 |
+| 128 MiB, 100 equal-rate peers | 3 | 5.37 | 5.46 | 23.84 | 23.43 |
+| 64 MiB, 4 MiB pieces | 4 | 4.16 | 4.16 | 15.37 | 15.37 |
+| 64 MiB, 32 MiB/s at 2 ms | 4 | 2.00 | 2.00 | 31.95 | 31.94 |
+
+In the 12-slow-peer case, the last 10% took 0.26 seconds instead of
+6.26 seconds. Median extra payload dropped from 200 to 88 KiB. When a
+source paused for four seconds, the backup delivered all 12 missing
+blocks without extra payload. Equal-rate swarms were less favorable.
+The short 30-peer case and both 100-peer cases lost about 2% in exchange
+for the broader scheduling gains. The longer 30-peer test completed
+faster, but median extra payload grew from 1.69 to 2.80 MiB.
+
+After the final writer adjustment, three more runs each across eight
+workloads confirmed similar results. The 300 ms case took 3.13 seconds,
+the mixed-rate case reached 10.43 MiB/s and the 100-peer case reached
+22.17 MiB/s. The fast local peer reached 31.95 MiB/s.
+
+The [request benchmark](../cps-bittorrent/benchmarks/request_pipeline.nim)
+isolated CPU work in repeated four-block refills. With 32,768 equally
+available pieces of 256 KiB each, the median time per refill fell from
+330 to 7.3 microseconds across 12 runs of 256 refills each. A cold selection
+of 250 requests from 100,000 pieces took 609 and 535 microseconds respectively.
+The cached ranking has the greatest benefit when availability stays stable.
+
+## December 24, 2026 — TCP listener and introduced uTP peers
+
+These checks used separate sessions, loopback peers and simulated router
+replies. They made no changes to the router or the macOS firewall.
+
+| Check | Result |
+| --- | --- |
+| Save **Accept incoming connections** off, then on | Three cycles released and rebound the TCP port. The pending greeting closed and the running transfer kept its generation. |
+| Start the engine with the configured TCP port already occupied | Both IPv4 and IPv6 worked, with and without uTP. There was no private TCP listener or ephemeral fallback. |
+| Deliver a SYN before CONNECT | The client sent no STATE before confirmation. Retransmitting a SYN from before a rendezvous did not gain permission. |
+| Deliver CONNECT just before disabling incoming connections | The encrypted uTP handshake completed with the original grant. Another swarm on the same socket was rejected. |
+| Change Auto-NAT to UDP only | The simulated gateway removed the old grants, requested UDP alone and reported failed cleanup when applicable. |
+| Advertise a remapped UDP port while an old TCP lease still exists | The IPv4 tracker received the UDP lease. IPv6 and LAN destinations used the bound UDP port. |
+| Start and immediately quit with 15 transfers | Each family passed with uTP on and off. No TCP listener opened. The process shared one uTP socket when enabled. |
+
+The fixture CLI and libtorrent 2.1.3.0 exchanged 3 MiB per run in eight
+restricted cases covering both address families, both packet orders and
+immediate relay withdrawal on or off. Two runs with normal admission
+served as controls. An unrelated UDP port on the seed's IP received no
+response during a grant. The normal listener responded to the same probe.
+
+The Swift store also saved the change with a live TCP relay. The process
+could bind a second TCP listener to the released port while the original
+connection continued to exchange data. The introduced uTP row showed
+**Holepunch**. The TCP row changed from **Incoming** to **Relayed** during
+payload exchange and back to **Incoming** when idle, without a change of
+connection ID. Both IPv4 and IPv6 files matched the seed byte for byte.
+These checks exercise client behavior. Internet reachability depends on
+the network and firewall outside the test.
+
+The immediate-quit fixture exposed a separate session bug. A shutdown
+before the first progress poll saved traffic totals but could leave a
+fully verified file at zero pieces in the library. A regression in
+`test_torrent_bridge_shutdown` reproduced the problem. The bridge now
+saves verified totals after the disk workers finish. Four runs with 15
+complete files each and four more with a mix of complete, partial and
+empty verified sets preserved the exact piece counts, byte progress,
+remaining bytes and restart intent. Partial files included a short final
+piece. All data stayed under disposable home directories.
+
+## December 24, 2026 — storage, scheduling and peer connections
+
+These runs used isolated sessions with the native client closed. The
+public tests used temporary folders on an external SSD, a read-only DHT,
+no port mapping, no saved peers, no local discovery and no web seeds.
+Only the original public torrent's info dictionary was used, preserving
+its info hash while excluding trackers. Each run ended before completion.
+
+### Public discovery and hole punching
+
+| Torrent and discovery | DHT handshakes / attempts | Queued rendezvous | Matched CONNECT | Declines | Direct wins | Introduced handshakes | Received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ubuntu 24.04.5 server, DHT | 105 / 860 | 46 | 0 | 40 | 6 | 0 | 222.3 MiB |
+| Ubuntu 24.04.5 server, DHT and PEX | 83 / 488 | 75 | 21 | 47 | 6 | 2 | 194.3 MiB |
+| MidnightBSD 4.0 amd64 bootonly, DHT | 1 / 48 | 8 | 0 | 8 | 0 | 0 | 34.0 MiB |
+
+These are the last periodic CLI samples. Attempts include retries. The
+relay columns cover the whole transfer. A direct dial can win a race
+in which the relay declined. The first Ubuntu run also received one
+unsolicited invitation. Both public successes had PEX hints. Across
+the three runs the client tried 85 DHT introductions without a hint,
+including 31 in the PEX-enabled run. There were 78 declines and no
+matched CONNECTs in this subset. The observations show negotiated
+coordination and completed handshakes. They cannot establish whether a
+specific NAT would have blocked a direct connection.
+
+After adding live direction counts, a four-minute Ubuntu run using DHT
+and PEX recorded 67 DHT handshakes in 285 attempts. It queued 68
+introductions, received 23 matched CONNECTs and 25 declines, and
+recorded 12 direct wins. One confirmed outbound uTP introduction was
+visible. No inbound introduction was sampled. None of the 22 unhinted
+requests received CONNECT. The last sample showed 226.5 MiB received
+and 63 peers, including 46 using uTP.
+
+After tightening the uTP SYN acknowledgment check, a 150-second Ubuntu
+run ended with 48 uTP peers and 16 TCP peers. It received 120 MiB.
+There were 53 DHT handshakes in 237 attempts, 19 queued rendezvous,
+five matched CONNECTs, 10 declines, one invitation and four direct wins.
+No introduction completed. Two recent hole-punch attempts closed at
+the BitTorrent handshake. The closure history cannot establish why the
+remote sockets closed.
+
+The final three-minute Ubuntu run required matching CONNECTs even for
+PEX hints. It received 167.3 MiB at a 1 MiB/s cap. The last sample had
+41 uTP and 23 TCP peers. There were 33 DHT handshakes in 238 attempts,
+17 rendezvous requests, one matched CONNECT, seven declines, eight
+direct wins and no completed introductions. None of the eight unhinted
+requests received CONNECT. The earlier runs used the attribution rules
+in place at the time. The controlled tests below verify the final
+inbound label change independently of the public samples.
+
+On MidnightBSD the recent closure history recorded 26 TCP resets and
+three closes during the BitTorrent handshake, 12 connection timeouts
+and five refusals. The single working connection used uTP. The history
+is bounded and does not identify which device caused each reset.
+
+### Holepunch attribution on loopback
+
+The [libtorrent interoperability tests](../cps-bittorrent/tests/bittorrent/interop_holepunch.py)
+used libtorrent 2.1.3.0 and local IPv4 and IPv6 sockets. Two new cases
+reproduced the stuck **Incoming** label twice each before the fix. In one
+case the relay sent CONNECT and closed before the client processed the
+message. In the other the outgoing dial yielded to an incoming SYN but
+its disconnect was still queued. Both handshakes had succeeded.
+
+After the fixes, nine DHT cases with PEX disabled passed ten shuffled
+runs each. Each of the 90 transfers verified 1 MiB and checked the
+winning transport, source, relay credit and slot cleanup. The cases
+include a lost SYN, a delayed handoff past two seconds, relay EOF, a
+shared listener, a direct winner and a relay decline. The DHT responder
+and TCP relay ran on loopback. This isolates client behavior from public
+relay availability and router policy.
+
+The [event ordering suite](../cps-bittorrent/tests/bittorrent/test_holepunch_ordering.nim)
+also reproduced missed accounting when a valid uTP handshake and a
+CONNECT both preceded EOF but remained queued behind other work. It
+covers 105 crossed SYN orderings, 16 outgoing handshake orderings,
+eight races with an incomplete TCP fallback and one failed extension
+write followed by a new connection to the same endpoint. A hybrid test
+checks both relay arrival orders against both requested hashes before
+and after listener handoff.
+
+One additional failure involved a relay sending CONNECT and immediately
+withdrawing the extension before the consumer caught up. The
+[socket regression](../cps-bittorrent/tests/bittorrent/test_holepunch_client.nim)
+now exercises both handshake orders with EOF, withdrawal followed by EOF
+and withdrawal on a live relay. A second CONNECT sent after the withdrawal
+is ignored. Separate controls reject a stale local extension ID, a banned
+sender, private torrents and unnegotiated frames.
+
+An independent inbound peer also matched a PEX hint while the relay
+request was pending. Before the fix, a later decline left that peer
+credited as a successful introduction. The client now lets the exact
+endpoint claim its slot immediately while waiting for CONNECT. The
+same checks cover DHT requests without a PEX hint.
+
+The [Swift store test](tests/gui/loopback_peer_store.swift) used the
+generated Peers model and a release bridge in a disposable home. With
+IPv4 the same connection changed from **Incoming IPv4** to **Holepunch**
+after a three-second delay. When CONNECT arrived first, both IPv4 and
+IPv6 rows first appeared as **Holepunch**. The TCP introducer went
+from **Incoming** to **Relayed** during payload exchange and returned to
+**Incoming** while idle. Each session verified 3,145,728 direct bytes.
+The test observes the values used to draw the rows without opening
+the app or touching its saved session.
+
+In the 32 MiB IPv6 run the relay waited 23 seconds after the first
+direct payload and sent CONNECT and its BEP 10 withdrawal together.
+The same row changed from **Incoming IPv6** to **Holepunch**. The TCP
+peer sent requests for 83 seconds, verified 4,866,048 bytes and returned
+to **Incoming IPv6** when idle. The direct file matched byte for byte.
+
+The [uTP restart test](../cps-bittorrent/tests/bittorrent/test_utp_stream.nim)
+rebound the same UDP port and delivered a delayed STATE, a STATE with
+the wrong acknowledgment and finally the valid reply. Before the fix
+the first DATA frame acknowledged sequence 26 from the previous session.
+The corrected connection acknowledged sequence 527 from the current
+one and received the expected payload. The separate low-level test
+also checks that rejected replies leave the receive window and activity
+clock unchanged through a sequence number wrap. A simultaneous-open
+case across the connection ID rollover verified payload on the winner.
+
+On Apple silicon, converting epoch milliseconds directly to a 32-bit
+integer saturated the random seed. All 16 fresh test processes generated
+the same first connection ID. Converting to a wide integer before
+masking produced 16 distinct IDs in a repeat sample. A worker test
+checks the initial generator output before any process-local guard.
+
+The client used to wait through an explicit RESET during SYN and report
+a generic uTP failure. A loopback target sent a matching RESET during
+an eight-second dial. The original code exceeded the test's 1.5-second
+deadline. With the fix, the slot was free before the deadline. A silent
+target with a 120 ms timeout recorded a different reason. Neither
+failure counted as a successful introduction.
+
+### Adaptive cache and rate limits
+
+The [TCP benchmark](../cps-bittorrent/benchmarks/loopback_transfer.nim)
+compared the engine at `a105a0b` with the revised engine. Both release
+builds used Nim 2.2.6, AtomicARC, one CPS worker, two blocking workers,
+a 32 MiB shared cache limit and 256 KiB pieces. The seed and downloader
+ran in one process. Both files were on the external SSD for the paced
+runs. Each file was checked byte for byte and all cache entries, pending
+bytes and worker permits were released at shutdown.
+
+| 512 MiB at 8 MiB/s on loopback | Previous | Revised |
+| --- | ---: | ---: |
+| Elapsed time | 63.80 s | 63.80 s |
+| Median of 62 steady intervals | 7.99 MiB/s | 7.99 MiB/s |
+| Upload read cache hits | 93.75% | 93.75% |
+| Cached payload at completion | 32 MiB | 8 MiB |
+| Process peak resident memory | 76.88 MiB | 59.52 MiB |
+| Longest gap between 10 ms timer callbacks | 20.44 ms | 14.94 ms |
+| CPU time during transfer | 4.10 s | 3.70 s |
+
+Six pairs of uncapped 512 MiB transfers on local temporary storage
+had medians of 445.00 and 452.07 MiB/s. Each build ran first in three
+pairs. The ranges were 385.73–560.10 and 363.55–531.09 MiB/s. Neither
+build was consistently faster. These short runs include the operating
+system's file cache and cannot predict public swarm throughput.
+A 64 MiB control with caching disabled retained zero bytes and had zero hits.
+
+The [cache traces](../cps-bittorrent/benchmarks/cache_reuse.nim) use real
+cache lookups with synthetic data on misses. The numbers below count
+requested reads, independent of OS caching or physical disk activity.
+
+| Trace with a 16 MiB limit | Previous misses | Revised misses |
+| --- | ---: | ---: |
+| Revisited data mixed with a scan of another torrent | 146 | 15 |
+| Sequential scan | 1,153 | 1,153 |
+| Repeated 10 MiB, fresh or after another torrent's scan | 42 | 42 |
+| Eight interleaved streams after scattered reads | 8,256 | 965 |
+| Two readers in separate halves of 1 MiB pieces | 2,048 | 20 |
+| Same transfer revisiting an 8 MiB piece after a 32 MiB scan | 256 | 48 |
+
+The [priority fixture](tests/gui/loopback_priorities.py) now reads HAVE
+messages while its seed writes blocks. A blocked write used to delay
+the fixture's own verification counter. The scheduler separately bounds
+each peer's backlog using time spent waiting for download grants.
+With weights 12, 4 and 1 and a shared 2 MiB/s cap, three runs delivered
+1.976–1.991 MiB/s verified downloads and 1.997–1.999 MiB/s uploads.
+The estimated peak background queue fell from 17.53 s to at most
+2.92 s. This estimate includes requested bytes still awaiting a HAVE,
+so it also covers partial pieces, hashing, writes and socket buffers.
+The final build's eight-second sample delivered 2.005 MiB/s in verified
+downloads and 1.998 MiB/s in uploads. The three download shares were
+70.82%, 23.35% and 5.84%. The background queue peaked at 2.66 seconds.
+
+### Release checks
+
+The regression runs passed 88 single-thread engine tests under AtomicARC,
+27 multithread engine tests, 42 runtime tests, 23 GUI bridge tests, 34
+Swift checks and five remote-control checks. Focused repeats covered the
+final handoff and labeling changes under ARC, ORC and AtomicARC. The
+independent interoperability runs also passed 12 hole-punch cases, two
+HTTPS cases and 13 v2 cases.
+
+The installed app passed the bundle checks and strict code signature
+verification. Its files matched the tested release by SHA-256. A fresh
+IPv4 transfer through the installed bridge verified the Swift Peers
+model without launching the native window. The saved session matched
+its checksum at shutdown and all 15 torrent paths were present on the
+mounted SSD. This checks resume state and file locations without
+rehashing the user's data.
+
 ## December 23, 2026 — peer discovery and transport
 
 These checks used the macOS app, a separate GUI test profile and the CLI.

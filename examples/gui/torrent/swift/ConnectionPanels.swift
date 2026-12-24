@@ -16,38 +16,53 @@ struct ConnectionBar: View, Equatable {
     let store: GUIStore
     let torrent: Torrent?
     let trackers: Bool
+    var hasTrackerRows = false
 
     @StateObject private var channel = ConnectionSession()
     @LibraryState private var sheet: ConnectionSheet?
     @LibraryState private var announced = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.store === rhs.store && lhs.trackers == rhs.trackers &&
+        lhs.store === rhs.store && lhs.trackers == rhs.trackers && lhs.hasTrackerRows == rhs.hasTrackerRows &&
         lhs.torrent?.id == rhs.torrent?.id && lhs.torrent?.name == rhs.torrent?.name &&
         lhs.torrent?.state == rhs.torrent?.state && lhs.torrent?.openingSource == rhs.torrent?.openingSource &&
+        lhs.torrent?.pendingAction == rhs.torrent?.pendingAction &&
         lhs.torrent?.protocolPrivate == rhs.torrent?.protocolPrivate &&
         lhs.torrent?.pieceCount == rhs.torrent?.pieceCount &&
         lhs.torrent?.trackerCount == rhs.torrent?.trackerCount &&
         lhs.torrent?.protocolDhtEnabled == rhs.torrent?.protocolDhtEnabled
     }
 
+    var canEditConnections: Bool {
+        guard let torrent else { return false }
+        return torrent.canRevise && !torrent.openingSource
+    }
+
+    private var active: Bool {
+        guard let torrent, canEditConnections else { return false }
+        return ["downloading", "seeding", "selected", "idle"].contains(torrent.state)
+    }
+
+    var canReannounce: Bool {
+        // The saved tracker count excludes live routes learned through TEX.
+        trackers && active && (hasTrackerRows || (torrent?.trackerCount ?? 0) > 0)
+    }
+
     var body: some View {
         if let torrent {
-            let active = ["downloading", "seeding", "selected", "idle"].contains(torrent.state)
-                && !torrent.openingSource
-            HStack(spacing: 10) {
+            HStack(spacing: 16) {
                 if trackers {
                     Button("Edit Trackers…", systemImage: "square.and.pencil") {
                         sheet = ConnectionSheet(page: .trackers, torrent: torrent)
                     }
-                    .disabled(torrent.protocolPrivate || torrent.pieceCount == 0 || torrent.openingSource)
+                    .disabled(torrent.protocolPrivate || torrent.pieceCount == 0 || !canEditConnections)
                     .help(torrent.protocolPrivate ? "Private torrents use only their own trackers." :
                           "Edit the tracker tiers after metadata is verified")
                     Button("Reannounce", systemImage: "arrow.clockwise") {
                         announced = false
                         channel.request(store, "reannounce", id: torrent.id) { _ in announced = true }
                     }
-                    .disabled(!active || channel.busy || announced || torrent.trackerCount == 0)
+                    .disabled(!canReannounce || channel.busy || announced)
                     .help("Request an announce. The tracker’s minimum interval still applies.")
                     if announced {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
@@ -79,11 +94,13 @@ struct ConnectionBar: View, Equatable {
                 Button("Options…", systemImage: "slider.horizontal.3") {
                     sheet = ConnectionSheet(page: .options, torrent: torrent)
                 }
+                .disabled(!canEditConnections)
                 .help("Connection limit, seeding modes, tracker exchange and blocked peers")
             }
-            .controlSize(.small)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .buttonStyle(.borderless)
+            .font(.body)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
             .sheet(item: $sheet) { item in
                 TransferConnectionEditor(store: store, item: item)
             }
@@ -140,8 +157,9 @@ private struct TransferConnectionEditor: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.page.rawValue).font(.title2.bold())
+                    Text(item.page.rawValue).font(.title2.weight(.semibold))
                     Text(torrent.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                        .help(torrent.name)
                 }
                 Spacer()
                 if channel.busy {
@@ -153,9 +171,11 @@ private struct TransferConnectionEditor: View {
             }
             if item.page == .peer {
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("IP address and port").font(.headline)
                     TextField("IP address and port", text: $address, prompt: Text("192.0.2.1:6881"))
-                        .textFieldStyle(.roundedBorder).focused($typing)
-                    Text("Use an IPv4 address or enclose IPv6 in brackets, for example [2001:db8::1]:6881. The peer must accept incoming connections.")
+                        .textFieldStyle(.roundedBorder).fontDesign(.monospaced)
+                        .autocorrectionDisabled().focused($typing)
+                    Text("Enclose IPv6 addresses in brackets, as in [2001:db8::1]:6881. The peer must accept incoming connections.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else if loaded {
@@ -168,7 +188,8 @@ private struct TransferConnectionEditor: View {
                 case .peer: EmptyView()
                 }
             } else {
-                Color.clear.frame(height: 280)
+                // Keep the content area stable while the bridge loads the first sample.
+                Color.clear.frame(height: item.page == .options ? 360 : item.page == .history ? 340 : 288)
             }
             if !channel.error.isEmpty {
                 Label(channel.error, systemImage: "exclamationmark.triangle")
@@ -207,73 +228,101 @@ private struct TransferConnectionEditor: View {
         }
     }
 
-    @ViewBuilder private var settings: some View {
-        Form {
-            Section {
-                HStack {
-                    Text("Maximum connections")
-                    Spacer()
-                    TextField("Default", text: $options.limit)
-                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 104)
-                        .accessibilityLabel("Maximum connections")
+    private func note(_ text: String) -> some View {
+        Text(text).font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var modes: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Toggle("Use BitTorrent settings", isOn: $options.useDefaults)
+            if options.useDefaults {
+                note(options.defaultsSummary).padding(.leading, 20)
+                if options.privateTorrent {
+                    note("Private torrents cannot exchange trackers.").padding(.leading, 20)
                 }
-                Text("Leave blank or enter 0 for the global limit. Active torrents share the available connections.")
-                    .foregroundStyle(.secondary).font(.callout)
-            }
-            Section {
-                Toggle("Use BitTorrent settings", isOn: $options.useDefaults)
-                if options.useDefaults {
-                    Text(options.defaultsSummary)
-                        .foregroundStyle(.secondary).font(.callout)
-                    if options.privateTorrent {
-                        Text("Private torrents cannot exchange trackers.")
-                            .foregroundStyle(.secondary).font(.callout)
+            } else {
+                VStack(alignment: .leading, spacing: 9) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle("Initial seeding", isOn: $options.superSeeding)
+                        note("After verification, offer one piece per peer until another peer has a copy. A single downloader may stall.")
+                            .padding(.leading, 20)
                     }
-                } else {
-                    Toggle("Initial seeding", isOn: $options.superSeeding)
-                    Text("After verification, offer one piece per peer until another peer has a copy. A single downloader may stall.")
-                        .foregroundStyle(.secondary).font(.callout)
-                    Toggle("Share mode", isOn: $options.shareMode)
-                    if options.shareMode {
+                    VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text("Target upload ratio")
+                            Toggle("Share mode", isOn: $options.shareMode)
                             Spacer()
-                            TextField("3", text: $options.target)
-                                .labelsHidden().multilineTextAlignment(.trailing).frame(width: 80)
-                                .accessibilityLabel("Target upload ratio")
+                            if options.shareMode {
+                                Text("Target upload ratio").font(.callout)
+                                TextField("3", text: $options.target)
+                                    .multilineTextAlignment(.trailing).monospacedDigit()
+                                    .frame(width: 72)
+                                    .accessibilityLabel("Target upload ratio")
+                            }
                         }
-                        Text("Download one in-demand piece at a time to share it. The download may remain incomplete. Choose a ratio from 2 to 10,000.")
-                            .foregroundStyle(.secondary).font(.callout)
-                    }
-                    Toggle("Exchange trackers with peers", isOn: $options.trackerExchange)
-                        .disabled(options.privateTorrent)
-                    Text(options.privateTorrent ? "Private torrents cannot exchange trackers." :
-                        "Only verified public transfers without a proxy can exchange trackers. Custom tracker lists exclude suggestions.")
-                        .foregroundStyle(.secondary).font(.callout)
-                }
-                if options.running {
-                    Text("Changing a mode reconnects this transfer.").font(.callout)
-                }
-            }
-            Section("Banned IP addresses") {
-                if options.bans.isEmpty {
-                    Text("No addresses banned for this torrent.").foregroundStyle(.secondary)
-                } else {
-                    ForEach(options.bans, id: \.self) { ip in
-                        HStack {
-                            Text(ip).fontDesign(.monospaced).textSelection(.enabled)
-                            Spacer()
-                            Button("Unban") {
-                                channel.request(store, "unban", id: torrent.id, data: ["address": ip]) { _ in
-                                    options.bans.removeAll { $0 == ip }
-                                }
-                            }.controlSize(.small)
+                        if options.shareMode {
+                            note("Share one in-demand piece at a time. The download may remain incomplete. Choose a ratio from 2 to 10,000.")
+                                .padding(.leading, 20)
                         }
                     }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Toggle("Exchange trackers with peers", isOn: $options.trackerExchange)
+                            .disabled(options.privateTorrent)
+                        note(options.privateTorrent ? "Private torrents cannot exchange trackers." :
+                            "Requires a verified public torrent without a proxy. Custom tracker lists exclude suggestions.")
+                            .padding(.leading, 20)
+                    }
                 }
+                .padding(.leading, 20)
+            }
+            if options.running {
+                Text("Changing a mode reconnects this transfer.").font(.callout)
             }
         }
-        .formStyle(.grouped).frame(height: 360).disabled(channel.busy)
+        .toggleStyle(.checkbox)
+    }
+
+    @ViewBuilder private var settings: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("Maximum connections")
+                        Spacer()
+                        TextField("Default", text: $options.limit)
+                            .multilineTextAlignment(.trailing).monospacedDigit()
+                            .frame(width: 104)
+                            .accessibilityLabel("Maximum connections")
+                    }
+                    note("Leave blank or enter 0 to share the app’s connection limit with other transfers.")
+                }
+                Divider()
+                modes
+                Divider()
+                Text("Banned IP Addresses").font(.headline)
+                if options.bans.isEmpty {
+                    note("No addresses banned for this torrent.")
+                } else {
+                    LazyVStack(spacing: 6) {
+                        ForEach(options.bans, id: \.self) { ip in
+                            HStack {
+                                Text(ip).fontDesign(.monospaced).textSelection(.enabled)
+                                Spacer()
+                                Button("Unban") {
+                                    channel.request(store, "unban", id: torrent.id, data: ["address": ip]) { _ in
+                                        options.bans.removeAll { $0 == ip }
+                                    }
+                                }
+                                .accessibilityLabel("Unban \(ip)")
+                                .help("Allow this address to reconnect to this torrent")
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4).padding(.horizontal, 4)
+        }
+        .frame(height: 360).disabled(channel.busy)
         if let issue = options.issue {
             Label(issue, systemImage: "exclamationmark.triangle")
                 .foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -286,8 +335,10 @@ private struct TransferConnectionEditor: View {
         TextEditor(text: $editor)
             .font(.system(.body, design: .monospaced))
             .autocorrectionDisabled().frame(height: 244)
-            .padding(8).background(.background, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
+            .accessibilityLabel("Tracker tiers")
+            .accessibilityHint("Enter one tracker per line with a blank line between tiers.")
+            .padding(8).background(.background, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(.separator))
             .disabled(!options.editable || channel.busy)
         if restoringOriginal && options.overrideTrackers {
             Text("Saving will restore the original list and remove the override.")

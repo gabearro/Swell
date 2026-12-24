@@ -2,25 +2,34 @@
 ## takes a subscription to the app's DHT. Closing the search sheet retires
 ## its polling, not the subscription. All state below belongs to the single
 ## network executor except for the lock-protected private routing keys.
-import std/[json, sets, strutils]
+import std/[json, monotimes, sets, times]
 import cps/[runtime, eventloop, transform]
-import cps/private/spinlock
+import cps/concurrency/channels
 import cps/mt/mtruntime
-import cps/bittorrent/[client, metainfo, utils]
+import cps/bittorrent/[client, metainfo, ratelimit, utils]
 import ./dht_catalog
 import ./dht_resolver
+import ./dht_exclusions
+export dht_exclusions
+
+const
+  # A full BEP 51 batch can be retained as 320 bytes of raw keys. Each
+  # resolver holds at most one more key outside the FIFO.
+  IndexQueueCapacity = 16
+  IndexWorkerLimit = 2
 
 type
   IndexHash = array[20, byte]
-  DhtExclusions* = ref object
-    lock: SpinLock
-    keys: HashSet[IndexHash]
   IndexRun = ref object
     stop: CpsVoidFuture
-    pending: int
+    admitted: HashSet[IndexHash]  # Queued and resolving, across overlapping samples.
+    resolving: int
     when declared(DhtSampleLease):
       lease: DhtSampleLease
+      queue: AsyncChannel[IndexHash]
+      retryAfter: MonoTime
       cfg: ClientConfig
+      bandwidth: BandwidthLimiter
   DhtIndex* = ref object
     path: string
     exclusions: DhtExclusions
@@ -33,32 +42,9 @@ type
     current: IndexRun
     barrier: CpsVoidFuture
 
-proc newDhtExclusions*(): DhtExclusions =
-  ## Shared by the library, metadata readers and every index generation.
-  ## A pause, removal or profile change doesn't make a known hash public.
-  new(result)
-  result.lock.initSpinLock()
-
-proc routingKey(hash: string): IndexHash =
-  if hash.len notin [40, 64] or not hash.allCharsInSet(HexDigits): return
-  for i, b in hexToBytes(hash[0..<40]): result[i] = b
-
-proc excludePrivate*(excluded: DhtExclusions, hash, hashV1, hashV2: string) =
-  if excluded == nil: return
-  # Include both sides of a hybrid. DHT routing uses just the first 20
-  # bytes of a v2 identity, even when a session has the full 32 bytes.
-  let aliases = [routingKey(hash), routingKey(hashV1), routingKey(hashV2)]
-  withSpinLock(excluded.lock):
-    for key in aliases:
-      if key != default(IndexHash): excluded.keys.incl(key)
-
-proc excludes*(excluded: DhtExclusions, key: IndexHash): bool =
-  if excluded == nil: return false
-  withSpinLock(excluded.lock): result = key in excluded.keys
-
 proc excludes(excluded: DhtExclusions, entry: DhtEntry): bool =
-  excluded.excludes(routingKey(entry.infoHash)) or
-    (entry.v2Hash.len > 0 and excluded.excludes(routingKey(entry.v2Hash)))
+  excluded.excludes(entry.infoHash) or
+    (entry.v2Hash.len > 0 and excluded.excludes(entry.v2Hash))
 
 proc newDhtIndex*(path: string, enabled = false, exclusions: DhtExclusions = nil): DhtIndex =
   result = DhtIndex(path: path, enabled: enabled, count: -1, generation: 1, exclusions: exclusions)
@@ -123,12 +109,15 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
     for file in info.files:
       result.size += file.length
 
+  proc retryDelay(run: IndexRun): int =
+    max(0, (run.retryAfter - getMonoTime()).inMilliseconds.int)
+
   proc resolveOne(index: DhtIndex, run: IndexRun, target: IndexHash): CpsVoidFuture {.cps.} =
+    inc run.resolving
     try:
-      # Check again at admission: earlier probes in the batch can take
-      # seconds, and a private alias can become known during that time.
+      # A private alias can become known after a sample has been queued.
       if not index.exclusions.excludes(target):
-        let meta = await resolveDhtMetadata(target, run.cfg, run.stop)
+        let meta = await resolveDhtMetadata(target, run.cfg, run.stop, bandwidth = run.bandwidth)
         if not run.stop.finished and meta != nil:
           let entry = describe(meta.info, target)
           if entry.infoHash.len != 0 and not index.exclusions.excludes(entry):
@@ -141,51 +130,82 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
       # An invalid name or incomplete public description is not searchable.
       discard
     except CatchableError:
-      index.problem = "Couldn’t save the DHT index. Check available disk space."
+      if not run.stop.finished:
+        index.problem = "Couldn’t save the DHT index. Check available disk space."
+        run.retryAfter = getMonoTime() + initDuration(seconds = 30)
     finally:
-      dec run.pending
+      dec run.resolving
+      run.admitted.excl(target)
+
+  proc resolveQueue(index: DhtIndex, run: IndexRun): CpsVoidFuture {.cps.} =
+    # Each worker takes the next key as soon as its own probe finishes.
+    # A peer withholding metadata cannot occupy both slots.
+    while not run.stop.finished and run.lease.active:
+      var target: IndexHash
+      try:
+        target = await run.queue.recv()
+      except ChannelClosed:
+        break
+      # A sibling write may extend the backoff while this worker sleeps.
+      while not run.stop.finished and run.lease.active:
+        let delay = run.retryDelay()
+        if delay == 0: break
+        await sleepOrSignal(delay, run.stop)
+      if run.stop.finished or not run.lease.active: break
+      await index.resolveOne(run, target)
+
+  proc enqueue(run: IndexRun, missing: seq[IndexHash]) =
+    for key in missing:
+      if run.stop.finished: break
+      if key in run.admitted: continue
+      # A handoff can run the resolver inline, including its final release.
+      run.admitted.incl(key)
+      if not run.queue.trySend(key):
+        run.admitted.excl(key)
+        break
 
   proc collect(index: DhtIndex, run: IndexRun, previous: CpsVoidFuture): CpsVoidFuture {.cps.} =
     if previous != nil: await waitAll(previous)
     if run.stop.finished: return
+    var workers: seq[CpsVoidFuture]
     try:
       run.lease = run.cfg.sharedDht.openDhtSampleLease()
+      # The producer and workers share one DHT lease and bandwidth budget.
+      # Only hashes wait in the queue, never metadata or open peer sockets.
+      for i in 0 ..< min(IndexWorkerLimit, run.cfg.maxPeers):
+        workers.add(index.resolveQueue(run))
       while not run.stop.finished and run.lease.active:
-        let sample = await run.lease.sampleInfohashBatch()
-        if run.stop.finished: break
-        if sample.len == 0:
-          # The service enforces contact cooldowns and a ten-second global
-          # interval. Check readiness more often during initial bootstrap.
-          await sleepOrSignal(2500, run.stop)
-          continue
-        index.sampled += sample.len
-        let missing = await unknownKeys(index.path, sample, index.exclusions)
-        run.pending = missing.len
-        var pos = 0
-        while pos < missing.len and not run.stop.finished:
-          # Bound both work and retained metadata. Two concurrent lookups
-          # share the existing service and use at most four peer slots total.
-          var requests: seq[CpsVoidFuture]
-          let width = if run.cfg.maxPeers < 2: 1 else: 2
-          while pos < missing.len and requests.len < width:
-            requests.add(index.resolveOne(run, missing[pos]))
-            inc pos
-          await waitAll(requests)
-          if index.problem.len != 0:
-            await sleepOrSignal(30_000, run.stop)
-        await sleepOrSignal(1000, run.stop)
+        let room = IndexQueueCapacity - run.queue.len
+        if room > 0 and run.retryDelay() == 0:
+          # Ask only for hashes that can be admitted. The service enforces
+          # endpoint cooldowns and pacing independently of this local poll.
+          let sample = await run.lease.sampleInfohashBatch(room)
+          if run.stop.finished or not run.lease.active: break
+          if sample.len > 0:
+            index.sampled += sample.len
+            let missing = await unknownKeys(index.path, sample, index.exclusions)
+            if run.stop.finished or not run.lease.active: break
+            run.enqueue(missing)
+        await sleepOrSignal(max(2500, run.retryDelay()), run.stop)
       if not run.stop.finished: index.problem = "DHT is unavailable. Pause and resume indexing to retry."
     except CatchableError:
       if not run.stop.finished: index.problem = "Couldn’t update the index. Pause and resume indexing to retry."
     finally:
+      # Close parked receives and stop in-flight probes before retiring the
+      # generation. Pause, clear and route changes also wait for disk writes.
+      if not run.stop.finished: run.stop.complete()
+      run.queue.close()
+      await waitAll(workers)
       if run.lease != nil: await waitAll(run.lease.close())
       if index.current == run: index.current = nil
 
-  proc startIndex*(index: DhtIndex, cfg: ClientConfig) =
+  proc startIndex*(index: DhtIndex, cfg: ClientConfig, bandwidth: BandwidthLimiter = nil) =
     let previous = index.stopIndex()
-    if not index.enabled or index.unavailable.len > 0 or not cfg.enableDht or cfg.sharedDht == nil: return
+    if not index.enabled or index.unavailable.len > 0 or not cfg.enableDht or cfg.sharedDht == nil or
+        cfg.route.isProxied or cfg.maxPeers <= 0: return
     index.problem = ""
-    let run = IndexRun(stop: newCpsVoidFuture(), cfg: cfg)
+    let run = IndexRun(stop: newCpsVoidFuture(), cfg: cfg, bandwidth: bandwidth,
+                       queue: newAsyncChannel[IndexHash](IndexQueueCapacity))
     run.stop.ensureShared()
     run.cfg.maxPeers = min(2, cfg.maxPeers)
     index.current = run
@@ -203,24 +223,38 @@ proc queryCatalog(path, query: string): CpsFuture[CatalogRows] =
 proc indexStatus*(index: DhtIndex): JsonNode =
   # Invalidate a cached search page if the library just learned a private
   # identity. The catalog itself never stores the exclusion list.
-  withSpinLock(index.exclusions.lock):
-    if index.exclusionCount != index.exclusions.keys.len:
-      index.exclusionCount = index.exclusions.keys.len
-      inc index.generation
+  let count = index.exclusions.len
+  if index.exclusionCount != count:
+    index.exclusionCount = count
+    inc index.generation
   let run = index.current
-  var nodes, pending = 0
+  var nodes, pending, resolving = 0
   var message = index.problem
+  result = newJObject()
   if run != nil:
-    pending = run.pending
+    pending = run.admitted.len
+    resolving = run.resolving
     when declared(DhtSampleLease):
       let health = run.cfg.sharedDht.dhtHealth()
       nodes = health.nodes4 + health.nodes6
+      result["nodes4"] = %health.nodes4
+      result["nodes6"] = %health.nodes6
+      when compiles(health.recentContacts) and compiles(health.sampleReplies) and compiles(health.sampleFailures):
+        result["recentContacts"] = %health.recentContacts
+        result["sampleReplies"] = %health.sampleReplies
+        result["sampleFailures"] = %health.sampleFailures
       if nodes == 0 and health.bootstrapFailures > 0 and message.len == 0:
         message = "Waiting for reachable DHT nodes. Bootstrap will retry."
-  result = %*{"enabled": index.enabled, "running": run != nil,
-              "unavailable": index.unavailable, "message": message,
-              "nodes": nodes, "pending": pending, "sampled": index.sampled,
-              "revision": $index.generation, "count": max(0, index.count)}
+  result["enabled"] = %index.enabled
+  result["running"] = %(run != nil)
+  result["unavailable"] = %index.unavailable
+  result["message"] = %message
+  result["nodes"] = %nodes
+  result["pending"] = %pending
+  result["resolving"] = %resolving
+  result["sampled"] = %index.sampled
+  result["revision"] = %($index.generation)
+  result["count"] = %max(0, index.count)
 
 proc searchIndex*(index: DhtIndex, query, revision: string): CpsFuture[JsonNode] {.cps.} =
   ## Don't repeat a lookup when just the progress counters have changed.

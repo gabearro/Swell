@@ -1,10 +1,19 @@
 ## Shared CLI and inspector categories for the transfer's bounded history.
 ## Do not expose socket messages, peer endpoints or URLs in the summary.
 import std/[sets, strutils]
-import cps/bittorrent/client
+import cps/bittorrent/[client, peer]
 
 type DhtFailures* = object
   resets*, timeouts*, refusals*, endpoints*: int
+
+proc livePeerSource*(p: PeerConn): PeerSource {.inline.} =
+  ## The connection's confirmed introduction takes precedence over its
+  ## discovery source. A pending attempt is not proof of a successful route.
+  when compiles(p.pendingIntroductions):
+    if p.transport == ptUtp and p.introducedBy.len > 0: return srcHolepunch
+    if p.source == srcHolepunch:
+      return if p.inbound: srcIncoming else: srcUnknown
+  p.source
 
 proc peerClosureKind*(reason: string): string =
   let detail = reason.toLowerAscii

@@ -7,7 +7,7 @@ import cps/io/[streams, timeouts]
 import cps/bittorrent/peer_protocol
 import cps/bittorrent/sha1 as sha1mod
 import ./v2_fixture
-when declared(newTransferLimiter):
+when declared(newTransferLimiter) or declared(DhtFeatures) or supportsIncomingControl:
   import std/importutils
 
 when declared(DhtPeerDials):
@@ -20,6 +20,55 @@ when declared(DhtPeerDials):
     doAssert "DHT handshakes=1 attempts=3" in stats and "192.0.2.1" notin stats
     doAssert "DHT/TCP/BitTorrent handshake/reset=1" in stats and "DHT/TCP/Connecting/timeout=1" in stats
     echo "PASS: peer summary separates stages without including addresses or raw errors"
+
+when declared(HolepunchExchange) and compiles(default(PeerConn).pendingIntroductions):
+  block liveRoutes:
+    let remote = PeerConn(inbound: true, transport: ptUtp, source: srcIncoming,
+      extensions: newExtensionRegistry())
+    var counts: PeerSummarySnapshot
+    remote.extensions.decodeExtHandshake("d1:md12:ut_holepunchi7eee")
+    counts.countRoute(remote)
+    remote.source = srcHolepunch
+    counts.countRoute(remote)
+    doAssert counts.punchedInbound == 0
+    remote.source = srcIncoming
+    remote.introducedBy = "192.0.2.1:8000"
+    counts.countRoute(remote)
+    remote.inbound = false
+    counts.countRoute(remote)
+    remote.transport = ptTcp
+    counts.countRoute(remote)
+    let stats = holepunchSummary(counts)
+    doAssert "activeInbound=1 activeOutbound=1" in stats and "192.0.2.1" notin stats
+    echo "PASS: active route counts require a confirmed uTP introduction and preserve direction"
+
+proc checkTrackerSnapshot() =
+  const secret = "https://alice:pw@tracker.invalid:444/abcdef/announce?key=private-value"
+  let info = TorrentInfo(name: "demo", totalLength: 4, pieceLength: 4, isPrivate: true,
+    pieces: repeat('x', 20), files: @[FileEntry(path: "demo", length: 4)])
+  let tc = newTorrentClient(TorrentMetainfo(info: info, announce: secret, announceList:
+    @[@["udp://tracker.invalid:6970?token=private-value", "udp://tracker.invalid:6969"]]))
+  tc.state = csDownloading
+  tc.trackerRuntime[secret] = TrackerRuntime(status: "error", errorText: "Timed out: " & secret &
+    "\r\n192.0.2.7")
+  when compiles(tc.config.disableTrackerUrlData):
+    tc.config.disableTrackerUrlData = true
+    tc.trackerRuntime[secret].externalIp = "192.0.2.7"
+  let rows = cloneTrackerSnapshotSeqIsolated(snapshotTrackers(tc))
+  doAssert rows.len == 3 and rows[0].origin == "https://tracker.invalid:444"
+  doAssert rows[0].errorText == "Announce failed · Timed out"
+  when compiles(tc.config.disableTrackerUrlData): doAssert rows[1].status == "disabled"
+  doAssert rows[2].status == "standby" and rows[2].seeders == -1
+  for row in rows:
+    for unsafe in ["alice", "pw@", "abcdef", "private-value", "192.0.2.7", "\r", "\n"]:
+      doAssert unsafe notin trackerLine(row)
+  when compiles(tc.trackerRuntime[secret].scrapeError):
+    tc.trackerRuntime[secret].errorText = ""
+    tc.trackerRuntime[secret].scrapeError = secret
+    doAssert snapshotTrackers(tc)[0].errorText == "Scrape failed"
+  tc.stop()
+  for row in snapshotTrackers(tc): doAssert row.status == "disabled"
+  echo "PASS: CLI redacts tracker credentials, response text and observed addresses before logging"
 
 proc writeFixture(root, name: string): string =
   result = root / (name & ".torrent")
@@ -93,6 +142,55 @@ proc checkLimits(cached, cold: TorrentClient) =
 const cliProfiles = declared(newDiskResources) and declared(PeerIpFilter) and declared(replaceTrackers)
 
 when cliProfiles:
+  proc checkPrivateSources() =
+    # Construct only. Never announce to a tracker or start a DHT lookup.
+    const tracker = "http://127.0.0.1:8000/announce"
+    let topic = "magnet:?xt=urn:btih:" & repeat("c7", 20)
+    let original = topic & "&tr=" & encodeUrl(tracker) & "&x.pe=127.0.0.1:8999"
+    let v2 = repeat("d7", 32)
+    let session = %*{"torrents": [
+      {"magnetUri": original, "private": true,
+       "connections": {"overrideTrackers": true, "tiers": [["http://127.0.0.1:8888/announce"]]}},
+      {"private": true, "hashV2": v2, "paused": true}]}
+    doAssert rememberPrivateSources(session, original)
+    doAssert not rememberPrivateSources(session, topic)
+    let entries = sessionTransfers(session)
+    doAssert entries.len == 1
+    let cmd = cloneBridgeCommandIsolated(entries[0])
+    let source = prepareSource(cmd)
+    doAssert source.meta == nil and cmd.originalPrivateMagnet and cmd.privateSource(source)
+    let disabled = (gDhtEnabled, gPexEnabled, gLsdEnabled, gWebSeedEnabled)
+    let route = gRoute
+    defer:
+      (gDhtEnabled, gPexEnabled, gLsdEnabled, gWebSeedEnabled) = disabled
+      gRoute = route
+    (gDhtEnabled, gPexEnabled, gLsdEnabled, gWebSeedEnabled) = (true, true, true, true)
+    let cfg = buildConfig(cmd, privateTorrent = true)
+    let tc = cmd.discoveryClient(source, cfg)
+    doAssert tc.isPrivate and tc.metainfo.info.isPrivate
+    doAssert not cfg.enableTrackerExchange and not cfg.overrideTrackers
+    doAssert cfg.peerCacheDir.len == 0 and cfg.sharedDht == nil and gDht == nil
+    doAssert not cfg.enableDht and not cfg.enablePex and not cfg.enableLsd
+    doAssert not cfg.enableHolepunch and not cfg.enableWebSeed
+    when compiles(cfg.disableMagnetPeers): doAssert cfg.disableMagnetPeers
+    doAssert tc.trackerTiers() == @[@[tracker]]
+    tc.stop()
+    let altered = transferCommand(topic & "&tr=http://127.0.0.1:8777/announce")
+    doAssertRaises(ValueError): discard altered.privateSource(prepareSource(altered))
+    when declared(MagnetLink):
+      let alias = transferCommand("magnet:?xt=urn:btih:" & repeat("e7", 20) & "&xt=urn:btmh:1220" & v2)
+      doAssertRaises(ValueError): discard alias.privateSource(prepareSource(alias))
+    var noTracker = cmd
+    noTracker.text = topic
+    doAssertRaises(ValueError): discard noTracker.privateSource(prepareSource(noTracker))
+    gRoute = NetworkRoute(proxyKind: pkSocks5, proxyHost: "127.0.0.1", proxyPort: 1080)
+    doAssert cmd.privateSource(source)
+    var udpOnly = cmd
+    udpOnly.text = topic & "&tr=" & encodeUrl("udp://127.0.0.1:8080/announce")
+    doAssertRaises(ValueError): discard udpOnly.privateSource(prepareSource(udpOnly))
+    doAssert gSharedListener == nil and gDht == nil
+    echo "PASS: CLI private cache misses use original trackers and reject alternate magnet sources"
+
   proc checkNetworkSettings(root: string) =
     # Configure the real client without starting it or contacting any tracker.
     let deny = root / "deny.txt"
@@ -114,14 +212,14 @@ when cliProfiles:
     let original = $session
     configureTransport(nil, @[])
     doAssert gNetwork.profile == defaultConnectionProfile()
-    let options = configureTransport(session, @["--upload-policy", "fastest",
+    let options = configureTransport(session, @["--upload-policy", "fastest", "--upload-slots", "13",
       "--no-persist-peers", "--disk-cache-mib", "0", "--disk-pending-mib", "17", "--verify-workers", "8",
       "--write-workers", "4", "--connection-limit", "9", "--super-seed",
       "--share-mode", "--share-target", "2", "--tracker-exchange", "--ban",
       "192.0.2.1", "--ban", "192.0.2.1", "--tracker", first, "--tracker", second])
     doAssert $session == original and not gNetwork.profile.persistPeers
     doAssert gNetwork.profile.uploadPolicy == 2 and gNetwork.profile.diskCacheMiB == 0
-    doAssert gNetwork.profile.diskPendingMiB == 17
+    doAssert gNetwork.profile.diskPendingMiB == 17 and gNetwork.profile.uploadSlots == 13
     doAssert gNetwork.profile.verifyWorkers == 8 and gNetwork.profile.writeWorkers == 4
     doAssert options.policy.shareMode and options.policy.shareTarget == 2
     doAssert options.policy.connectionLimit == 9 and options.policy.superSeeding
@@ -156,6 +254,7 @@ when cliProfiles:
     entries[0].connections.bans[0] = ""
     entries[0].connections.tiers[0][0] = ""
     let cfg = buildConfig(cmd)
+    when compiles(cfg.allowLocalMagnetPeers): doAssert not cfg.allowLocalMagnetPeers
     doAssert cfg.peerFilter.blocks("192.0.2.1") and not cfg.peerFilter.blocks("127.0.0.1")
     doAssert cfg.peerLocations.lookup("203.0.113.5").provider == "Example"
     doAssert cfg.bannedPeerIps() == @["192.0.2.2"]
@@ -189,11 +288,54 @@ proc checkDhtOptions() =
     doAssert a.enableDht and a.sharedDht != nil and a.sharedDht == b.sharedDht
     when cliProfiles:
       doAssert a.dhtReadOnly and a.sharedDht.dhtHealth().readOnly
+    when declared(DhtFeatures):
+      privateAccess(DhtService)
+      doAssert a.dhtFeatures == DhtFeatures(disableScrape: true, disableItems: true,
+        disableSampleReplies: true)
+      doAssert a.sharedDht.features == a.dhtFeatures
+      echo "PASS: the shared DHT service inherits disabled extensions"
     doAssert buildConfig(cmd, privateTorrent = true).sharedDht == nil
     echo "PASS: only eligible CLI configurations receive the shared DHT service"
   gDhtEnabled = false
   when declared(newDhtService):
     doAssert buildConfig(cmd).sharedDht == nil
+
+when declared(DhtFeatures):
+  proc checkProtocolSettings() =
+    # Resolve the same settings a live launch sees without starting discovery.
+    let uri = "magnet:?xt=urn:btih:" & repeat("cd", 20)
+    let session = %*{
+      "settings": {"superSeedingDefault": true, "shareTargetDefault": "7",
+        "encryptionMode": "REQUIRE_ENCRYPTED",
+        "trackerExchangeDefault": true, "blockRacingEnabled": false,
+        "optimisticVerificationEnabled": false, "magnetPeersEnabled": false,
+        "httpSeedsEnabled": false, "urlSeedsEnabled": false,
+        "trackerIpHintsEnabled": false, "trackerUrlDataEnabled": false,
+        "dhtScrapeEnabled": false, "dhtItemsEnabled": false, "dhtSampleRepliesEnabled": false,
+        "network": {"dhtReadOnly": true}},
+      "torrents": [{"magnetUri": uri}, {"magnetUri": uri,
+        "policy": {"customProtocols": true, "shareMode": true, "shareTarget": 4}}]}
+    writeFile(sessionFile.expandTilde, $session)
+    let loaded = loadSettings()
+    let cli = configureTransport(loaded, @["--share-mode", "--share-target", "13"])
+    var single = transferCommand(uri)
+    single.policy = cli.policy
+    let cfg = buildConfig(single)
+    doAssert cfg.superSeeding and cfg.shareMode and cfg.shareModeTarget == 13
+    doAssert cfg.encryptionMode == emRequireEncrypted
+    doAssert cfg.enableTrackerExchange and not buildConfig(single, true).enableTrackerExchange
+    doAssert not cfg.enableRacing and not cfg.enableOptimisticVerification
+    doAssert cfg.disableMagnetPeers and cfg.disableHttpSeeds and cfg.disableUrlSeeds
+    doAssert cfg.disableTrackerIpHints and cfg.disableTrackerUrlData
+    let restored = sessionTransfers(loaded)
+    doAssert restored.len == 2
+    let inherited = buildConfig(restored[0])
+    let custom = buildConfig(restored[1])
+    doAssert inherited.superSeeding and not inherited.shareMode and inherited.shareModeTarget == 7
+    doAssert inherited.enableTrackerExchange and not custom.enableTrackerExchange
+    doAssert not custom.superSeeding and custom.shareMode and custom.shareModeTarget == 4
+    doAssert readFile(sessionFile.expandTilde) == $session
+    echo "PASS: GUI protocol switches, one-run overrides and custom per-transfer modes"
 
 proc originalEntries(root: string): seq[BridgeCommand] =
   let dir = root / "originals"
@@ -249,6 +391,136 @@ proc waitEvent(id: int, kind: UiEventKind): CpsFuture[UiEvent] {.cps.} =
     for event in gEventQueue.drainAll():
       if event.torrentId == id and event.kind == kind: return event
     await cpsSleep(5)
+
+when supportsIncomingControl and declared(NetworkRoute):
+  proc availablePeerPort(host: string): uint16 =
+    # TCP's ephemeral allocator doesn't know which ports UDP is using.
+    for attempt in 0 ..< 8:
+      let tcp = tcpListen(host, 0)
+      let udp = newUdpSocket()
+      try:
+        udp.bindAddr(host, tcp.localPort())
+        return tcp.localPort().uint16
+      except AsyncIoError:
+        discard
+      finally:
+        udp.close()
+        tcp.close()
+    raise newException(AsyncIoError, "No free TCP/UDP loopback port")
+
+  proc checkColdClient(tc: TorrentClient, port: uint16, incoming, utp: bool) =
+    privateAccess(TorrentClient)
+    doAssert tc.config.disableIncomingPeers == not incoming
+    doAssert tc.config.enableUtp == utp
+    doAssert tc.config.listenPort == (if incoming or utp: port else: 0'u16)
+    when compiles(tc.config.allowLocalMagnetPeers):
+      doAssert tc.config.allowLocalMagnetPeers == defined(torrentHolepunchFixture)
+    # Inspect the engine's live sockets too. A nil shared listener alone
+    # would not catch it binding an independent ephemeral TCP port.
+    doAssert tc.config.sharedListener == gSharedListener and tc.listener == gSharedListener
+    doAssert tc.config.sharedUtpMgr == gSharedUtpMgr and tc.utpMgr == gSharedUtpMgr
+
+  proc checkUtpIntake(tc: TorrentClient, incoming: bool): CpsVoidFuture {.cps.} =
+    let remote = newUtpManager(0, route = gRoute)
+    remote.start()
+    try:
+      if incoming:
+        let accepted = await utpConnect(remote, "127.0.0.1", tc.utpMgr.port, timeoutMs = 1500)
+        await accepted.AsyncStream.write(encodeHandshake(tc.metainfo.info.infoHash,
+          default(array[20, byte]), supportExtensions = false))
+        let reply = await readExactRaw(accepted.AsyncStream, HandshakeLength)
+        doAssert decodeHandshake(reply).peerId == tc.peerId
+        accepted.close()
+      else:
+        # A uTP socket is still available for introductions, but an
+        # unsolicited SYN must not even receive a STATE in response.
+        var timedOut = false
+        try:
+          let unwanted = await utpConnect(remote, "127.0.0.1", tc.utpMgr.port, timeoutMs = 200)
+          unwanted.close()
+        except AsyncIoError as e:
+          timedOut = "timed out" in e.msg
+        doAssert timedOut and gIncoming.pendingCount == 0 and tc.utpMgr.connectionCount == 0
+    finally:
+      remote.close()
+
+  proc coldListeners(root: string, incoming, utp: bool): CpsVoidFuture {.cps.} =
+    const host = "127.0.0.1"
+    doAssert gIncoming == nil and gSharedListener == nil and gSharedUtpMgr == nil
+    let port = availablePeerPort(host)
+    let settings = %*{"settings": {"incomingPeersEnabled": incoming, "utpEnabled": utp,
+      "listenPort": $port, "portMappingEnabled": false, "dhtEnabled": false,
+      "lsdEnabled": false, "pexEnabled": false, "holepunchEnabled": false}}
+    writeFile(sessionFile.expandTilde, $settings)
+    configureTransport(loadSettings(), @["--bind-address", host])
+    doAssert gRoute.isBound and not gPortMappingEnabled
+    gClosingNetwork = false
+    for id in 81 .. 82:
+      let name = "cold-" & $incoming & "-" & $utp & "-" & $id
+      let cmd = BridgeCommand(kind: cmdAddTorrentFile, intParam: id, text: writeFixture(root, name))
+      activateTransfer(cmd, prepareSource(cmd))
+      discard await waitEvent(id, uiTorrentStarted)
+    let dispatcher = gIncoming
+    let manager = gSharedUtpMgr
+    let listener = gSharedListener
+    doAssert dispatcher != nil and (manager != nil) == utp and (listener != nil) == incoming
+    doAssert gNatDiscovery == nil and gPortMapping == nil and gNatMgr.protocol == npNone
+    let ports = boundPeerPorts()
+    doAssert ports.tcp == (if incoming: port else: 0'u16)
+    doAssert ports.udp == (if utp: port else: 0'u16)
+    # Inspect the CLI's input before the engine can correct it at startup.
+    # A configured port may differ from the socket after a fallback bind.
+    gListenPort = "1"
+    let advertised = buildConfig(BridgeCommand(), privateTorrent = true)
+    doAssert advertised.listenPort == (if incoming or utp: port else: 0'u16)
+    gListenPort = $port
+    let first = gClients[81]
+    let second = gClients[82]
+    checkColdClient(first, port, incoming, utp)
+    checkColdClient(second, port, incoming, utp)
+    if utp: await checkUtpIntake(first, incoming)
+    if incoming:
+      await handshake(second)
+    else:
+      # Prove the configured TCP port is free while both clients are live.
+      let freeTcp = tcpListen(host, port.int)
+      freeTcp.close()
+    first.stop()
+    await gClientRuns[0]
+    if utp: doAssert not manager.closed
+    await stopLiveTransfers()
+    doAssert first.state == csStopped and second.state == csStopped
+    doAssert gClients.len == 0 and gClientRuns.len == 0
+    doAssert gSharedListener == nil and gSharedUtpMgr == nil and gIncoming == nil
+    doAssert dispatcher.join().finished and gNatMgr == nil
+    doAssert not gRuntimeFailed.load(moAcquire)
+    discard gEventQueue.drainAll()
+    if incoming: doAssert listener.closed
+    if utp:
+      doAssert manager.closed
+      let freeUdp = newUdpSocket()
+      freeUdp.bindAddr(host, port.int)
+      freeUdp.close()
+    echo "PASS: cold CLI startup and shutdown with incoming=", incoming, " uTP=", utp
+
+  proc checkColdStarts(root: string): CpsVoidFuture {.cps.} =
+    await coldListeners(root, false, false)
+    await coldListeners(root, false, true)
+    await coldListeners(root, true, false)
+    await coldListeners(root, true, true)
+    configureTransport(nil, @[])
+    gUtpEnabled = false
+else:
+  proc checkColdStarts(root: string): CpsVoidFuture =
+    when not supportsIncomingControl:
+      writeFile(sessionFile.expandTilde, """{"settings":{"incomingPeersEnabled":false}}""")
+      discard loadSettings()
+      doAssertRaises(ValueError): ensureSharedResources(true)
+      doAssertRaises(ValueError): discard buildConfig(BridgeCommand())
+      doAssert gIncoming == nil and gSharedListener == nil and gSharedUtpMgr == nil and gNatMgr == nil
+      gIncomingPeersEnabled = true
+      echo "PASS: old engines reject disabled incoming peers before opening sockets"
+    completedVoidFuture()
 
 when supportsOriginals:
   proc checkOriginal(cmd: BridgeCommand): CpsVoidFuture {.cps.} =
@@ -353,6 +625,10 @@ proc magnets(root: string): CpsVoidFuture {.cps.} =
   await checkOverlap(root)
   await checkV2Cli(root)
 
+when compiles(ClientConfig().sharedLsd):
+  # Older CPS transforms hoist locals before evaluating a conditional import.
+  var testLsd: LsdDispatcher
+
 proc live(root: string): CpsVoidFuture {.cps.} =
   gDownloadDir = root / "data"
   gDhtEnabled = false
@@ -363,7 +639,14 @@ proc live(root: string): CpsVoidFuture {.cps.} =
   gTrackerScrapeEnabled = false
   gHolepunchEnabled = false
   gPortMappingEnabled = false
-  when cliProfiles: checkNetworkSettings(root)
+  createDir(sessionDir.expandTilde)
+  await checkColdStarts(root)
+  when cliProfiles:
+    checkNetworkSettings(root)
+    checkPrivateSources()
+  writeFile(sessionFile.expandTilde, """{"settings":{"incomingPeersEnabled":true}}""")
+  discard loadSettings()
+  doAssert gIncomingPeersEnabled
   gListenPort = "1" # Client config must use the bound port instead.
   initMailbox[BridgeCommand](gCommandQueue)
   let commands = commandProcessor()
@@ -394,6 +677,13 @@ proc live(root: string): CpsVoidFuture {.cps.} =
   doAssert a.config.listenPort == bound and b.config.listenPort == bound
   doAssert a.config.sharedNatMgr != nil and a.config.sharedNatMgr == b.config.sharedNatMgr
   doAssert gNatDiscovery == nil and gSharedUtpMgr == nil and gSharedLsdSock == nil
+  gIncoming.setAccepting(false)
+  let disabled = await tcpConnect("127.0.0.1", bound.int)
+  let rejected = await withTimeout(disabled.AsyncStream.read(1), 1000)
+  doAssert rejected.len == 0 and gIncoming.pendingCount == 0
+  disabled.close()
+  gIncoming.setAccepting(true)
+  echo "PASS: disabling a running dispatcher rejects connections before handshake"
   await handshake(a)
   await handshake(b)
   a.stop()
@@ -404,15 +694,30 @@ proc live(root: string): CpsVoidFuture {.cps.} =
 
   await magnets(root)
   await checkOriginals(root)
+  when declared(DhtFeatures): checkProtocolSettings()
   checkDhtOptions()
+  when compiles(ClientConfig().sharedLsd):
+    testLsd = newLsdDispatcher(nil, 0, "127.0.0.1")
+    gLsdDispatcher = testLsd
+    gSharedLsdSock = testLsd.socket
+    gLsdEnabled = true
+    doAssert buildConfig(BridgeCommand()).sharedLsd == testLsd
+    doAssert buildConfig(BridgeCommand(), true).sharedLsd == nil
+    gLsdEnabled = false
   let partial = await tcpConnect("127.0.0.1", bound.int)
   await partial.AsyncStream.write("\x13")
   while gIncoming.pendingCount == 0: await cpsSleep(5)
+  let retiring = gIncoming
   interruptLive()
   doAssert gInterrupted == 1 and requestShutdown()
   await commands
   doAssert gClients.len == 0 and gClientRuns.len == 0
   doAssert gSharedListener == nil and listener.closed and gIncoming == nil
+  doAssert retiring.join().finished
+  when compiles(ClientConfig().sharedLsd):
+    doAssert testLsd.join().finished and gLsdDispatcher == nil
+    testLsd = nil
+    echo "PASS: CLI shares local discovery only with public transfers and drains it at shutdown"
   when declared(newDhtService): doAssert gDht == nil
   when declared(newDiskResources): doAssert gSharedDisk == nil
   doAssert gSharedBandwidthLimiter == nil
@@ -426,6 +731,7 @@ let root = createTempDir("cps-cli-listeners-", "")
 putEnv("HOME", root)
 try:
   runOffline("")
+  checkTrackerSnapshot()
   runOffline(writeFixture(root, "offline"))
   runOffline("magnet:?xt=urn:btih:" & repeat("ab", 20) & "&so=1,3")
   doAssert not dirExists(sessionDir.expandTilde)
@@ -434,7 +740,10 @@ try:
   openCommandPipe()
   let loop = initMtRuntime(numWorkers = 1, numBlockingThreads = 2)
   try:
-    let test = withTimeout(live(root), 6000)
+    # The published runtime can leave a closed partial read asleep until
+    # the dispatcher's 15-second deadline. Current runtimes wake it on close.
+    const deadline = when supportsIncomingControl: 12000 else: 21000
+    let test = withTimeout(live(root), deadline)
     runCps(test)
     test.read()
   finally:

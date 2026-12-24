@@ -1,20 +1,3 @@
-component StatRow(label: String, value: String, isDark: Bool) {
-  HStack {
-    Text(label)
-      .font(.system(size: 12))
-      .foregroundColor(transferSecondaryColor(isDark))
-      .frame(width: 130, alignment: Alignment.leading)
-    Text(value)
-      .font(.system(size: 12))
-      .foregroundColor(isDark ? Color(red: 0.86, green: 0.86, blue: 0.88) : Color.black.opacity(0.75))
-      .textSelection(.enabled)
-    Spacer()
-  }
-  .accessibilityElement(children: AccessibilityChildBehavior.combine)
-  .accessibilityLabel(label)
-  .accessibilityValue(value)
-}
-
 component SelectionProgress(torrent: Torrent, isDark: Bool) {
   let cardBg = isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)
   let secondary = isDark ? Color(red: 0.66, green: 0.66, blue: 0.69) : Color.secondary
@@ -62,18 +45,16 @@ component SelectionProgress(torrent: Torrent, isDark: Bool) {
 component DetailOverview(isDark: Bool) {
   let selectedID = selectedTorrentId
   let torrent = torrents.first(where: { $0.id == selectedID })
-  let secondary = isDark ? Color(red: 0.66, green: 0.66, blue: 0.69) : Color.secondary
   let cardBg = isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)
-  let sectionLabelColor = transferSecondaryColor(isDark)
 
   if let torrent = torrent {
     ScrollView {
-      VStack(alignment: HorizontalAlignment.leading, spacing: 20) {
+      VStack(alignment: HorizontalAlignment.leading, spacing: 16) {
 
         // Hero section — progress ring + name + state
         HStack(spacing: 24) {
           // Progress ring
-          if torrent.changingLocation && !torrent.measuringLocation {
+          if (torrent.changingLocation && !torrent.measuringLocation) || (torrent.awaitingMetadata && torrent.metadataPieces == 0) {
             ProgressView()
               .controlSize(ControlSize.large)
               .frame(width: 88, height: 88)
@@ -115,20 +96,28 @@ component DetailOverview(isDark: Bool) {
 
           VStack(alignment: HorizontalAlignment.leading, spacing: 8) {
             Text(torrent.name)
-              .font(.system(size: 15, weight: Font.Weight.semibold))
+              .font(.system(size: 18, weight: Font.Weight.semibold))
               .foregroundColor(isDark ? Color(red: 0.98, green: 0.98, blue: 0.99) : Color.black.opacity(0.85))
               .lineLimit(2)
+              .truncationMode(Text.TruncationMode.middle)
+              .help(torrent.name)
 
-            HStack(spacing: 4) {
-              Image(systemName: stateIcon(torrent.state))
-                .font(.system(size: 10))
-              Text(torrent.activityLabel)
+            HStack(spacing: 10) {
+              Label(torrent.activityLabel, systemImage: stateIcon(torrent.state))
                 .font(.system(size: 12, weight: Font.Weight.medium))
+                .foregroundColor(transferLabelColor(torrent.state, isDark))
+              if torrent.hasMetadata {
+                Text(formatBytes(torrent.totalSize))
+              }
+              if torrent.hasProtocolDetails {
+                Text(torrent.peerCount == 1 ? "1 peer" : "\(torrent.peerCount) peers")
+              }
             }
-            .foregroundColor(transferLabelColor(torrent.state, isDark))
+            .font(Font.callout)
+            .foregroundStyle(Color.secondary)
 
             HStack(spacing: 12) {
-              if torrent.state == "downloading" && (torrent.hasMetadata || torrent.downloadRate > 0) {
+              if torrent.state == "downloading" && !torrent.openingSource && (torrent.hasMetadata || torrent.downloadRate > 0) {
                 HStack(spacing: 3) {
                   Image(systemName: "arrow.down")
                     .font(.system(size: 9))
@@ -148,6 +137,10 @@ component DetailOverview(isDark: Bool) {
                 .foregroundColor(transferLabelColor("seeding", isDark))
               }
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+            .font(Font.callout)
+            .foregroundStyle(Color.secondary)
 
             if torrent.errorText.count > 0 {
               Text(torrent.errorText)
@@ -157,9 +150,9 @@ component DetailOverview(isDark: Bool) {
                 .textSelection(.enabled)
             }
           }
-          Spacer()
+          Spacer(minLength: 0)
         }
-        .padding(20)
+        .padding(18)
         .background(RoundedRectangle(cornerRadius: 10).fill(cardBg))
 
         if torrent.showsSelectionProgress {
@@ -169,163 +162,12 @@ component DetailOverview(isDark: Bool) {
         TransferActivity(torrent: torrent, encoded: transferActivity, isDark: isDark)
           .equatable()
 
-        // Transfer section
-        VStack(alignment: HorizontalAlignment.leading, spacing: 10) {
-          Text("TRANSFER")
-            .font(.system(size: 11, weight: Font.Weight.semibold))
-            .foregroundColor(sectionLabelColor)
-            .tracking(0.6)
-
-          VStack(alignment: HorizontalAlignment.leading, spacing: 6) {
-            if !torrent.hasMetadata {
-              Text(torrent.metadataNotice)
-                .font(.system(size: 12))
-                .foregroundColor(secondary)
-                .fixedSize(horizontal: false, vertical: true)
-              if torrent.awaitingMetadata && torrent.metadataPieces > 0 {
-                ProgressView(value: torrent.metadataProgress, total: 1.0)
-                  .tint(Color(token.color.downloading))
-                  .accessibilityLabel("Magnet metadata")
-                  .accessibilityValue(formatPercent(torrent.metadataProgress))
-              }
-            } else if !torrent.hasTransferTotals {
-              Text("No transfer totals recorded.")
-                .font(.system(size: 12))
-                .foregroundColor(secondary)
-            }
-            if torrent.hasTransferTotals {
-              StatRow(label: "Downloaded", value: formatBytes(torrent.downloaded), isDark: isDark)
-              StatRow(label: "Uploaded", value: formatBytes(torrent.uploaded), isDark: isDark)
-              if torrent.downloaded > 0 || torrent.progress >= 1 || torrent.wantedProgress >= 1 {
-                StatRow(label: "Ratio", value: formatRatio(torrent.ratio), isDark: isDark)
-              }
-            }
-            if torrent.seedRatio > 0 || torrent.seedMinutes > 0 {
-              StatRow(label: "Seeding Goal", value: torrent.seedingSummary, isDark: isDark)
-            }
-            if torrent.hasMetadata && torrent.hasProtocolDetails {
-              StatRow(label: "Download Speed", value: formatRate(torrent.downloadRate), isDark: isDark)
-              StatRow(label: "Upload Speed", value: formatRate(torrent.uploadRate), isDark: isDark)
-            }
-          }
-          .frame(maxWidth: Double.infinity, alignment: Alignment.leading)
-          .padding(16)
-          .background(RoundedRectangle(cornerRadius: 8).fill(cardBg))
-        }
-
-        // Details section
-        VStack(alignment: HorizontalAlignment.leading, spacing: 10) {
-          Text("DETAILS")
-            .font(.system(size: 11, weight: Font.Weight.semibold))
-            .foregroundColor(sectionLabelColor)
-            .tracking(0.6)
-
-          VStack(spacing: 6) {
-            if torrent.seedSource.count > 0 {
-              StatRow(label: "Seeding", value: torrent.seedSource == "file" ? "Original file · Read-only" : "Original folder · Read-only", isDark: isDark)
-            }
-            StatRow(label: torrent.seedSource.count > 0 ? "Source Folder" : "Download Folder", value: torrent.downloadDir.count > 0 ? torrent.downloadDir : "Unavailable", isDark: isDark)
-              .lineLimit(2)
-              .truncationMode(Text.TruncationMode.middle)
-              .help(torrent.downloadDir)
-            HStack(spacing: 14) {
-              Spacer()
-              Button(action: OpenInFinder(torrentId: torrent.id)) {
-                Label("Show in Finder", systemImage: "folder")
-              }
-              .disabled(torrent.downloadDir.count == 0 || torrent.changingLocation)
-              TorrentLocationButton(store: store, torrent: torrent)
-            }
-            .buttonStyle(BorderlessButtonStyle())
-            .controlSize(ControlSize.small)
-            .padding(bottom: 6)
-            if torrent.totalSize > 0 {
-              StatRow(label: "Total Size", value: formatBytes(torrent.totalSize), isDark: isDark)
-            }
-            if torrent.torrentFormat.count > 0 {
-              StatRow(label: "Format", value: torrent.torrentFormat, isDark: isDark)
-            }
-            if torrent.state == "checking" && torrent.piecesToCheck > 0 {
-              StatRow(label: "Pieces Checked", value: "\(torrent.checkedPieces) / \(torrent.piecesToCheck)", isDark: isDark)
-            } else if torrent.pieceCount > 0 && torrent.state != "checking" {
-              StatRow(label: "Verified Pieces", value: "\(torrent.verifiedPieces) / \(torrent.pieceCount)", isDark: isDark)
-            }
-            if torrent.hasProtocolDetails {
-              StatRow(label: "Connected Peers", value: "\(torrent.peerCount)", isDark: isDark)
-              StatRow(label: "Tracker Seeds", value: torrent.trackerSeedLabel, isDark: isDark)
-            }
-            if torrent.trackerCount > 0 || torrent.hasProtocolDetails {
-              StatRow(label: "Trackers", value: "\(torrent.trackerCount)", isDark: isDark)
-            }
-            if torrent.infoHash.count > 0 {
-              StatRow(label: "Info Hash", value: torrent.infoHash, isDark: isDark)
-            }
-            if torrent.addedDate.count > 0 {
-              StatRow(label: "Added", value: torrent.addedDate, isDark: isDark)
-            }
-            if torrent.lastActivity.count > 0 {
-              StatRow(label: "Last Activity", value: torrent.lastActivity, isDark: isDark)
-            }
-            if torrent.completedDate.count > 0 {
-              StatRow(label: "Completed", value: torrent.completedDate, isDark: isDark)
-            }
-          }
-          .padding(16)
-          .background(RoundedRectangle(cornerRadius: 8).fill(cardBg))
-        }
-
-        // Protocol section
-        VStack(alignment: HorizontalAlignment.leading, spacing: 10) {
-          Text("PROTOCOL")
-            .font(.system(size: 11, weight: Font.Weight.semibold))
-            .foregroundColor(sectionLabelColor)
-            .tracking(0.6)
-
-          VStack(alignment: HorizontalAlignment.leading, spacing: 6) {
-            if torrent.hasProtocolDetails {
-              StatRow(label: "Enabled", value: torrent.enabledProtocolsLabel, isDark: isDark)
-              StatRow(label: "Transport", value: "uTP \(torrent.protocolUtpPeers) / TCP \(torrent.protocolTcpPeers)", isDark: isDark)
-              StatRow(label: "Encryption", value: torrent.encryptionLabel, isDark: isDark)
-              if !torrent.protocolPrivate {
-                StatRow(label: "Local discovery", value: torrent.lsdStatusLabel, isDark: isDark)
-                  .help(torrent.lsdHelp)
-                if torrent.protocolLsdEnabled && torrent.protocolLsdLastError.count > 0 {
-                  StatRow(label: "Discovery error", value: torrent.protocolLsdLastError, isDark: isDark)
-                    .help(torrent.protocolLsdLastError)
-                }
-              }
-              if torrent.protocolWebSeedEnabled {
-                StatRow(label: "Web Seeds", value: "\(formatBytes(torrent.protocolWebSeedBytes)) · \(torrent.protocolWebSeedFailures) failures", isDark: isDark)
-              }
-              if torrent.protocolHolepunchEnabled {
-                StatRow(label: "Hole punching", value: torrent.holepunchActiveLabel, isDark: isDark)
-                  .help("Current peer connections established by a relay introduction. H in the Peers tab means a peer supports hole punching.")
-                StatRow(label: "This run", value: torrent.holepunchStatusLabel, isDark: isDark)
-                if torrent.protocolHolepunchLastError.count > 0 {
-                  StatRow(label: "Last relay error", value: torrent.holepunchErrorLabel, isDark: isDark)
-                    .help("The last unsuccessful introduction. A different relay may still be able to reach that peer.")
-                }
-              }
-            } else {
-              Text(torrent.protocolNotice)
-                .font(.system(size: 12))
-                .foregroundColor(secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            if torrent.protocolPrivate {
-              StatRow(label: "Private Torrent", value: "DHT, PEX, LSD and holepunch disabled", isDark: isDark)
-            }
-          }
-          .frame(maxWidth: Double.infinity, alignment: Alignment.leading)
-          .padding(16)
-          .background(RoundedRectangle(cornerRadius: 8).fill(cardBg))
-        }
+        TransferInformation(store: store, torrent: torrent)
       }
-      .padding(24)
+      .padding(20)
     }
+    .id(torrent.id)
   } else {
-    Text("No torrent selected")
-      .foregroundColor(isDark ? Color(red: 0.54, green: 0.54, blue: 0.57) : Color.black.opacity(0.25))
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    Text("No Torrent Selected").foregroundColor(Color.secondary)
   }
 }

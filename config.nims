@@ -1,9 +1,16 @@
 import std/os
 
+# begin Nimble config (version 2)
+--noNimblePath
+when withDir(thisDir(), system.fileExists("nimble.paths")):
+  include "nimble.paths"
+# end Nimble config
+
 # Prefer matching source checkouts when working on these packages together.
 for (project, module) in [("cps-runtime", "mt/mtruntime.nim"),
                           ("cps-tls", "tls/client.nim"),
-                          ("cps-bittorrent", "bittorrent/client.nim")]:
+                          ("cps-bittorrent", "bittorrent/client.nim"),
+                          ("cps-native-gui", "gui/cli.nim")]:
   let source = thisDir() / ".." / project / "src"
   if fileExists(source / "cps" / module):
     switch("path", source)

@@ -6,13 +6,11 @@ typealias LibraryState = SwiftUI.State
 enum LibraryEditor: Identifiable {
     case rules
     case tag([Int])
-    case limits([Torrent])
 
     var id: String {
         switch self {
         case .rules: "rules"
         case .tag: "tag"
-        case .limits: "limits"
         }
     }
 }
@@ -30,7 +28,10 @@ enum TransferPriority: String, CaseIterable {
 }
 
 extension Torrent {
-    var canResumeFromMenu: Bool { state == "paused" || state == "error" || state == "waiting" }
+    var canResumeFromMenu: Bool { !transitionPending && (state == "paused" || state == "error" || state == "waiting") }
+    var canVerifyData: Bool {
+        canPause && !openingSource && pieceCount > 0 && !["checking", "queued", "waiting"].contains(state)
+    }
 
     var seedingSummary: String {
         var goals: [String] = []
@@ -83,6 +84,17 @@ struct TransferLimitDraft {
         minutes = shared(\.seedMinutes)
     }
 
+    // The library stays usable while a panel is open. Do not write old
+    // limits back over a change made elsewhere in the meantime.
+    func edits(since original: Self) -> String? {
+        var changed = self
+        if download == original.download { changed.download = "" }
+        if upload == original.upload { changed.upload = "" }
+        if ratio == original.ratio { changed.ratio = "" }
+        if minutes == original.minutes { changed.minutes = "" }
+        return changed.payload
+    }
+
     /// Omit mixed fields so changing one cap preserves the other goals.
     var payload: String? {
         var values: [String: Any] = [:]
@@ -102,15 +114,92 @@ struct TransferLimitDraft {
     }
 }
 
+/// One small, modeless utility panel per target set. AppKit's modal sheet
+/// transition blocks the parent window on every open and close. A panel
+/// lets the user adjust limits while watching the transfer rates.
+@MainActor final class TransferLimitsPanel: NSObject, NSWindowDelegate {
+    let panel: NSPanel
+    private let store: GUIStore
+    private let ids: [Int]
+    private let targets: Set<Int>
+    private weak var controls: TorrentLibraryControls?
+
+    static func editor(_ rows: [Torrent], store: GUIStore, controls: TorrentLibraryControls,
+                       parent: NSWindow?) -> TransferLimitsPanel {
+        let targets = Set(rows.map(\.id))
+        if let existing = controls.limitPanels[targets] { return existing }
+        let editor = TransferLimitsPanel(rows, store: store, controls: controls, parent: parent)
+        controls.limitPanels[targets] = editor
+        return editor
+    }
+
+    private init(_ rows: [Torrent], store: GUIStore, controls: TorrentLibraryControls, parent: NSWindow?) {
+        self.store = store
+        ids = rows.map(\.id)
+        targets = Set(ids)
+        self.controls = controls
+        panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .utilityWindow],
+                        backing: .buffered, defer: false)
+        super.init()
+        panel.title = "Transfer Limits"
+        panel.isReleasedWhenClosed = false
+        panel.isExcludedFromWindowsMenu = true
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = true
+        panel.animationBehavior = .none
+        panel.delegate = self
+        let editor = TransferLimitsEditor(rows: rows, cancel: { [weak self] in self?.panel.close() }) {
+            [weak self] payload in self?.apply(payload) ?? false
+        }
+        let host = NSHostingController(rootView: editor)
+        panel.contentViewController = host
+        panel.setContentSize(host.view.fittingSize)
+        if let parent {
+            let frame = parent.frame
+            let offset = CGFloat(controls.limitPanels.count % 8) * 22
+            let origin = NSPoint(x: frame.midX - panel.frame.width / 2 + offset,
+                                 y: frame.midY - panel.frame.height / 2 - offset)
+            panel.setFrame(panel.constrainFrameRect(NSRect(origin: origin, size: panel.frame.size),
+                                                    to: parent.screen), display: false)
+            NotificationCenter.default.addObserver(self, selector: #selector(parentClosed(_:)),
+                                                   name: NSWindow.willCloseNotification, object: parent)
+        } else {
+            panel.center()
+        }
+    }
+
+    func apply(_ payload: String) -> Bool {
+        guard controls?.limitPanels[targets] === self, !ids.isEmpty else { return false }
+        let current = store.state.torrents.filter { targets.contains($0.id) }
+        guard current.count == ids.count, current.allSatisfy(\.canRevise) else { return false }
+        // End the edit before making a synchronous bridge call. A
+        // selection change cannot retarget this command.
+        panel.close()
+        store.send(.library(ids, "limits", payload))
+        return true
+    }
+
+    @objc private func parentClosed(_ notification: Notification) { panel.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self)
+        if controls?.limitPanels[targets] === self { controls?.limitPanels.removeValue(forKey: targets) }
+    }
+}
+
 struct TransferLimitsEditor: View {
     private let title: String
-    let apply: (String) -> Void
+    private let original: TransferLimitDraft
+    let cancel: () -> Void
+    let apply: (String) -> Bool
     @LibraryState private var draft: TransferLimitDraft
-    @Environment(\.dismiss) private var dismiss
+    @LibraryState private var targetUnavailable = false
 
-    init(rows: [Torrent], apply: @escaping (String) -> Void) {
+    init(rows: [Torrent], cancel: @escaping () -> Void, apply: @escaping (String) -> Bool) {
         title = rows.count == 1 ? rows[0].name : "\(rows.count) transfers"
-        _draft = LibraryState(initialValue: TransferLimitDraft(rows))
+        original = TransferLimitDraft(rows)
+        _draft = LibraryState(initialValue: original)
+        self.cancel = cancel
         self.apply = apply
     }
 
@@ -128,8 +217,7 @@ struct TransferLimitsEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Transfer Limits").font(.headline)
-            Text(title).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            Text(title).font(.headline).lineLimit(1).truncationMode(.middle).help(title)
             Divider()
             field("Download", $draft.download, unit: "KiB/s")
             field("Upload", $draft.upload, unit: "KiB/s")
@@ -142,12 +230,16 @@ struct TransferLimitsEditor: View {
             if draft.payload == nil && ![draft.download, draft.upload, draft.ratio, draft.minutes].allSatisfy(\.isEmpty) {
                 Text("Enter whole numbers up to 10,000,000 KiB/s or 5,256,000 minutes, or a ratio from 0 to 10,000.")
                     .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            } else if targetUnavailable {
+                Text("A transfer is busy or was removed. No limits were changed.")
+                    .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
                 Button("Apply") {
-                    if let payload = draft.payload { apply(payload); dismiss() }
+                    guard let payload = draft.edits(since: original) else { cancel(); return }
+                    if !apply(payload) { targetUnavailable = true }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(draft.payload == nil)
@@ -162,13 +254,11 @@ struct TransferLimitsEditor: View {
 // updates, even when Menu.body never reruns. Keep an AppKit menu for the
 // duration of one opening. The context menu uses the same command definitions.
 struct LibraryActionsMenu: NSViewRepresentable {
-    let store: GUIStore
-    let ids: Set<Int>
-    let controls: TorrentLibraryControls
-    let location: TorrentLocationFlow
+    var labeled: Bool = false
+    let context: LibraryCommandContext
 
     final class PullDown: NSPopUpButton {
-        var selection: LibraryActionsMenu?
+        var source: LibraryCommandContext?
 
         private final class ActionItem: NSMenuItem {
             var performCommand: (@MainActor () -> Void)?
@@ -179,17 +269,16 @@ struct LibraryActionsMenu: NSViewRepresentable {
         }
 
         @objc func prepareMenu(_ notification: Notification? = nil) {
-            guard let selection, let menu else { return }
-            // The first item is the fixed title of a pull-down button.
+            guard let source, let menu else { return }
+            // The first item is the fixed title. Resolve the visible selection
+            // now and keep the resulting targets until the menu closes.
             while menu.numberOfItems > 1 { menu.removeItem(at: menu.numberOfItems - 1) }
-            let entries = selection.store.state.torrents.filter { selection.ids.contains($0.id) }
-            guard !entries.isEmpty else { return }
-            let commands = LibraryCommands(store: selection.store, entries: entries,
-                                           controls: selection.controls, location: selection.location)
-            populate(menu, with: commands.items)
+            let target = source.current
+            guard target.canPresent, !target.ids.isEmpty else { return }
+            populate(menu, with: target.selectedCommands.items)
         }
 
-        private func populate(_ menu: NSMenu, with rows: [LibraryCommands.Item]) {
+        func populate(_ menu: NSMenu, with rows: [LibraryCommands.Item]) {
             menu.autoenablesItems = false
             for row in rows {
                 if row.title.isEmpty {
@@ -201,7 +290,7 @@ struct LibraryActionsMenu: NSViewRepresentable {
                     item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 }
                 item.isEnabled = row.enabled
-                if row.checked { item.state = .on }
+                item.state = row.selection ?? .off
                 if !row.children.isEmpty {
                     let submenu = NSMenu(title: row.title)
                     populate(submenu, with: row.children)
@@ -219,9 +308,14 @@ struct LibraryActionsMenu: NSViewRepresentable {
     func makeNSView(context: Context) -> PullDown {
         let button = PullDown(frame: .zero, pullsDown: true)
         button.addItem(withTitle: "Actions")
+        if !labeled, let more = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Actions") {
+            button.item(at: 0)?.image = more
+            button.imagePosition = .imageOnly
+            (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        }
         button.autoenablesItems = false
-        button.controlSize = .small
-        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        button.controlSize = .regular
+        button.font = .systemFont(ofSize: NSFont.systemFontSize)
         button.setContentHuggingPriority(.required, for: .horizontal)
         button.setAccessibilityLabel("Actions")
         NotificationCenter.default.addObserver(button, selector: #selector(PullDown.prepareMenu(_:)),
@@ -231,12 +325,12 @@ struct LibraryActionsMenu: NSViewRepresentable {
 
     func updateNSView(_ button: PullDown, context: Context) {
         // Only the next opening should observe a selection or policy change.
-        button.selection = self
+        button.source = self.context
     }
 
     static func dismantleNSView(_ button: PullDown, coordinator: ()) {
         NotificationCenter.default.removeObserver(button, name: NSPopUpButton.willPopUpNotification, object: button)
-        button.selection = nil
+        button.source = nil
     }
 }
 
@@ -249,7 +343,8 @@ struct LibraryCommands: View {
     struct Item: View {
         let title: String
         var symbol: String?
-        var checked = false
+        var selection: NSControl.StateValue?
+        var shortcut: KeyboardShortcut?
         var enabled = true
         var children: [Item] = []
         var action: (@MainActor () -> Void)?
@@ -257,8 +352,7 @@ struct LibraryCommands: View {
         static var divider: Self { Self(title: "") }
 
         @ViewBuilder private var label: some View {
-            if checked { Label(title, systemImage: "checkmark") }
-            else if let symbol { Label(title, systemImage: symbol) }
+            if let symbol { Label(title, systemImage: symbol) }
             else { Text(title) }
         }
 
@@ -270,8 +364,18 @@ struct LibraryCommands: View {
                     ForEach(children.indices, id: \.self) { children[$0] }
                 } label: { label }
                 .disabled(!enabled)
+            } else if let selection, let action {
+                // Menu bar commands can suppress label images. A Toggle
+                // exposes the native state to AppKit and VoiceOver. For
+                // partial membership only one binding sends the batch.
+                let choice = Binding(get: { selection == .on }, set: { _ in action() })
+                let sources = selection == .mixed ? [choice, .constant(true)] : [choice]
+                Toggle(title, sources: sources, isOn: \.self)
+                    .disabled(!enabled)
             } else if let action {
-                Button(action: action) { label }.disabled(!enabled)
+                Button(action: action) { label }
+                    .keyboardShortcut(shortcut)
+                    .disabled(!enabled)
             } else {
                 Text(title)
             }
@@ -280,29 +384,30 @@ struct LibraryCommands: View {
 
     private var ids: [Int] { entries.map(\.id) }
 
-    private var commonTags: Set<String> {
-        guard let first = entries.first else { return [] }
-        var matches = Set(LibraryGroup.labels(first, rules: []).map { $0.lowercased() })
-        for entry in entries.dropFirst() {
-            if matches.isEmpty { break }
-            matches.formIntersection(LibraryGroup.labels(entry, rules: []).map { $0.lowercased() })
+    private var tagCounts: [String: Int] {
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            for tag in LibraryGroup.labels(entry, rules: []) {
+                counts[tag.lowercased(), default: 0] += 1
+            }
         }
-        return matches
+        return counts
     }
 
     // The menu keeps its original targets. A transfer may have finished,
     // moved or been removed while the user was choosing a command.
     private func current(_ perform: ([Torrent]) -> Void) {
+        guard LibraryCommandContext.canPresent(store, controls, location) else { return }
         let targets = Set(ids)
         let rows = store.state.torrents.filter { targets.contains($0.id) }
-        guard rows.count == targets.count, !rows.contains(where: \.changingLocation) else { return }
+        guard rows.count == targets.count, rows.allSatisfy(\.canRevise) else { return }
         perform(rows)
     }
 
     var items: [Item] {
         guard let first = entries.first else { return [] }
         let many = entries.count > 1
-        let moving = entries.contains(where: \.changingLocation)
+        let busy = !entries.allSatisfy(\.canRevise)
         var rows: [Item] = []
         if entries.contains(where: \.canPause) {
             rows.append(Item(title: many ? "Pause Selected" : "Pause", symbol: "pause.fill") {
@@ -317,53 +422,62 @@ struct LibraryCommands: View {
         }
         if !rows.isEmpty { rows.append(.divider) }
         var priorities = TransferPriority.allCases.map { priority in
-            Item(title: priority.title, checked: entries.allSatisfy { $0.queuePriority == priority.rawValue }) {
+            let matches = entries.lazy.filter { (TransferPriority(rawValue: $0.queuePriority) ?? .normal) == priority }.count
+            return Item(title: priority.title, selection: matches == entries.count ? .on : matches > 0 ? .mixed : .off) {
                 current { _ in
-                    controls.order = .queue
+                    controls.sort(by: .queue)
                     store.send(.library(ids, "priority", priority.rawValue))
                 }
             }
         }
         priorities += [.divider, Item(title: "Drag rows in Queue Order to choose a position.", enabled: false)]
-        rows.append(Item(title: "Queue Priority", symbol: "arrow.up.arrow.down", enabled: !moving, children: priorities))
-        rows.append(Item(title: "Transfer Limits…", symbol: "gauge.with.dots.needle.67percent", enabled: !moving) {
-            current { controls.editor = .limits($0) }
+        rows.append(Item(title: "Queue Priority", symbol: "arrow.up.arrow.down", enabled: !busy, children: priorities))
+        rows.append(Item(title: "Transfer Limits…", symbol: "gauge.with.dots.needle.67percent", enabled: !busy) {
+            current {
+                let editor = TransferLimitsPanel.editor($0, store: store, controls: controls,
+                                                        parent: location.anchor?.window)
+                editor.panel.makeKeyAndOrderFront(nil)
+            }
         })
         var tags = [Item(title: "Add Tag…") { current { _ in controls.editor = .tag(ids) } }]
         let labels = controls.index.labels
         if !labels.isEmpty {
-            let common = commonTags
+            let counts = tagCounts
             tags.append(.divider)
             for tag in labels {
-                let remove = common.contains(tag.lowercased())
-                tags.append(Item(title: tag, checked: remove) {
+                let count = counts[tag.lowercased(), default: 0]
+                let remove = count == entries.count
+                tags.append(Item(title: tag, selection: remove ? .on : count > 0 ? .mixed : .off) {
                     current { _ in store.send(.library(ids, remove ? "removeTag" : "addTag", tag)) }
                 })
             }
         }
-        tags += [.divider, Item(title: "Edit Automatic Groups…") { controls.editor = .rules }]
-        rows.append(Item(title: "Tags", symbol: "tag", enabled: !moving, children: tags))
+        tags += [.divider, Item(title: "Edit Automatic Groups…") { current { _ in controls.editor = .rules } }]
+        rows.append(Item(title: "Tags", symbol: "tag", enabled: !busy, children: tags))
         rows.append(.divider)
         if !many {
             rows.append(Item(title: "Copy Magnet Link", symbol: "link") {
-                store.send(.copyMagnetLink(torrentId: first.id))
+                if LibraryCommandContext.canPresent(store, controls, location) {
+                    store.send(.copyMagnetLink(torrentId: first.id))
+                }
             })
-            rows.append(Item(title: "Show in Finder", symbol: "folder", enabled: !first.downloadDir.isEmpty && !moving) {
+            rows.append(Item(title: "Show in Finder", symbol: "folder", enabled: !first.downloadDir.isEmpty && !busy) {
                 current { _ in store.send(.openInFinder(torrentId: first.id)) }
             })
         }
         let folderTitle = entries.contains { !$0.seedSource.isEmpty } ? "Locate Existing Files…" : "Change Download Folder…"
-        rows.append(Item(title: folderTitle, symbol: "folder.badge.gearshape", enabled: !location.busy && !moving) {
+        rows.append(Item(title: folderTitle, symbol: "folder.badge.gearshape", enabled: !location.busy && !busy) {
             current { location.start($0, in: store) }
         })
         if !many {
-            if first.pieceCount > 0 && first.canPause && !["checking", "queued", "waiting"].contains(first.state) {
+            if first.canVerifyData {
                 rows.append(Item(title: "Verify Data", symbol: "checkmark.shield") {
                     current { _ in store.send(.recheckTorrent(torrentId: first.id)) }
                 })
             }
             rows.append(.divider)
-            rows.append(Item(title: "Remove…", symbol: "trash", enabled: !moving) {
+            rows.append(Item(title: "Remove…", symbol: "trash",
+                             shortcut: KeyboardShortcut(.delete, modifiers: .command), enabled: !busy) {
                 current { _ in store.send(.showRemoveConfirm(torrentId: first.id)) }
             })
         }

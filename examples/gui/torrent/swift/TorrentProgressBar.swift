@@ -112,7 +112,10 @@ struct TorrentProgressBar: View, Equatable {
     let selection: Bool
     let isDark: Bool
 
-    init(torrent: Torrent, isDark: Bool) {
+    let height: CGFloat
+
+    init(torrent: Torrent, isDark: Bool, height: CGFloat = 7) {
+        self.height = max(5, height)
         self.isDark = isDark
         metadata = torrent.awaitingMetadata
         selection = torrent.sidebarShowsSelection
@@ -146,10 +149,10 @@ struct TorrentProgressBar: View, Equatable {
                 draw(columns, in: &context, size: size, width: width, scale: scale)
             }
         }
-        .frame(height: 7)
+        .frame(height: height)
         .background(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
         // A larger radius clips a one-pixel signal in the first or last bin.
-        .clipShape(RoundedRectangle(cornerRadius: pieceStrip.isEmpty ? 2 : 0.5))
+        .clipShape(RoundedRectangle(cornerRadius: pieceStrip.isEmpty || (pctVerified >= 1 && recentChecks.isEmpty && !selection) ? height / 2 : 0.5))
         .help(help)
         .accessibilityLabel(help)
     }

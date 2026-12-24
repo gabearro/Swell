@@ -8,18 +8,19 @@ component TransferTabs(isDark: Bool, active: Int) {
       Button(action: SetDetailTab(tab: idx)) {
         VStack(spacing: 0) {
           Text(tabName)
-            .font(.system(size: 12, weight: idx == active ? Font.Weight.semibold : Font.Weight.regular))
-            .foregroundColor(idx == active ? Color(token.color.accent) : (isDark ? Color(red: 0.58, green: 0.58, blue: 0.61) : Color.black.opacity(0.4)))
+            .font(.system(size: 12, weight: idx == active ? Font.Weight.semibold : Font.Weight.medium))
+            .foregroundColor(idx == active ? Color.accentColor : Color.secondary)
             .frame(maxWidth: .infinity)
-            .padding(vertical: 10)
+            .padding(vertical: 12)
           Rectangle()
-            .fill(idx == active ? Color(token.color.accent) : Color.clear)
+            .fill(idx == active ? Color.accentColor : Color.clear)
             .frame(height: 2)
             .cornerRadius(1)
         }
         .contentShape(Rectangle())
       }
       .buttonStyle(PlainButtonStyle())
+      .accessibilityValue(idx == active ? "Selected" : "")
       .frame(maxWidth: .infinity)
     }
   }
@@ -30,18 +31,9 @@ component TransferTabs(isDark: Bool, active: Int) {
 component TorrentDetail(isDark: Bool) {
   let bgColor = isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.controlBackgroundColor)
   VStack(spacing: 0) {
-    TransferTabs(isDark: isDark, active: detailTab)
-    if detailTab == 0 {
-      DetailOverview(isDark: isDark)
-    } else if detailTab == 1 {
-      DetailFiles(isDark: isDark)
-    } else if detailTab == 2 {
-      DetailPeers(isDark: isDark)
-    } else if detailTab == 3 {
-      DetailTrackers(isDark: isDark)
-    } else if detailTab == 4 {
-      DetailPieces(isDark: isDark)
-    }
+    TransferTabPicker(store: store, active: detailTab)
+    TransferPanes(store: store, tab: detailTab, isDark: isDark, selectedID: selectedTorrentId, torrents: torrents, files: files, peers: peers, trackers: trackers, exchange: trackerExchangeReport)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
   .background(bgColor)
 }

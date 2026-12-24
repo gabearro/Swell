@@ -1,5 +1,5 @@
-## An in-memory bridge and one isolated DHT contact. No public bootstrap,
-## tracker, app worker, user session, or payload directory.
+## An in-memory bridge and isolated loopback DHT contacts. No public bootstrap,
+## tracker, user session, or payload directory.
 import std/[importutils, tempfiles]
 include ../../examples/gui/torrent/bridge
 include "bridge_actions.nim.inc"
@@ -193,11 +193,12 @@ proc catalogLifecycle(path: string): CpsVoidFuture {.cps.} =
 
 when declared(startIndex):
   type RootScript = ref object
-    sampled, lookups: seq[NodeId]
-    invalid: int
+    sampled, later, lookups, held: seq[NodeId]
+    heldPort: uint16
+    invalid, samples: int
 
-  proc serve(socket: UdpSocket, peerPort: uint16, script: RootScript) =
-    let node = sampleKey(42)
+  proc serve(socket: UdpSocket, peerPort: uint16, script: RootScript, nodeIndex = 42) =
+    let node = sampleKey(nodeIndex)
     socket.onRecv(4096, proc(data: string, address: Sockaddr_storage, length: SockLen) =
       try:
         var src = address
@@ -212,12 +213,15 @@ when declared(startIndex):
         of "ping": response = encodePingResponse(id, node)
         of "find_node": response = encodeFindNodeResponse(id, node, @[])
         of "sample_infohashes":
+          inc script.samples
+          let hashes = if script.samples == 1: script.sampled else: script.later
           response = encodeSampleResponse(id, node, DhtSamples(interval: 600,
-            total: script.sampled.len, hashes: script.sampled))
+            total: hashes.len, hashes: hashes))
         of "get_peers":
           script.lookups.add(query.infoHash)
           if query.scrape: inc script.invalid
-          response = encodeGetPeersResponse(id, node, "token", peers = @[(Loopback, peerPort)])
+          let port = if query.infoHash in script.held: script.heldPort else: peerPort
+          response = encodeGetPeersResponse(id, node, "token", peers = @[(Loopback, port)])
         else:
           inc script.invalid
           return
@@ -253,16 +257,67 @@ when declared(startIndex):
     doAssert eof.finished and (eof.hasError or eof.read().len == 0)
     stream.close()
 
+  proc checkPreviewBudget(cfg: ClientConfig): CpsVoidFuture {.cps.} =
+    let parent = gSharedBandwidthLimiter
+    let preview = MetadataPreview(generation: 1)
+    var cmd = BridgeCommand(kind: cmdPreview, metadataGeneration: 1, config: cfg)
+    cmd.config.enableDht = false
+    cmd.config.sharedDht = nil
+    let source = PreparedSource(magnet: parseSourceMagnet("magnet:?xt=urn:btih:" & bytesToHex(sampleKey(90))))
+    let running = preview.previewMagnet(cmd, source)
+    doAssert preview.current != nil and gClients.len == 0
+    let lookup = preview.current.bandwidthLimiter
+    let download = transferBandwidth(TransferPolicy(downloadLimit: 5))
+    when declared(newTransferLimiter):
+      privateAccess(BandwidthLimiter)
+      doAssert lookup.parent == parent and download.parent == parent
+      doAssert lookup.weight == 1 and download.weight == 4
+    else:
+      doAssert lookup == parent and download == parent
+    # A saturated transfer blocks a preview on the same budget. Unlimiting
+    # one direction releases waiters while the other stays rate limited.
+    let blocked = download.consume(MinBurstBytes, Download)
+    let pending = lookup.consume(128, Download)
+    doAssert not blocked.finished and not pending.finished
+    var edited = cfg
+    edited.downloadBandwidth = 0
+    edited.uploadBandwidth = 8192
+    edited.bandwidthPercent = 50
+    doAssert enqueueCommand(BridgeCommand(kind: cmdSaveSettings, config: edited))
+    await waitAll([blocked, pending])
+    doAssert lookup.effectiveRate(Upload) == 4096 and lookup.effectiveRate(Download) == 0
+    gRuntime.activeProfile = BandwidthProfile(name: "Evening", download: 12, upload: 3)
+    doAssert enqueueCommand(BridgeCommand(kind: cmdSaveSettings, config: configSnapshot()))
+    while lookup.effectiveRate(Upload) != 3072: await cpsSleep(1)
+    doAssert parent == gSharedBandwidthLimiter and lookup.effectiveRate(Download) == 12288
+    when declared(newTransferLimiter): doAssert download.effectiveRate(Download) == 5120
+    gRuntime.activeProfile = BandwidthProfile()
+    preview.retirePreview("")
+    await waitAll(running)
+    doAssert preview.current == nil
+    echo "PASS: preview shares transfer bandwidth and follows manual and scheduled edits"
+
   proc checkIndex(path: string): CpsVoidFuture {.cps.} =
     let udpRoot = newUdpSocket()
     udpRoot.bindAddr(Loopback, 0)
     let peer = tcpListen(Loopback, 0)
-    let service = newDhtService(bindAddress = Loopback,
+    let service = newDhtService(bindAddress = Loopback, route = NetworkRoute(bindAddress: Loopback),
       bootstrapNodes = @[DhtNode(ip: Loopback, port: udpRoot.localPort.uint16)])
     var cfg = defaultConfig()
     cfg.sharedDht = service
     cfg.maxPeers = 1  # consume one sample at a time
     cfg.encryptionMode = emPreferPlaintext
+    cfg.uploadBandwidth = 16384
+    cfg.downloadBandwidth = 32768
+    cfg.bandwidthPercent = 50
+    var profile = defaultConnectionProfile()
+    profile.bindAddress = Loopback
+    let worker = commandProcessor(NetworkOptions(indexConfig: cfg, profile: profile,
+      incomingPeersEnabled: not compiles(default(ClientConfig).disableIncomingPeers)))
+    let parent = gSharedBandwidthLimiter
+    doAssert parent != nil and gClients.len == 0
+    doAssert parent.effectiveRate(Upload) == 8192 and parent.effectiveRate(Download) == 16384
+    gDht = service
     let first = infoBytes("First")
     let restricted = infoBytes("Restricted", true)
     let late = infoBytes("Last")
@@ -272,26 +327,138 @@ when declared(startIndex):
       sampleKey(3), digests.sha1(restricted), digests.sha1(late)])
     udpRoot.serve(peer.localPort.uint16, script)
     let index = newDhtIndex(path, true, excluded)
-    index.startIndex(cfg)
+    index.configureIndex(cfg)
     doAssert index.indexStatus()["running"].getBool
     # 3 becomes private after the batch was read, before its own turn.
     await peer.answer(first, excluded, sampleKey(3))
+    # Change rates with the index already running. A tiny rate keeps its
+    # initial burst but makes later debits visible without timing assertions.
+    var edited = cfg
+    edited.uploadBandwidth = 1
+    edited.downloadBandwidth = 1
+    edited.bandwidthPercent = 100
+    doAssert enqueueCommand(BridgeCommand(kind: cmdSaveSettings, config: edited))
+    while parent.effectiveRate(Download) != 1: await cpsSleep(1)
+    let sent = parent.buckets[Upload].tokens
+    let received = parent.buckets[Download].tokens
     await peer.answer(restricted, excluded, default(NodeId))
     # The last hash becomes private after admission, during BEP 9.
     await peer.answer(late, excluded, digests.sha1(late))
     while index.indexStatus()["pending"].getInt > 0: await cpsSleep(10)
     await index.stopIndex()
+    doAssert parent.buckets[Upload].tokens < sent - HandshakeLength
+    doAssert parent.buckets[Download].tokens < received - HandshakeLength
     doAssert not index.indexStatus()["running"].getBool
     doAssert index.indexStatus()["sampled"].getInt == script.sampled.len
     let page = await index.searchIndex("", "")
     doAssert page["count"].getInt == 1 and page["results"][0]["name"].getStr == "First"
-    await service.shutdown()
+    await checkPreviewBudget(cfg)
+    doAssert enqueueCommand(BridgeCommand(kind: cmdShutdown))
+    await worker
+    doAssert gSharedBandwidthLimiter == nil and gDht == nil
     doAssert script.lookups == @[digests.sha1(first), digests.sha1(restricted), digests.sha1(late)]
     doAssert script.invalid == 0 and service.dhtHealth().pending == 0
     udpRoot.cancelOnRecv()
     udpRoot.close()
     peer.close()
     echo "PASS: isolated DHT probes skip private aliases and pending keys, and persist only public metadata"
+
+  proc nextSampleDue(service: DhtService) =
+    # Advance only this isolated service's next poll. Leave both contacts'
+    # advertised cooldowns intact so the other contact must supply batch two.
+    privateAccess(DhtService)
+    service.nextSample = getMonoTime()
+
+  proc checkPipeline(path: string): CpsVoidFuture {.cps.} =
+    let a = newUdpSocket()
+    let b = newUdpSocket()
+    a.bindAddr(Loopback, 0)
+    b.bindAddr(Loopback, 0)
+    let service = newDhtService(bindAddress = Loopback,
+      bootstrapNodes = @[DhtNode(ip: Loopback, port: a.localPort.uint16),
+                         DhtNode(ip: Loopback, port: b.localPort.uint16)])
+    let waiting = tcpListen(Loopback, 0)
+    let peer = tcpListen(Loopback, 0)
+    let first = infoBytes("Quick")
+    let second = infoBytes("Next")
+    let script = RootScript(held: @[sampleKey(51), sampleKey(52)], heldPort: waiting.localPort.uint16)
+    script.sampled = @[script.held[0], digests.sha1(first), digests.sha1(second), script.held[1]]
+    for i in 60 ..< 72: script.sampled.add(sampleKey(i))
+    for i in 80 ..< 96: script.later.add(sampleKey(i))
+    a.serve(peer.localPort.uint16, script)
+    b.serve(peer.localPort.uint16, script, 43)
+    let index = newDhtIndex(path, true)
+    var cfg = defaultConfig()
+    cfg.sharedDht = service
+    cfg.encryptionMode = emPreferPlaintext
+    cfg.maxPeers = 0
+    index.startIndex(cfg)
+    doAssert not index.indexStatus()["running"].getBool
+    cfg.maxPeers = 50
+    cfg.route = NetworkRoute(proxyKind: pkSocks5, proxyHost: Loopback, proxyPort: 1080)
+    index.startIndex(cfg)
+    doAssert not index.indexStatus()["running"].getBool and script.samples == 0
+    cfg.route = NetworkRoute()
+    index.startIndex(cfg)
+    let parked = await waiting.accept()
+    let slow = newBufferedReader(parked.AsyncStream, 4096)
+    let opening = await slow.readExact(HandshakeLength)
+    doAssert decodeHandshake(opening).infoHash == script.held[0]
+    let stopped = slow.readExact(1)
+    # The first metadata peer never replies. A free worker must request
+    # the third key without waiting for that peer or the next sample.
+    await peer.answer(first, nil, default(NodeId))
+    await peer.answer(second, nil, default(NodeId))
+    let other = await waiting.accept()
+    let next = newBufferedReader(other.AsyncStream, 4096)
+    let hello = await next.readExact(HandshakeLength)
+    doAssert decodeHandshake(hello).infoHash == script.held[1]
+    let closed = next.readExact(1)
+    doAssert not stopped.finished and script.samples == 1
+    let before = index.indexStatus()
+    doAssert before["count"].getInt == 2 and before["resolving"].getInt == 2
+    doAssert before["pending"].getInt == 14 and before["sampled"].getInt == 16
+    service.nextSampleDue()
+    # Both resolvers are parked but the sampler can fill the four remaining
+    # FIFO slots. It must not issue another peer lookup or consume extra keys.
+    while index.indexStatus()["pending"].getInt < 18: await cpsSleep(10)
+    let status = index.indexStatus()
+    doAssert script.samples == 2 and script.invalid == 0
+    doAssert status["sampled"].getInt == 20 and status["resolving"].getInt == 2
+    doAssert status["pending"].getInt == 18 and status["nodes"].getInt == 2
+    doAssert status["nodes4"].getInt == 2 and status["nodes6"].getInt == 0
+    when compiles(service.dhtHealth().recentContacts):
+      doAssert status["recentContacts"].getInt == 2
+      doAssert status["sampleReplies"].getInt == 2 and status["sampleFailures"].getInt == 0
+    let page = await index.searchIndex("", "")
+    doAssert page["results"].len == 2 and not stopped.finished and not closed.finished
+    # A restart immediately followed by clear must drain the old generation
+    # without admitting a queued key or reviving either metadata socket.
+    let draining = index.stopIndex()
+    index.startIndex(cfg)
+    let clear = index.clearIndex()
+    await waitAll([draining, clear])
+    draining.read()
+    clear.read()
+    await waitAllOrTimeout([stopped, closed], 1000)
+    doAssert stopped.finished and (stopped.hasError or stopped.read().len == 0)
+    doAssert closed.finished and (closed.hasError or closed.read().len == 0)
+    for hash in script.lookups: doAssert hash in script.sampled[0..3]
+    let empty = await index.searchIndex("", "")
+    doAssert not empty["running"].getBool and not empty["enabled"].getBool
+    doAssert empty["pending"].getInt == 0 and empty["resolving"].getInt == 0
+    doAssert empty["results"].len == 0 and empty["sampled"].getInt == 0 and script.samples == 2
+    await service.shutdown()
+    doAssert service.dhtHealth().pending == 0
+    parked.close()
+    other.close()
+    peer.close()
+    waiting.close()
+    a.cancelOnRecv()
+    b.cancelOnRecv()
+    a.close()
+    b.close()
+    echo "PASS: a blocked peer permits two verified results and a second sample, with 16 queued hashes and two probes"
 
 proc main() =
   let root = createTempDir("cps-index-test-", "").expandFilename
@@ -314,6 +481,9 @@ proc main() =
       let online = withTimeout(checkIndex(root / "isolated.sqlite"), 12000)
       runCps(online)
       online.read()
+      let pipeline = withTimeout(checkPipeline(root / "pipeline.sqlite"), 12000)
+      runCps(pipeline)
+      pipeline.read()
   finally:
     shutdownMtRuntime(loop)
     gEventLoopRunning = false

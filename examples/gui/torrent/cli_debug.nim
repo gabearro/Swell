@@ -11,17 +11,21 @@ import cps/transform
 import cps/eventloop
 import cps/mt/mtruntime
 import cps/bittorrent/client
-when declared(DhtPeerDials): import ./peer_diagnostics
+when declared(HolepunchExchange): import cps/bittorrent/extensions
+import ./peer_diagnostics
 import cps/bittorrent/ratelimit
 import cps/bittorrent/metainfo
 import cps/bittorrent/metadata
 import cps/bittorrent/storage
 import cps/bittorrent/utils
 import ./magnet_cache
+import ./dht_exclusions
 import ./download_policy
 import ./transfer_policy
+import ./protocol_settings
 import ./connection_settings
 import ./descriptor_budget
+import ./tracker_display
 import std/uri
 import cps/bittorrent/pieces
 import cps/bittorrent/peer
@@ -97,7 +101,7 @@ const supportsOriginals = compiles(ClientConfig(seedSource: sskFile))
 
 type
   TrackerState = object
-    url: string
+    origin: string
     status: string
     seeders: int
     leechers: int
@@ -138,6 +142,7 @@ type
     downloadDir: string
     volumeId: string
     expectedHash: string
+    originalPrivateMagnet: bool
     priorities: seq[string]
     policy: TransferPolicy
     connections: TorrentConnections
@@ -165,7 +170,7 @@ proc cloneTrackerSnapshotSeqIsolated(src: seq[TrackerState]): seq[TrackerState] 
   result = newSeq[TrackerState](src.len)
   for i in 0 ..< src.len:
     result[i] = TrackerState(
-      url: cloneStringIsolated(src[i].url),
+      origin: cloneStringIsolated(src[i].origin),
       status: cloneStringIsolated(src[i].status),
       seeders: src[i].seeders,
       leechers: src[i].leechers,
@@ -248,6 +253,9 @@ var gPexEnabled = true
 var gLsdEnabled = true
 var gUtpEnabled = true
 var gPortMappingEnabled = true
+var gIncomingPeersEnabled = true
+var gProtocols = defaultProtocols()
+var gPrivateKeys = newDhtExclusions()
 var gPauseAfterDownload = false
 var gWebSeedEnabled = true
 var gTrackerScrapeEnabled = true
@@ -336,8 +344,8 @@ proc formatRate(bytesPerSec: float): string =
   formatBytes(bytesPerSec) & "/s"
 
 proc parseEncryptionMode(modeStr: string): EncryptionMode =
-  case modeStr
-  of "disabled", "prefer_plaintext": emPreferPlaintext
+  case modeStr.toLowerAscii
+  of "prefer_plaintext": emPreferPlaintext
   of "require_encrypted": emRequireEncrypted
   of "force_rc4": emForceRc4
   else: emPreferEncrypted
@@ -392,6 +400,8 @@ proc loadSettings(): JsonNode =
       gLsdEnabled = jBool(s, "lsdEnabled", gLsdEnabled)
       gUtpEnabled = jBool(s, "utpEnabled", gUtpEnabled)
       gPortMappingEnabled = jBool(s, "portMappingEnabled", gPortMappingEnabled)
+      gIncomingPeersEnabled = jBool(s, "incomingPeersEnabled", gIncomingPeersEnabled)
+      gProtocols = loadProtocols(s)
       gPauseAfterDownload = jBool(s, "pauseAfterDownload", false)
       gWebSeedEnabled = jBool(s, "webSeedEnabled", gWebSeedEnabled)
       gTrackerScrapeEnabled = jBool(s, "trackerScrapeEnabled", gTrackerScrapeEnabled)
@@ -462,6 +472,7 @@ proc configureTransport(session: JsonNode, options: seq[string], sessionMode = f
       let mode = ["reciprocal", "round-robin", "fastest"].find(nextValue())
       if mode < 0: raise newException(ValueError, "Use reciprocal, round-robin or fastest")
       network["uploadPolicy"] = %mode
+    of "--upload-slots": network["uploadSlots"] = %nextNumber()
     of "--disk-cache-mib": network["diskCacheMiB"] = %nextNumber()
     of "--disk-pending-mib": network["diskPendingMiB"] = %nextNumber()
     of "--verify-workers": network["verifyWorkers"] = %nextNumber()
@@ -482,7 +493,8 @@ proc configureTransport(session: JsonNode, options: seq[string], sessionMode = f
   if sessionMode and (policy.len > 0 or connections["bans"].len > 0 or
                       connections.hasKey("overrideTrackers")):
     raise newException(ValueError, "Transfer options require a single source")
-  result.policy = TransferPolicy().withLimits(policy)
+  # Apply a single-source override only to the fields explicitly supplied.
+  result.policy = TransferPolicy().applyModes(gProtocols, false).withLimits(policy)
   result.connections = loadConnections(connections)
   var profile = parseConnectionProfile(network)
   if proxyOptions and profile.proxyKind == 0:
@@ -525,6 +537,27 @@ proc parseCliMagnet(source: string): auto =
 proc cliMagnetKey(magnet: typeof(parseCliMagnet(""))): string =
   when declared(MagnetLink): magnet.magnetCacheKey
   else: bytesToHex(magnet.infoHash)
+
+proc rememberPrivateSources(data: JsonNode, source: string): bool =
+  # Include paused transfers. An alternative magnet with the same hash can
+  # contain entirely different trackers and explicit peer addresses.
+  if data == nil or data.kind != JObject or not data.hasKey("torrents") or
+      data["torrents"].kind != JArray: return
+  for entry in data["torrents"]:
+    if entry.kind != JObject or not jBool(entry, "private", false): continue
+    gPrivateKeys.excludePrivate(entry{"infoHash"}.getStr, entry{"hashV1"}.getStr,
+      entry{"hashV2"}.getStr)
+    let original = entry{"magnetUri"}.getStr
+    if not original.isMagnet: continue
+    if original == source: result = true
+    # Older saved magnets may not have separate hash fields.
+    try:
+      let magnet = parseCliMagnet(original)
+      var v2 = ""
+      when declared(MagnetLink): v2 = bytesToHex(magnet.infoHashV2)
+      gPrivateKeys.excludePrivate(magnet.cliMagnetKey, "", v2)
+    except ValueError:
+      discard  # prepareSource reports malformed inputs selected for launch.
 
 proc formatVersion(info: TorrentInfo): string =
   when declared(MagnetLink):
@@ -575,13 +608,16 @@ proc sessionTransfers(data: JsonNode): seq[BridgeCommand] =
         log "[SESSION] Skipping missing .torrent file"
         continue
       cmd = transferCommand(source, savedDir)
-      if source == magnet: cmd.kind = cmdAddTorrentMagnet
+      if source == magnet:
+        cmd.kind = cmdAddTorrentMagnet
+        cmd.originalPrivateMagnet = jBool(entry, "private", false)
       if entry.hasKey("filePriorities") and entry["filePriorities"].kind == JArray:
         for pr in entry["filePriorities"]:
           let priority = pr.getStr
-          cmd.priorities.add(if priority in ["skip", "high", "sequential"]: priority else: "normal")
+          cmd.priorities.add(if priority in ["skip", "high", "sequential", "stream"]: priority else: "normal")
     cmd.expectedHash = expected
-    cmd.policy = parsePolicy(entry{"policy"}, result.len)
+    cmd.policy = parsePolicy(entry{"policy"}, result.len).applyModes(gProtocols,
+      jBool(entry, "private", false))
     cmd.downloaded = entry{"downloaded"}.getFloat
     cmd.uploaded = entry{"uploaded"}.getFloat
     try:
@@ -638,31 +674,51 @@ proc bindUtp(port: int): UtpManager =
   except CatchableError:
     return newUtpManager(0)
 
+const supportsIncomingControl = compiles(default(ClientConfig).disableIncomingPeers)
+
+proc checkIncomingSupport() =
+  when not supportsIncomingControl:
+    # Older clients create a private TCP listener when sharedListener is nil.
+    # Port zero asks the OS for a free port, so it cannot disable listening.
+    when declared(NetworkRoute):
+      if gRoute.isProxied: return
+    if not gIncomingPeersEnabled:
+      raise newException(ValueError,
+        "Disabling incoming peers requires an updated BitTorrent engine. No listener was opened.")
+
+proc boundPeerPorts(): tuple[tcp, udp: uint16] =
+  if gSharedListener != nil: result.tcp = gSharedListener.localPort.uint16
+  if gSharedUtpMgr != nil: result.udp = gSharedUtpMgr.port.uint16
+
 proc ensureSharedResources(isPrivate: bool) =
   # Called only after parsing a real, explicitly selected transfer.
   when declared(NetworkRoute):
     if gRoute.isProxied: return
+  checkIncomingSupport()
   if gIncoming == nil:
-    if gSharedListener == nil:
-      gSharedListener = bindTcp(configuredPort().int)
-    let port = gSharedListener.localPort()
+    let port = configuredPort().int
+    if gIncomingPeersEnabled and gSharedListener == nil:
+      gSharedListener = bindTcp(port)
     if gUtpEnabled:
       try:
-        gSharedUtpMgr = bindUtp(port)
+        # Outgoing uTP and introductions still share a stable UDP endpoint
+        # when unsolicited connections and the TCP listener are disabled.
+        gSharedUtpMgr = bindUtp(if gSharedListener == nil: port else: gSharedListener.localPort())
         gSharedUtpMgr.start()
       except CatchableError as e:
         if gSharedUtpMgr != nil: gSharedUtpMgr.close()
         gSharedUtpMgr = nil
         log "[NETWORK] uTP unavailable: " & e.msg
     gIncoming = startIncomingPeers(gSharedListener, gSharedUtpMgr, addr gClients,
-                                   maxPending = gPeerBudget.pendingPeerLimit)
-    log "[NETWORK] Listening on TCP " & $port &
-      (if gSharedUtpMgr != nil: ", uTP " & $gSharedUtpMgr.port else: "")
-    if gPortMappingEnabled:
+                                   maxPending = gPeerBudget.pendingPeerLimit,
+                                   enabled = gIncomingPeersEnabled)
+    let ports = boundPeerPorts()
+    log "[NETWORK] TCP " & (if ports.tcp == 0: "disabled" else: $ports.tcp) &
+      ", uTP " & (if ports.udp == 0: "off" else: $ports.udp)
+    if gPortMappingEnabled and (ports.tcp != 0 or ports.udp != 0):
       try:
         gNatMgr = newNatManager()
-        let udpPort = if gSharedUtpMgr != nil: gSharedUtpMgr.port.uint16 else: 0'u16
-        gPortMapping = newPortMappingSession(gNatMgr, port.uint16, udpPort,
+        gPortMapping = newPortMappingSession(gNatMgr, ports.tcp, ports.udp,
                                              gUtpEnabled, reportPortMapping)
         gNatDiscovery = gPortMapping.start()
       except CatchableError as e:
@@ -672,12 +728,28 @@ proc ensureSharedResources(isPrivate: bool) =
   when declared(newLsdDispatcher):
     if not isPrivate and gLsdEnabled and gSharedLsdSock == nil:
       try:
-        gLsdDispatcher = newLsdDispatcher(proc(hash: array[20, byte]): TorrentClient =
-          gIncoming.findClientByInfoHash(hash))
+        when compiles(ClientConfig().sharedLsd):
+          gLsdDispatcher = newLsdDispatcher(nil)
+        else:
+          gLsdDispatcher = newLsdDispatcher(proc(hash: array[20, byte]): TorrentClient =
+            gIncoming.findClientByInfoHash(hash))
         gSharedLsdSock = gLsdDispatcher.socket
       except CatchableError as e:
         gLsdEnabled = false
         log "[NETWORK] Local discovery unavailable: " & e.msg
+
+proc retireSockets(): CpsVoidFuture =
+  # Closing the transports wakes both accept loops. Drain their callbacks
+  # and in-progress handshakes before tearing down the runtime.
+  if gSharedListener != nil: gSharedListener.close()
+  if gSharedUtpMgr != nil: gSharedUtpMgr.close()
+  let dispatcher = move gIncoming
+  when declared(newLsdDispatcher):
+    let lsd = move gLsdDispatcher
+    if lsd != nil:
+      lsd.close()
+      when compiles(lsd.join()): return waitAll([dispatcher.join(), lsd.join()])
+  dispatcher.join()
 
 proc stopLiveTransfers(): CpsVoidFuture {.cps.} =
   gClosingNetwork = true
@@ -692,18 +764,13 @@ proc stopLiveTransfers(): CpsVoidFuture {.cps.} =
   gClientRuns.setLen(0)
   gClients.clear()
   gPeerBudget.clearTransfers()
-  if gSharedListener != nil: gSharedListener.close()
-  if gSharedUtpMgr != nil: gSharedUtpMgr.close()
-  when declared(newLsdDispatcher):
-    if gLsdDispatcher != nil: gLsdDispatcher.close()
-    gLsdDispatcher = nil
+  await retireSockets()
   if gPortMapping != nil:
     try:
       await gPortMapping.stop()
     except CatchableError as e:
       log "[NAT] Shutdown failed: " & e.msg
     gPortMapping = nil
-  gIncoming = nil
   gSharedListener = nil
   gSharedUtpMgr = nil
   gSharedLsdSock = nil
@@ -728,9 +795,11 @@ proc parseBandwidth(value, unit: string): int =
     0
 
 proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
+  checkIncomingSupport()
+  let ports = boundPeerPorts()
   result = ClientConfig(
     downloadDir: (if cmd.downloadDir.len > 0: cmd.downloadDir else: gDownloadDir).expandTilde,
-    listenPort: (if gSharedListener == nil: 0'u16 else: gSharedListener.localPort.uint16),
+    listenPort: (if ports.tcp != 0: ports.tcp else: ports.udp),
     maxPeers: (try: parseInt(gMaxPeers) except: 50),
     downloadBandwidth: parseBandwidth(gDownloadBandwidth, gDownloadBandwidthUnit),
     uploadBandwidth: parseBandwidth(gUploadBandwidth, gUploadBandwidthUnit),
@@ -743,7 +812,6 @@ proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
     enableTrackerScrape: gTrackerScrapeEnabled,
     enableHolepunch: gHolepunchEnabled and gUtpEnabled and gSharedUtpMgr != nil and not privateTorrent,
     encryptionMode: parseEncryptionMode(gEncryptionMode),
-    enableRacing: true,
     maxRacersPerBlock: 3,
     raceSlowPeerSec: 5.0,
     enableOptimisticVerification: declared(optimisticBytes),
@@ -754,9 +822,21 @@ proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
     sharedLsdSock: (if privateTorrent: nil else: gSharedLsdSock),
     sharedNatMgr: gNatMgr
   )
+  when supportsIncomingControl:
+    result.disableIncomingPeers = not gIncomingPeersEnabled
+  result.applyProtocols(gProtocols)
   gNetwork.applyNetwork(result, sessionDir.expandTilde)
+  when defined(torrentHolepunchFixture) and compiles(result.allowLocalMagnetPeers):
+    # Only the isolated interoperability harness can dial a loopback x.pe.
+    result.allowLocalMagnetPeers = result.route.bindAddress in ["127.0.0.1", "::1"] and
+      not result.route.isProxied
+  when compiles(result.sharedLsd):
+    if result.enableLsd: result.sharedLsd = gLsdDispatcher
   result.applyConnectionRules(cmd.connections, cmd.policy, cmd.downloaded, cmd.uploaded)
   if privateTorrent:
+    if cmd.kind == cmdAddTorrentMagnet:
+      result.enableWebSeed = false
+      when compiles(result.disableMagnetPeers): result.disableMagnetPeers = true
     when compiles(result.peerCacheDir): result.peerCacheDir = ""
     when declared(replaceTrackers):
       result.overrideTrackers = false
@@ -771,7 +851,10 @@ proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
   when declared(newDhtService):
     if result.enableDht:
       if gDht == nil:
-        when compiles(newDhtService(route = gRoute, readOnly = result.dhtReadOnly)):
+        when declared(DhtFeatures):
+          gDht = newDhtService(statePath = sessionDir.expandTilde / "dht.dat",
+            route = gRoute, readOnly = result.dhtReadOnly, features = result.dhtFeatures)
+        elif compiles(newDhtService(route = gRoute, readOnly = result.dhtReadOnly)):
           gDht = newDhtService(statePath = sessionDir.expandTilde / "dht.dat",
             route = gRoute, readOnly = result.dhtReadOnly)
         elif declared(NetworkRoute):
@@ -816,11 +899,18 @@ proc snapshotTrackers(client: TorrentClient): seq[TrackerState] =
   for url in trackers.keys:
     addUrl(url)
   for url in urls:
-    let tr = trackers.getOrDefault(url, TrackerRuntime(
-      url: url, status: if client.state == csStopped: "disabled" else: "updating"))
+    let tr = trackers.getOrDefault(url, TrackerRuntime(seeders: -1, leechers: -1))
+    # Keep both the original URL and any echoed credentials off the mailbox.
     result.add(TrackerState(
-      url: url, status: tr.status, seeders: tr.seeders,
-      leechers: tr.leechers, errorText: tr.errorText))
+      origin: trackerOrigin(url),
+      status: client.trackerStatus(url, tr.status, client.state in {csStopped, csStopping}),
+      seeders: tr.seeders, leechers: tr.leechers, errorText: trackerErrorLabel(trackerProblem(tr))))
+
+proc trackerLine(ts: TrackerState): string =
+  result = "[TRACKER] " & ts.origin & " → " & ts.status
+  if ts.seeders > 0 or ts.leechers > 0:
+    result.add " (S:" & $ts.seeders & " L:" & $ts.leechers & ")"
+  if ts.errorText.len > 0: result.add " err: " & ts.errorText
 
 proc diskSummary(client: TorrentClient): string =
   ## Called on the transfer executor. Aligned v2 pieces and hybrid padding
@@ -859,6 +949,25 @@ type PeerSummarySnapshot = object
   when declared(DhtPeerDials):
     dials: DhtPeerDials
     closures: seq[PeerRecord]
+  when declared(HolepunchExchange):
+    exchange: HolepunchExchange
+    capable, punchedInbound, punchedOutbound: int
+
+when declared(HolepunchExchange):
+  proc countRoute(s: var PeerSummarySnapshot, p: PeerConn) =
+    if p.extensions.supportsExtension("ut_holepunch"): inc s.capable
+    if p.transport == ptUtp and p.livePeerSource == srcHolepunch:
+      if p.inbound: inc s.punchedInbound
+      else: inc s.punchedOutbound
+
+  proc holepunchSummary(s: PeerSummarySnapshot): string =
+    let e = s.exchange
+    " | BEP55 capable=" & $s.capable & " queued=" & $e.requests &
+      " connects=" & $e.connects & " declined=" & $e.declines &
+      " invitations=" & $e.invitations & " directWins=" & $e.directWins &
+      " activeInbound=" & $s.punchedInbound & " activeOutbound=" & $s.punchedOutbound &
+      " | DHT unhinted=" & $e.probes & " connects=" & $e.probeConnects &
+      " declined=" & $e.probeDeclines & " handshakes=" & $e.probeSuccesses
 
 when declared(DhtPeerDials):
   proc peerSummary(dials: DhtPeerDials, events: seq[PeerRecord]): string =
@@ -906,6 +1015,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
           if gPeerStats:
             diagnostics.dials = client.dhtDials
             diagnostics.closures = client.recentPeerEvents()
+            when declared(HolepunchExchange):
+              diagnostics.exchange = client.hp.exchange
         if client.pieceMgr != nil:
           sample.floatParam3 = client.pieceMgr.downloaded.float
           sample.floatParam4 = client.pieceMgr.uploaded.float
@@ -914,6 +1025,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
         sample.protocolHolepunchAttempts = client.hp.attempts
         sample.protocolHolepunchSuccesses = client.hp.successes
         for p in client.activePeers:
+          when declared(HolepunchExchange):
+            if gPeerStats: diagnostics.countRoute(p)
           if p.transport == ptUtp: inc sample.protocolUtpPeers
           else: inc sample.protocolTcpPeers
         sample.intParam2 = sample.protocolUtpPeers + sample.protocolTcpPeers
@@ -921,7 +1034,9 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
         unlock(client.mtx)
       when declared(DhtPeerDials):
         if gPeerStats:
-          let summary: string = peerSummary(diagnostics.dials, diagnostics.closures)
+          var summary: string = peerSummary(diagnostics.dials, diagnostics.closures)
+          when declared(HolepunchExchange):
+            summary.add(holepunchSummary(diagnostics))
           if summary != lastPeerSummary:
             lastPeerSummary = summary
             log "[PEERS " & $torrentId & "] " & summary
@@ -999,6 +1114,55 @@ proc loadSource(cmd: BridgeCommand): CpsFuture[PreparedSource] =
   # Capture one command, independent of the command processor's next batch.
   spawnBlocking(proc(): PreparedSource {.gcsafe.} = prepareSource(cmd))
 
+proc privateSource(cmd: BridgeCommand, source: PreparedSource): bool =
+  # Complete this check before opening sockets or attaching shared discovery.
+  if cmd.kind == cmdAddTorrentMagnet:
+    let magnet = source.magnet
+    if not cmd.originalPrivateMagnet:
+      var known = gPrivateKeys.excludes(magnet.infoHash)
+      when declared(MagnetLink):
+        known = known or gPrivateKeys.excludes(magnet.infoHashV2.truncated)
+      if known:
+        raise newException(ValueError, "Private torrent. Resume its original saved source.")
+    elif source.meta == nil:
+      if magnet.trackers.len == 0:
+        raise newException(ValueError, "Private magnet has no original tracker. Restore the .torrent file.")
+      when declared(NetworkRoute):
+        if gRoute.isProxied:
+          var usable = false
+          for tracker in magnet.trackers:
+            try:
+              let url = parseUri(tracker)
+              if url.scheme.toLowerAscii in ["http", "https"] and url.hostname.len > 0:
+                usable = true
+                break
+            except ValueError: discard
+          if not usable:
+            raise newException(ValueError, "The original trackers cannot use this proxy.")
+      return true
+  if source.meta != nil and source.meta.info.isPrivate:
+    let info {.cursor.} = source.meta.info
+    var v1, v2: string
+    when declared(MagnetLink):
+      if info.hasV1: v1 = bytesToHex(info.infoHashV1)
+      v2 = bytesToHex(info.infoHashV2)
+    gPrivateKeys.excludePrivate(info.magnetCacheKey, v1, v2)
+    return true
+
+proc discoveryClient(cmd: BridgeCommand, source: PreparedSource, config: ClientConfig): TorrentClient =
+  let magnet = source.magnet
+  when declared(MagnetLink):
+    var link = magnet
+    when compiles(link.peerHints):
+      if cmd.originalPrivateMagnet: link.peerHints = @[]
+    result = newMagnetClient(link, config)
+  else:
+    result = newMagnetClient(magnet.infoHash, magnet.trackers, magnet.displayName,
+                             config, magnet.selectedFiles)
+  if cmd.originalPrivateMagnet:
+    result.isPrivate = true
+    result.metainfo.info.isPrivate = true
+
 proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
   let magnet = source.magnet
   let hash = if source.meta != nil: source.meta.info.infoHash else: magnet.infoHash
@@ -1012,7 +1176,7 @@ proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
     when declared(alternateInfoHash): other = active.metainfo.info.alternateInfoHash
     if active.metainfo.info.infoHash in [hash, alternate] or other in [hash, alternate]:
       raise newException(ValueError, "Torrent already active: " & bytesToHex(hash))
-  let privateTorrent = source.meta != nil and source.meta.info.isPrivate
+  let privateTorrent = cmd.privateSource(source)
   ensureSharedResources(privateTorrent)
   let config = buildConfig(cmd, privateTorrent)
   var priorities = cmd.priorities
@@ -1028,8 +1192,7 @@ proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
         for index in magnet.selectedFiles:
           if index in 0 ..< priorities.len: priorities[index] = "normal"
   else:
-    when declared(MagnetLink): tc = newMagnetClient(magnet, config)
-    else: tc = newMagnetClient(hash, magnet.trackers, magnet.displayName, config, magnet.selectedFiles)
+    tc = cmd.discoveryClient(source, config)
   when declared(configureFiles):
     tc.configureFiles(priorities)
   else:
@@ -1151,8 +1314,9 @@ Options for SOURCE or --session apply only to this run
   --persist-peers         Remember public peers, off by default and with proxies
   --no-persist-peers      Disable saved peer history for this run
   --dht-read-only         Lookups only when DHT is enabled
-  --peer-stats            DHT handshakes and recent closure counts by source and stage
+  --peer-stats            DHT and holepunch outcomes, recent closures by source and stage
   --upload-policy reciprocal|round-robin|fastest
+  --upload-slots 0..64         Per torrent (0 = automatic, 4 = classic)
   --disk-cache-mib 0..512  --disk-pending-mib 1..1024
   --verify-workers 1..8    --write-workers 1..4
 
@@ -1241,12 +1405,14 @@ proc main() =
   var torrentsToStart: seq[BridgeCommand]
   try:
     let session = loadSettings()
+    let originalPrivate = rememberPrivateSources(session, args[0])
     let sessionMode = args[0] == "--session"
     let overrides = configureTransport(session, args[firstOption ..< args.len], sessionMode)
     if sessionMode:
       torrentsToStart = sessionTransfers(session)
     else:
       var source = transferCommand(args[0], outputDir)
+      source.originalPrivateMagnet = originalPrivate
       source.policy = overrides.policy
       source.connections = overrides.connections
       torrentsToStart.add(move source)
@@ -1360,19 +1526,14 @@ proc main() =
             var changed = evt.trackerSnapshot.len != info.trackerStates.len
             if not changed:
               for j in 0 ..< evt.trackerSnapshot.len:
-                if evt.trackerSnapshot[j].status != info.trackerStates[j].status or
+                if evt.trackerSnapshot[j].origin != info.trackerStates[j].origin or
+                   evt.trackerSnapshot[j].status != info.trackerStates[j].status or
                    evt.trackerSnapshot[j].errorText != info.trackerStates[j].errorText:
                   changed = true
                   break
             if changed:
               info.trackerStates = evt.trackerSnapshot
-              for ts in info.trackerStates:
-                var line = "[TRACKER] " & parseUri(ts.url).hostname & " → " & ts.status
-                if ts.seeders > 0 or ts.leechers > 0:
-                  line.add " (S:" & $ts.seeders & " L:" & $ts.leechers & ")"
-                if ts.errorText.len > 0:
-                  line.add " err: " & ts.errorText
-                log line
+              for ts in info.trackerStates: log trackerLine(ts)
 
           torrentInfo[evt.torrentId] = info
 

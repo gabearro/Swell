@@ -35,7 +35,7 @@ Send `Authorization: Bearer <session-key>` on every API request. This is a priva
 | `offset` | Zero-based offset, default 0. |
 | `limit` | Page size from 1 to 100, default 50. |
 
-The JSON page includes `total`, `matching`, `offset`, `limit`, aggregate `downloadRate` and `uploadRate` in bytes per second and queue-ordered `items`. Each item carries the stable transfer `id`, a zero-based `position`, `name`, `state`, `priority`, `progress` from zero to one, `progressKind`, byte size `bytes`, per-transfer rates, `peers` and eligibility flags `canPause`, `canResume` and `canQueue`. Progress follows the Mac sidebar, including metadata, verification and file selections. When present, `earlierBefore` and `laterBefore` are insertion targets for one-step moves. Always use IDs from a fresh page.
+The JSON page includes `total`, `matching`, `offset`, `limit`, aggregate `downloadRate` and `uploadRate` in bytes per second and queue-ordered `items`. Each item carries the stable transfer `id`, a zero-based `position`, `name`, `state`, `priority`, `progress` from zero to one, `progressKind`, byte size `bytes`, per-transfer rates, `peers` and eligibility flags `canPause`, `canResume` and `canQueue`. Progress follows the Mac transfer table, including metadata, verification and file selections. When present, `earlierBefore` and `laterBefore` are insertion targets for one-step moves. Always use IDs from a fresh page.
 
 ### POST /api/v1/commands
 

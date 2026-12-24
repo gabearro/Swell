@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 enum PiecePalette {
-    static let verified = Color(red: 0.188, green: 0.820, blue: 0.345)
-    static let optimistic = Color(red: 0.188, green: 0.835, blue: 0.784)
+    static let verified = Color(red: 0.10, green: 0.69, blue: 0.43)
+    static let optimistic = Color(red: 0.12, green: 0.74, blue: 0.83)
     static let pending = Color(red: 1.0, green: 0.62, blue: 0.04)
     static let partial = Color(red: 0.369, green: 0.361, blue: 0.902)
     static let failed = Color(red: 1.0, green: 0.263, blue: 0.227)
@@ -373,12 +373,12 @@ struct PieceMapView: View, Equatable {
     private var failedColor: Color { PiecePalette.failed }
     private var emptyColor: Color { isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.09) }
 
-    private var textPrimary: Color { isDark ? Color(red: 0.96, green: 0.96, blue: 0.97) : Color.black.opacity(0.85) }
-    private var textSecondary: Color { isDark ? Color(red: 0.66, green: 0.66, blue: 0.69) : Color.black.opacity(0.55) }
-    private var textMuted: Color { isDark ? Color(red: 0.54, green: 0.54, blue: 0.57) : Color.gray }
-    private var textSubtle: Color { isDark ? Color(red: 0.44, green: 0.44, blue: 0.47) : Color.black.opacity(0.25) }
-    private var divider: Color { isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04) }
-    private var headerBg: Color { isDark ? Color.white.opacity(0.02) : Color.black.opacity(0.015) }
+    private var textPrimary: Color { .primary }
+    private var textSecondary: Color { .secondary }
+    private var textMuted: Color { .secondary }
+    private var textSubtle: Color { .secondary }
+    private var divider: Color { Color(nsColor: .separatorColor) }
+    private var headerBg: Color { .clear }
 
     // MARK: - Number Formatting
 
@@ -406,9 +406,13 @@ struct PieceMapView: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Header(data: data, count: pieceCount, dark: isDark).equatable()
-            Explorer(map: self, activity: PieceActivity(requests, pieceCount: pieceCount))
+        let activity = PieceActivity(requests, pieceCount: pieceCount)
+        GeometryReader { area in
+            let compact = area.size.height < 370
+            VStack(spacing: 0) {
+                if !compact { Header(data: data, count: pieceCount, dark: isDark).equatable() }
+                Explorer(map: self, activity: activity, compact: compact, narrow: area.size.width < 670)
+            }
         }
     }
 
@@ -797,6 +801,9 @@ struct PieceMapView: View, Equatable {
     private struct Explorer: View {
         let map: PieceMapView
         let activity: PieceActivity
+        let compact: Bool
+        let narrow: Bool
+        @MapState private var showingCounts = false
         @MapState private var pointer = Pointer()
         @MapState private var navigation = Navigation()
         @FocusState private var gridFocused: Bool
@@ -848,23 +855,48 @@ struct PieceMapView: View, Equatable {
             }
         }
 
+        private var counts: some View {
+            Button {
+                showingCounts.toggle()
+            } label: {
+                Label("Piece Summary", systemImage: "chart.bar.xaxis")
+            }
+            .help("Piece counts, verification and color key")
+            .popover(isPresented: $showingCounts) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Piece Summary").font(.headline).padding(.horizontal, 14)
+                    Header(data: map.data, count: map.pieceCount, dark: map.isDark)
+                }
+                .padding(.top, 14)
+                .frame(width: 364)
+            }
+        }
+
         private var controls: some View {
-            VStack(spacing: 7) {
-                Pickers(layer: $navigation.layer, pitch: $navigation.pitch)
-                HStack(spacing: 8) {
-                    JumpField(owner: map.transferID, count: map.pieceCount) { select($0, reveal: true) }
-                    Spacer(minLength: 0)
-                    Button {
-                        select(activity.next(after: selected), reveal: true)
-                    } label: {
-                        Label("Next active", systemImage: "scope")
+            VStack(spacing: 5) {
+                let layout = narrow ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    Pickers(layer: $navigation.layer, pitch: $navigation.pitch)
+                    HStack(spacing: 8) {
+                        JumpField(owner: map.transferID, count: map.pieceCount) { select($0, reveal: true) }
+                        if narrow { Spacer(minLength: 0) }
+                        Button {
+                            select(activity.next(after: selected), reveal: true)
+                        } label: {
+                            Label("Next Active", systemImage: "scope")
+                        }
+                        .disabled(activity.active.isEmpty)
+                        .help("Jump to the next piece with outstanding block requests, wrapping to the first")
+                        if compact {
+                            if narrow { counts.labelStyle(.iconOnly) }
+                            else { counts.labelStyle(.titleOnly) }
+                        }
                     }
-                    .disabled(activity.active.isEmpty)
-                    .help("Jump to the next piece with outstanding block requests, wrapping to the first")
+                    .fixedSize(horizontal: !narrow, vertical: false)
                 }
                 legend
             }
-            .font(.system(size: 11))
+            .font(.caption)
             .controlSize(.small)
             .lineLimit(1)
         }
@@ -876,7 +908,7 @@ struct PieceMapView: View, Equatable {
                     Text("\(activity.active.count) active")
                         .help("Cyan dots mark pieces with outstanding requests.")
                     Spacer(minLength: 0)
-                    Text("Click to pin · Arrows to move").foregroundStyle(.secondary)
+                    Text("Arrow keys move the selection").foregroundStyle(.secondary)
                 }
             } else {
                 let colors = layer.palette(dark: map.isDark)
@@ -973,7 +1005,7 @@ struct PieceMapView: View, Equatable {
 
         var body: some View {
             let recent = recentCheckIndices(map.recentChecks, pieceCount: map.pieceCount)
-            VStack(spacing: 8) {
+            VStack(spacing: compact ? 4 : 8) {
                 controls
                 if unavailable {
                     Text("No peer availability data yet.")
@@ -988,10 +1020,10 @@ struct PieceMapView: View, Equatable {
                     }
                 }
                 Divider()
-                Inspector(map: map, activity: activity, pointer: pointer, selected: selected) { select(nil) }
+                Inspector(map: map, activity: activity, pointer: pointer, selected: selected, compact: compact) { select(nil) }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.vertical, compact ? 5 : 9)
             .onChange(of: layer) { _, _ in
                 pointer.show(nil)
                 if selected != nil { navigation.jump += 1 }
@@ -1059,6 +1091,7 @@ struct PieceMapView: View, Equatable {
         let activity: PieceActivity
         @ObservedObject var pointer: Pointer
         let selected: Int?
+        var compact = false
         let clear: () -> Void
         @StateObject private var cache = PieceFileIndex.Cache()
         @MapState private var showDetails = false
@@ -1166,7 +1199,7 @@ struct PieceMapView: View, Equatable {
                         Text("Piece \(piece + 1) · \(map.status(piece))")
                             .fontWeight(.medium)
                         Text(summary(piece)).foregroundStyle(.secondary)
-                        if let range = map.byteRange(piece, in: files),
+                        if !compact, let range = map.byteRange(piece, in: files),
                            let first = files.matches(range).first {
                             Text(first.path).truncationMode(.middle).foregroundStyle(.secondary)
                                 .help(first.path)
@@ -1191,13 +1224,13 @@ struct PieceMapView: View, Equatable {
                             .accessibilityLabel("Clear selection")
                     }
                 } else {
-                    Text("Hover over a piece to inspect it. Click to see details.")
+                    Text("Hover for piece information or click to pin it.")
                         .foregroundStyle(.secondary).lineLimit(2)
                 }
             }
             .font(.system(size: 11))
             .controlSize(.small)
-            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: compact ? 30 : 46, alignment: .leading)
             .task(id: layoutOwner) {
                 guard let owner = layoutOwner else {
                     if decoded != nil { decoded = nil }

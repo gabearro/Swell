@@ -286,35 +286,38 @@ struct RemoteSettingsSection: View {
     @ObservedObject private var remote = RemoteControl.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("REMOTE CONTROL").font(.system(size: 10, weight: .bold))
-                .tracking(0.8).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 9) {
-                Toggle("Control transfers in a web browser", isOn: Binding(
-                    get: { remote.running },
-                    set: { enabled in
-                        if enabled { remote.start(store) } else { remote.stop() }
-                    }))
-                Text("This Mac only. Changes apply immediately. Turning this off or quitting the app ends access.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let url = remote.endpoint {
-                    HStack {
-                        Link(url.absoluteString, destination: url)
-                            .font(.system(size: 12, design: .monospaced))
-                        Spacer()
-                        Button("Copy key") { remote.copyKey() }
-                    }
-                    Text("Anyone with the key can add magnets and manage transfers. Keep it private.")
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !remote.status.isEmpty {
-                    Text(remote.status).font(.caption).foregroundStyle(remote.running ? Color.secondary : .orange)
-                        .fixedSize(horizontal: false, vertical: true)
+        Section {
+            Toggle("Control transfers in a web browser", isOn: Binding(
+                get: { remote.running },
+                set: { enabled in
+                    if enabled { remote.start(store) } else { remote.stop() }
+                }))
+                .toggleStyle(.switch)
+            if let url = remote.endpoint {
+                HStack {
+                    Link(url.absoluteString, destination: url)
+                        .monospacedDigit()
+                    Spacer()
+                    Button("Copy Key") { remote.copyKey() }
+                        .help("Copy the current private session key")
                 }
             }
-            .font(.system(size: 12))
-            .toggleStyle(.checkbox)
-            .padding(14).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+            if !remote.status.isEmpty {
+                if remote.running {
+                    Text(remote.status).foregroundStyle(.secondary)
+                } else {
+                    Label(remote.status, systemImage: "exclamationmark.triangle")
+                }
+            }
+        } header: {
+            Text("Remote control")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("This Mac only. Changes apply immediately. Turning this off or quitting the app ends access.")
+                if remote.endpoint != nil {
+                    Text("Anyone with the key can add magnets and manage transfers. Keep it private.")
+                }
+            }
         }
     }
 }

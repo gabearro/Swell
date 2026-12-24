@@ -11,7 +11,7 @@ type
     proxyKind*, proxyPort*: int
     blocklistPath*, locationsPath*: string
     dhtReadOnly*, persistPeers*: bool
-    uploadPolicy*, diskCacheMiB*, diskPendingMiB*, verifyWorkers*, writeWorkers*: int
+    uploadPolicy*, uploadSlots*, diskCacheMiB*, diskPendingMiB*, verifyWorkers*, writeWorkers*: int
     error*: string
   PreparedNetwork* = ref object
     profile*: ConnectionProfile
@@ -74,7 +74,7 @@ proc profileJson*(p: ConnectionProfile): JsonNode =
     "proxyKind": p.proxyKind, "proxyHost": p.proxyHost, "proxyPort": p.proxyPort,
     "proxyUsername": p.proxyUsername, "blocklistPath": p.blocklistPath,
     "locationsPath": p.locationsPath, "dhtReadOnly": p.dhtReadOnly,
-    "persistPeers": p.persistPeers, "uploadPolicy": p.uploadPolicy,
+    "persistPeers": p.persistPeers, "uploadPolicy": p.uploadPolicy, "uploadSlots": p.uploadSlots,
     "diskCacheMiB": p.diskCacheMiB, "diskPendingMiB": p.diskPendingMiB,
     "verifyWorkers": p.verifyWorkers, "writeWorkers": p.writeWorkers}
   if p.error.len > 0: result["error"] = %p.error
@@ -118,6 +118,7 @@ proc parseConnectionProfile*(input: JsonNode, current = defaultConnectionProfile
   result.dhtReadOnly = node.flag("dhtReadOnly")
   result.persistPeers = node.flag("persistPeers")
   result.uploadPolicy = node.number("uploadPolicy", 0, 2)
+  result.uploadSlots = node.number("uploadSlots", 0, 64)
   result.diskCacheMiB = node.number("diskCacheMiB", 0, 512, 32)
   result.diskPendingMiB = node.number("diskPendingMiB", 1, 1024, 64)
   result.verifyWorkers = node.number("verifyWorkers", 1, 8, 2)
@@ -161,6 +162,7 @@ proc applyNetwork*(network: PreparedNetwork, cfg: var ClientConfig, root: string
     cfg.peerLocations = network.locations
   when compiles(cfg.dhtReadOnly): cfg.dhtReadOnly = p.dhtReadOnly
   when declared(UploadSlotPolicy): cfg.uploadPolicy = UploadSlotPolicy(p.uploadPolicy)
+  when compiles(cfg.uploadSlots): cfg.uploadSlots = p.uploadSlots
   when compiles(cfg.peerCacheDir):
     if p.persistPeers and p.proxyKind == 0: cfg.peerCacheDir = root / "Peers"
     else: cfg.peerCacheDir = ""

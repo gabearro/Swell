@@ -12,7 +12,7 @@ struct TorrentLibraryTests {
             return 0.2126 * value.linearRed + 0.7152 * value.linearGreen + 0.0722 * value.linearBlue
         }
         for dark in [true, false] {
-            // The selected row is the lightest dark or darkest light surface.
+            // Check the lightest dark and darkest light neutral surfaces.
             let background = dark ? Color(white: 0.27) : Color(white: 0.90)
             let b = luminance(background)
             for state in ["downloading", "working", "selected", "paused", "checking", "moving", "error"] {
@@ -112,6 +112,9 @@ struct TorrentLibraryTests {
         precondition(state.holepunchNotice.contains("Enable uTP"))
         state.utpEnabled = true
         state.pexEnabled = false
+        state.dhtEnabled = true
+        precondition(state.holepunchNotice.contains("public DHT peers"))
+        state.dhtEnabled = false
         precondition(state.holepunchNotice.contains("Enable PEX"))
         state.pexEnabled = true
         precondition(state.holepunchNotice.contains("Private torrents"))
@@ -198,6 +201,11 @@ struct TorrentLibraryTests {
         patch(38, "Discovering...")
         precondition(state.mappingStatus == .discovering && state.portMappingEnabled)
         precondition(!state.mappingHelp.contains("49002") && !state.mappingHelp.contains("removal"))
+        state.incomingPeersEnabled = false
+        state.utpEnabled = true
+        precondition(state.mappingPreferenceHint.contains("UDP"))
+        state.utpEnabled = false
+        precondition(state.mappingPreferenceHint.contains("No ports"))
     }
 
     static func testOverview() {
@@ -302,6 +310,13 @@ struct TorrentLibraryTests {
         precondition(torrent.holepunchActiveLabel == "0 active peers")
         torrent.protocolHolepunchActive = 1
         precondition(torrent.holepunchActiveLabel == "1 active peer")
+        torrent.protocolDhtProbes = 5
+        torrent.protocolDhtDeclines = 2
+        torrent.protocolDhtConnects = 1
+        precondition(torrent.dhtRelayLabel == "5 requests · 2 declined · 0 connected")
+        precondition(torrent.dhtRelayHelp.contains("1 CONNECT reply"))
+        torrent.protocolDhtIntroduced = 1
+        precondition(torrent.dhtRelayLabel.hasSuffix("1 connected"))
         precondition(torrent.holepunchStatusLabel == "2 connections from 4 attempts")
         torrent.protocolHolepunchLastError = "NoSupport"
         precondition(torrent.holepunchErrorLabel == "Peer does not support hole punching")
@@ -910,6 +925,226 @@ struct TorrentLibraryTests {
         print("PASS: file and magnet confirmations, preserved drafts and queued external opens")
     }
 
+    @MainActor static func testLibraryPresentation() {
+        let suite = "dev.cps.cpstorrent.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controls = TorrentLibraryControls(defaults: defaults)
+        let store = GUIStore()
+        let location = TorrentLocationFlow()
+        let before = TransferSnapshot(store: store, controls: controls, location: location).context
+        let summary = LibrarySummary(before, total: 0)
+        precondition(!before.compactRows)
+        controls.compactRows = true
+        precondition(TorrentLibraryControls(defaults: defaults).compactRows)
+        precondition(before != before.current)
+        precondition(summary != LibrarySummary(before.current, total: 0))
+        controls.compactRows = false
+        precondition(!TorrentLibraryControls(defaults: defaults).compactRows)
+        // The layout can change without changing any selection or counters.
+        // The split view must replace its sidebar on that change alone.
+        controls.tableLayout = true
+        precondition(before != before.current)
+        precondition(summary != LibrarySummary(before.current, total: 0))
+        var previous = LibrarySummary(before.current, total: 0)
+        func changesToolbar(_ change: () -> Void) {
+            change()
+            let next = LibrarySummary(before.current, total: 0)
+            precondition(previous != next)
+            previous = next
+        }
+        // The toolbar changes even when both filters show zero transfers.
+        changesToolbar { controls.filter = .paused }
+        changesToolbar { controls.filter = .seeding }
+        changesToolbar { controls.group = .tag("Linux") }
+        changesToolbar { controls.group = .tag("Images") }
+        changesToolbar { controls.presentation = .list }
+        changesToolbar { controls.sort(by: .download) }
+        changesToolbar { controls.reversed.toggle() }
+        controls.clearFilters()
+        controls.sort(by: .queue)
+        controls.tableLayout = false
+        precondition(summary == LibrarySummary(before.current, total: 0))
+        typealias Artwork = TransferArtwork
+        precondition(Artwork(name: "directory/Install.ISO") == .disk)
+        precondition(Artwork(name: "Image.img.xz") == .archive)
+        precondition(Artwork(name: "Demo.mov") == .film)
+        precondition(Artwork(name: "README") == .document)
+        precondition(Artwork(name: "Release", fallback: .package) == .package)
+        precondition(Artwork.disk.image === Artwork(name: "Other.iso").image)
+        precondition(Artwork.disk.image.size.width >= 32)
+        print("PASS: row density persistence, toolbar updates and file artwork reuse")
+    }
+
+    @MainActor static func testTransferTable() {
+        var state = GUIState()
+        var a = Torrent(id: 12, name: "Linux 12", state: "downloading", progress: 0.3,
+                        downloadRate: 1_000, uploadRate: 70, totalSize: 2_000, peerCount: 6, eta: "2s")
+        a.wantedRemaining = 1_400
+        a.queuePosition = 1
+        a.tags = "Linux, Installers"
+        var b = Torrent(id: 20, name: "Alpine", state: "seeding", progress: 1,
+                        uploadRate: 400, totalSize: 500, peerCount: 3)
+        b.queuePosition = 2
+        b.tags = "linux"
+        var c = Torrent(id: 31, name: "Archive", state: "error", totalSize: 700)
+        c.queuePosition = 3
+        state.torrents = [a, b, c]
+        state.selectedTorrentId = 12
+        let store = GUIStore(initial: state)
+        let controls = TorrentLibraryControls()
+        let location = TorrentLocationFlow()
+        func browser() -> TransferTable {
+            let transfers = store.state.torrents
+            let rows = controls.index.rows(transfers, order: controls.order, query: controls.query,
+                                           filter: controls.filter, group: controls.group,
+                                           reversed: controls.reversed)
+            let selection = LibrarySelection(id: store.state.selectedTorrentId, rows: rows,
+                                             total: transfers.count, selected: controls.selected)
+            let library = LibraryCommandContext(store: store, controls: controls, location: location,
+                                                rows: rows, ids: selection.visible, torrents: transfers)
+            return TransferTable(library: library, torrents: transfers, isDark: false)
+        }
+
+        let initial = browser()
+        precondition(initial.library.canReorder && initial.library.canRemove && initial.library.canToggle)
+        precondition(controls.index.groupCounts[.untagged] == 1 && controls.index.groupCounts[.tag("Linux")] == 2)
+        precondition(controls.index.stateCounts["error"] == 1)
+        let coordinator = initial.makeCoordinator()
+        let scroll = coordinator.create()
+        let table = scroll.documentView as! TransferTable.Table
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 300),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = scroll
+        defer { window.close() }
+        scroll.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        func cell(_ field: TransferTable.Column, _ row: Int) -> NSTableCellView {
+            let index = table.column(withIdentifier: field.identifier)
+            return table.view(atColumn: index, row: row, makeIfNecessary: true) as! NSTableCellView
+        }
+        let name = cell(.name, 0), strip = cell(.progress, 0)
+        precondition(table.numberOfRows == 3 && table.selectedRow == 0)
+        precondition(name.textField?.stringValue == a.name)
+        precondition(table.style == .inset && !table.usesAlternatingRowBackgroundColors)
+        precondition(table.rowHeight == 48)
+        precondition((name as? TransferTable.ValueCell)?.subtitle?.stringValue.contains(formatBytes(a.totalSize)) == true)
+        // A window can cross the rate-column boundary without changing
+        // the transfer snapshot. Existing cells must update immediately.
+        window.setContentSize(NSSize(width: 560, height: 300))
+        scroll.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        precondition(table.tableColumn(withIdentifier: TransferTable.Column.down.identifier)?.isHidden == true)
+        precondition((cell(.name, 0) as? TransferTable.ValueCell)?.subtitle?.stringValue == "↓ " + formatRate(a.downloadRate) + "   ↑ " + formatRate(a.uploadRate))
+        precondition(table.selectedRow == 0)
+        window.setContentSize(NSSize(width: 900, height: 300))
+        scroll.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        precondition(table.tableColumn(withIdentifier: TransferTable.Column.down.identifier)?.isHidden == false)
+        precondition((cell(.name, 0) as? TransferTable.ValueCell)?.subtitle?.stringValue.contains(formatBytes(a.totalSize)) == true)
+        let menu = coordinator.contextMenu(IndexSet(integer: 0))!
+        let sub = menu.item(withTitle: "Tags")!.submenu!
+        let tag = sub.indexOfItem(withTitle: "Add Tag…")
+        precondition(tag >= 0)
+        table.sortDescriptors = [NSSortDescriptor(key: TransferTable.Column.down.rawValue, ascending: false)]
+        precondition(controls.order == .download && !controls.reversed)
+        let sorted = browser()
+        coordinator.update(sorted, table: table)
+        precondition(!sorted.library.canReorder)
+        precondition(coordinator.tableView(table, pasteboardWriterForRow: 0) == nil)
+        store.state.torrents[1].downloadRate = 3_000
+        let newOrder = browser()
+        coordinator.update(newOrder, table: table)
+        precondition(newOrder.library.rows.map(\.id) == [20, 12, 31] && table.selectedRow == 1)
+        precondition(cell(.name, 0) === name && cell(.progress, 0) === strip)
+        precondition(name.textField?.stringValue == b.name && cell(.name, 1).textField?.stringValue == a.name)
+        precondition(cell(.down, 0).textField?.stringValue == formatRate(3_000))
+        precondition(cell(.down, 1).textField?.stringValue == formatRate(1_000))
+        precondition(menu.item(withTitle: "Tags")?.submenu === sub)
+        sub.performActionForItem(at: tag)
+        guard case .tag(let targets) = controls.editor else { preconditionFailure("Missing tag editor") }
+        precondition(targets == [12], "A live sort must not retarget a menu to the new occupant of its row")
+        controls.editor = nil
+        for column in LibraryOrder.allCases {
+            controls.sort(by: column)
+            let forward = browser().library.rows.map(\.id)
+            controls.sort(by: column, reversed: true)
+            let reverse = browser().library.rows.map(\.id)
+            if column == .eta { precondition(forward.first == 12 && reverse.first == 12) }
+            else { precondition(forward == Array(reverse.reversed()), column.rawValue) }
+        }
+        controls.sort(by: .queue)
+        controls.compactRows = true
+        coordinator.update(browser(), table: table)
+        scroll.layoutSubtreeIfNeeded()
+        precondition(table.rowHeight == 28 && table.selectedRow == 0)
+        precondition((cell(.name, 0) as? TransferTable.ValueCell)?.subtitle?.isHidden == true)
+        controls.compactRows = false
+        coordinator.update(browser(), table: table)
+        scroll.layoutSubtreeIfNeeded()
+        precondition(table.rowHeight == 48 && table.selectedRow == 0)
+        precondition((cell(.name, 0) as? TransferTable.ValueCell)?.subtitle?.isHidden == false)
+        controls.filter = .error
+        let filtered = browser()
+        precondition(filtered.library.rows.map(\.id) == [31])
+        coordinator.update(filtered, table: table)
+        precondition(table.numberOfRows == 1 && cell(.name, 0).textField?.stringValue == c.name)
+        precondition(table.selectedRow == -1)
+        controls.filter = .all
+        controls.group = .tag("linux")
+        precondition(browser().library.rows.map(\.id) == [12, 20])
+        controls.clearFilters()
+        controls.select([12, 20], rows: browser().library.rows, store: store)
+        let batch = browser()
+        precondition(!batch.library.canRemove && batch.library.canPause)
+        coordinator.update(batch, table: table)
+        precondition(table.selectedRowIndexes == IndexSet([0, 1]))
+        precondition(table.numberOfRows == 3 && cell(.name, 2).textField?.stringValue == c.name)
+        store.state.torrents[0].state = "moving"
+        let moving = browser()
+        coordinator.update(moving, table: table)
+        precondition(coordinator.tableView(table, pasteboardWriterForRow: 0) == nil)
+        precondition(coordinator.contextMenu(IndexSet(integer: 0))?.item(withTitle: "Remove…")?.isEnabled == false)
+        store.state.showSettings = true
+        // A toolbar action created before the settings editor opened still
+        // must not use a destination the user has not saved yet.
+        initial.library.add()
+        initial.library.search()
+        precondition(!store.state.showAddTorrent && !controls.showSearch)
+        store.state.showSettings = false
+        initial.library.search()
+        precondition(controls.showSearch)
+        controls.showSearch = false
+        store.state.torrents.removeFirst()
+        sub.performActionForItem(at: tag)
+        precondition(controls.editor == nil)
+        print("PASS: native transfer table sorting, selection, menu targets, drag guards and settings drafts")
+    }
+
+
+    @MainActor static func testTransferSelectionPixels() {
+        let row = Torrent(id: 1, name: "Linux.iso", state: "seeding", progress: 1)
+        // The native table owns selection. The progress cell must not add
+        // another background when a row gains focus.
+        for dark in [true, false] {
+            for scale: CGFloat in [1, 2] {
+                let view = TransferTable.Progress(row, dark: dark)
+                    .frame(width: 160, height: 28)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = scale
+                let bitmap = NSBitmapImageRep(cgImage: renderer.cgImage!)
+                let x = bitmap.pixelsWide / 2
+                for y in [0, Int(4 * scale), bitmap.pixelsHigh - 1] {
+                    precondition(bitmap.colorAt(x: x, y: y)!.alphaComponent == 0,
+                                 "A second selection background or border covers the list highlight")
+                }
+            }
+        }
+        print("PASS: native table owns the only transfer highlight in light and dark mode")
+    }
+
     @MainActor static func testPiecePixels() {
         // Inspect the native canvases at both display scales. Shape tests
         // alone miss disappearing edge columns and overpainted centers.
@@ -999,14 +1234,289 @@ struct TorrentLibraryTests {
         print("PASS: optimistic summary fits the minimum window on tab changes")
     }
 
+    @MainActor static func testMountedLibrary() {
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        let flow = TorrentLocationFlow()
+        store.state.torrents = [
+            Torrent(id: 3, name: "One", state: "downloading", downloadRate: 42, totalSize: 1048576, pieceCount: 64, queuePosition: 0),
+            Torrent(id: 4, name: "Two", state: "downloading", downloadRate: 16, totalSize: 1048576, pieceCount: 64, queuePosition: 1)
+        ]
+        store.state.selectedTorrentId = 3
+        store.state.detailTab = 4
+        let browser = Component_TorrentBrowser(store: store, isDark: false)
+            .environmentObject(controls)
+            .environmentObject(flow)
+        let host = NSHostingView(rootView: browser)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+        func layout() {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+        }
+        func findTable(_ view: NSView) -> TransferTable.Table? {
+            if let table = view as? TransferTable.Table { return table }
+            for child in view.subviews {
+                if let table = findTable(child) { return table }
+            }
+            return nil
+        }
+        layout()
+        precondition(!controls.tableLayout)
+        guard let sidebar = findTable(host) else { preconditionFailure("Missing torrent sidebar") }
+        precondition(sidebar.headerView == nil && sidebar.numberOfColumns == 1)
+        precondition(sidebar.selectedRow == 0 && sidebar.numberOfRows == 2)
+        precondition(sidebar.rowHeight == 64)
+        precondition(sidebar.superview?.bounds.width ?? 0 >= 250)
+        if #available(macOS 15, *) {
+            // A presentation flag can remain true without focusing the field
+            // after resizing. Each ⌘F must issue a fresh focus request.
+            for width: CGFloat in [720, 1200] {
+                window.setContentSize(NSSize(width: width, height: 600))
+                layout()
+                _ = window.makeFirstResponder(sidebar)
+                controls.searchFocus = true
+                layout()
+                precondition(!controls.searchFocus, "Filter Torrents did not consume the focus request")
+                precondition(findTable(host) === sidebar)
+            }
+            _ = window.makeFirstResponder(sidebar)
+        }
+        store.state.torrents[0].tags = "Linux, Installers"
+        layout()
+        let tagged = sidebar.view(atColumn: 0, row: 0, makeIfNecessary: true) as! TransferTable.SidebarCell
+        precondition(sidebar.rowHeight == 64 && tagged.accessibilityLabel()?.contains("Linux, Installers") == true)
+        precondition(tagged.accessibilityLabel()?.contains("Downloading") == true)
+        precondition(sidebar.selectedRow == 0)
+        store.state.torrents[0].tags = ""
+        layout()
+        sidebar.selectRowIndexes([1], byExtendingSelection: false)
+        layout()
+        precondition(store.state.selectedTorrentId == 4 && store.state.detailTab == 4)
+        store.state.torrents[1].downloadRate = 131_072
+        layout()
+        let live = sidebar.view(atColumn: 0, row: 1, makeIfNecessary: true) as! TransferTable.SidebarCell
+        precondition(live.accessibilityLabel()?.contains(formatRate(131_072)) == true)
+        controls.compactRows = true
+        layout()
+        precondition(sidebar.rowHeight == 40 && sidebar.selectedRow == 1)
+        controls.compactRows = false
+        store.state.torrents[1].downloadRate = 16
+        store.state.selectedTorrentId = 3
+        controls.tableLayout = true
+        layout()
+        guard let table = findTable(host) else { preconditionFailure("Missing native library table") }
+        precondition(table.numberOfRows == 2 && table.selectedRow == 0)
+        // These transfers share a toolbar state. The independent subscription
+        // below it must still move the selection and update the visible cells.
+        store.state.selectedTorrentId = 4
+        layout()
+        precondition(findTable(host) === table && table.selectedRow == 1)
+        store.state.torrents[1].downloadRate = 131_072
+        layout()
+        let column = table.column(withIdentifier: TransferTable.Column.down.identifier)
+        let cell = table.view(atColumn: column, row: 1, makeIfNecessary: true) as? NSTableCellView
+        precondition(cell?.textField?.stringValue == formatRate(131_072))
+        controls.sort(by: .download)
+        layout()
+        precondition(table.selectedRow == 0)
+        table.selectRowIndexes([1], byExtendingSelection: false)
+        layout()
+        precondition(store.state.selectedTorrentId == 3 && store.state.detailTab == 4)
+        controls.query = "Two"
+        layout()
+        precondition(store.state.selectedTorrentId == -1 && table.numberOfRows == 1 && table.selectedRow == -1)
+        // Both collections are empty. Their titles must still follow View.
+        for filter in [LibraryFilter.paused, .seeding] {
+            controls.filter = filter
+            layout()
+            precondition(window.title == filter.rawValue)
+        }
+        controls.filter = .all
+        layout()
+        controls.tableLayout = false
+        layout()
+        precondition(findTable(host)?.numberOfColumns == 1 && controls.query == "Two")
+        let suite = "SidebarTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = TorrentLibraryControls(defaults: defaults)
+        precondition(!preferences.tableLayout)
+        preferences.tableLayout = true
+        precondition(TorrentLibraryControls(defaults: defaults).tableLayout)
+        print("PASS: torrent sidebar preserves live rates, selection, filters and layout preference")
+        print("PASS: live table tracks selection, rates, sorting and filtering below a stable toolbar")
+    }
+
+
+    @MainActor static func testToolbarTargets() {
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        let flow = TorrentLocationFlow()
+        store.state.torrents = [
+            Torrent(id: 3, name: "One", state: "downloading"),
+            Torrent(id: 4, name: "Two", state: "downloading")
+        ]
+        store.state.selectedTorrentId = 3
+        let first = TransferSnapshot(store: store, controls: controls, location: flow).context
+        let summary = LibrarySummary(first, total: 2)
+        // The toolbar remains mounted across two equally capable selections.
+        // Its commands and the next Actions opening must use the new ID.
+        store.state.selectedTorrentId = 4
+        store.state.torrents[0].downloadRate = 3_000
+        precondition(summary == LibrarySummary(first.current, total: 2))
+        precondition(first != first.current && first.current.ids == [4])
+        first.current.togglePause()
+        precondition(store.state.libraryIds == "4" && store.state.libraryOperation == "pause")
+        first.current.remove()
+        precondition(store.state.showRemoveConfirm && store.state.actionTorrentId == 4)
+        store.send(.hideRemoveConfirm)
+        let button = LibraryActionsMenu.PullDown(frame: .zero, pullsDown: true)
+        button.addItem(withTitle: "Actions")
+        button.source = first
+        button.prepareMenu()
+        let tags = button.menu!.item(withTitle: "Tags")!.submenu!
+        tags.performActionForItem(at: tags.indexOfItem(withTitle: "Add Tag…"))
+        guard case .tag([4]) = controls.editor else { preconditionFailure("Stale toolbar target") }
+        controls.editor = nil
+        store.state.torrents[1].state = "paused"
+        precondition(summary != LibrarySummary(first.current, total: 2))
+        controls.query = "One"
+        precondition(first.current.ids.isEmpty)
+        button.prepareMenu()
+        precondition(button.menu?.numberOfItems == 1)
+        print("PASS: live toolbar targets across equal selections, rate changes and filtering")
+    }
+
+    @MainActor static func testMenuBarTracking() {
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        let location = TorrentLocationFlow()
+        store.state.torrents = [
+            Torrent(id: 3, name: "One", state: "downloading", downloadRate: 1_000, totalSize: 1048576, pieceCount: 64),
+            Torrent(id: 4, name: "Two", state: "paused"),
+            Torrent(id: 5, name: "Three", state: "downloading", totalSize: 1048576, pieceCount: 64)
+        ]
+        store.state.selectedTorrentId = 3
+        store.state.torrents[1].tags = "Linux"
+        store.state.torrents[2].tags = "Linux"
+        controls.sort(by: .download)
+        let initial = TransferSnapshot(store: store, controls: controls, location: location)
+        controls.reconcile(initial.selection, store: store)
+        let source = LibraryMenuSource()
+        var updates = 0
+        let token = source.objectWillChange.sink { _ in updates += 1 }
+        defer { token.cancel() }
+        source.update(initial.context)
+        precondition(updates == 1 && source.value?.pauseTitle == "Pause")
+
+        // Even a rate-driven re-sort must leave the commands alone.
+        for i in 1...8 {
+            store.state.torrents[0].verifiedPieces = i
+            store.state.torrents[2].downloadRate += 4096
+            source.update(initial.context.current)
+        }
+        precondition(initial.context.current.rows.first?.id == 5 && updates == 1)
+
+        // Exercise the same notifications AppKit sends during tracking, without
+        // bringing up a system menu or taking focus from the user's session.
+        let transfer = NSMenu(title: "Transfer")
+        let tags = NSMenu(title: "Tags")
+        transfer.addItem(withTitle: "Tags", action: nil, keyEquivalent: "").submenu = tags
+        let view = NSMenu(title: "View")
+        let center = NotificationCenter.default
+        func begin(_ menu: NSMenu) { center.post(name: NSMenu.didBeginTrackingNotification, object: menu) }
+        func end(_ menu: NSMenu) { center.post(name: NSMenu.didEndTrackingNotification, object: menu) }
+        func drain() {
+            // A sentinel after the deferred publish avoids timing-dependent sleeps.
+            var finished = false
+            DispatchQueue.main.async { finished = true }
+            let deadline = Date().addingTimeInterval(2)
+            while !finished && Date() < deadline {
+                _ = RunLoop.main.run(mode: .default, before: deadline)
+            }
+            precondition(finished)
+        }
+
+        begin(transfer)
+        begin(tags)
+        controls.select([5], rows: initial.context.rows, store: store)
+        source.update(initial.context.current)
+        end(tags)
+        drain()
+        precondition(source.value == initial.context && updates == 1)
+        controls.select([4], rows: initial.context.rows, store: store)
+        store.state.torrents[1].queuePriority = TransferPriority.first.rawValue
+        let latest = initial.context.current
+        source.update(latest)
+        end(transfer)
+        // AppKit still needs the old target for the final menu action.
+        precondition(source.value?.ids == [3] && updates == 1)
+        let items = source.value!.selectedCommands.items
+        let choices = items.first { $0.title == "Tags" }!.children
+        choices.first { $0.title == "Add Tag…" }!.action?()
+        guard case .tag([3]) = controls.editor else { preconditionFailure("Menu action changed target") }
+        controls.editor = nil
+        drain()
+        precondition(source.value == latest && source.value?.ids == [4] && updates == 2)
+        precondition(source.value?.pauseTitle == "Resume")
+        precondition(source.value?.primary?.queuePriority == TransferPriority.first.rawValue)
+
+        // Opening View before the Transfer callback runs must not leak its
+        // pending selection. Reverting to the original target needs no publish.
+        begin(transfer)
+        controls.select([3], rows: latest.rows, store: store)
+        source.update(latest.current)
+        end(transfer)
+        begin(view)
+        drain()
+        precondition(source.value == latest && updates == 2)
+        controls.select([4], rows: latest.rows, store: store)
+        source.update(latest.current)
+        end(view)
+        drain()
+        precondition(source.value == latest && updates == 2)
+
+        // Counts can change without altering labels, selected targets or the
+        // two global pause/resume permissions. View still needs a fresh menu.
+        let filters = NSMenu(title: "Filter and Sort")
+        view.addItem(withTitle: "Filter and Sort", action: nil, keyEquivalent: "").submenu = filters
+        begin(view)
+        begin(filters)
+        store.state.torrents[2].state = "seeding"
+        source.update(latest.current)
+        end(view)
+        drain()
+        precondition(updates == 2)
+        end(filters)
+        drain()
+        precondition(updates == 3)
+        store.state.torrents[2].tags = ""
+        source.update(latest.current)
+        precondition(updates == 4)
+        controls.showSearch = true
+        source.update(latest.current)
+        precondition(updates == 5 && source.value?.canPresent == false)
+        controls.showSearch = false
+        source.update(latest.current)
+        store.state.showRemoveConfirm = true
+        source.update(latest.current)
+        precondition(updates == 7 && source.value?.canPresent == false)
+        store.state.showRemoveConfirm = false
+        source.update(latest.current)
+        precondition(updates == 8 && source.value?.canPresent == true)
+        print("PASS: Transfer and View keep nested menu targets until tracking ends and publish only current commands")
+    }
+
     @MainActor static func testActionsMenu() {
         _ = NSApplication.shared
         let store = GUIStore()
         let controls = TorrentLibraryControls()
         let flow = TorrentLocationFlow()
-        func menu(_ ids: Set<Int>) -> LibraryActionsMenu {
-            LibraryActionsMenu(store: store, ids: ids, controls: controls, location: flow)
-        }
         let button = LibraryActionsMenu.PullDown(frame: .zero, pullsDown: true)
         button.addItem(withTitle: "Actions")
         var row = Torrent(id: 3, name: "Linux", state: "downloading", pieceCount: 100)
@@ -1014,8 +1524,10 @@ struct TorrentLibraryTests {
         var other = Torrent(id: 4, name: "Other", state: "paused")
         other.tags = "Linux"
         store.state.torrents = [row, other]
-        _ = controls.index.rows(store.state.torrents, order: .queue, query: "", filter: .all)
-        button.selection = menu([3])
+        store.state.selectedTorrentId = 3
+        let first = TransferSnapshot(store: store, controls: controls, location: flow)
+        controls.reconcile(first.selection, store: store)
+        button.source = first.context
         button.prepareMenu()
         let root = button.menu!
         let priority = root.item(withTitle: "Queue Priority")!.submenu!
@@ -1027,9 +1539,9 @@ struct TorrentLibraryTests {
         for i in 1...8 {
             store.state.torrents[0].downloadRate += 4096
             store.state.torrents[0].verifiedPieces = i
-            button.selection = menu([3])
+            button.source = first.context.current
         }
-        button.selection = menu([4])
+        controls.select([4], rows: first.context.rows, store: store)
         precondition(root.item(withTitle: "Queue Priority")?.submenu === priority)
         precondition(root.item(withTitle: "Tags")?.submenu === tags)
         tags.performActionForItem(at: tags.indexOfItem(withTitle: "Add Tag…"))
@@ -1038,15 +1550,17 @@ struct TorrentLibraryTests {
         button.prepareMenu()
         precondition(root.item(withTitle: "Resume") != nil && root.item(withTitle: "Pause") == nil)
         precondition(root.item(withTitle: "Tags")?.submenu?.item(withTitle: "Linux")?.state == .on)
-        button.selection = menu([3, 4])
+        controls.select([3, 4], rows: first.context.rows, store: store)
         button.prepareMenu()
         precondition(root.item(withTitle: "Resume Selected") != nil && root.item(withTitle: "Pause Selected") != nil)
         precondition(root.item(withTitle: "Remove…") == nil)
         let batchTags = root.item(withTitle: "Tags")!.submenu!
+        precondition(batchTags.item(withTitle: "Linux")?.state == .mixed)
         store.state.torrents.removeLast()
         batchTags.performActionForItem(at: batchTags.indexOfItem(withTitle: "Add Tag…"))
         precondition(controls.editor == nil)
         store.state.torrents[0].state = "moving"
+        store.state.selectedTorrentId = 3
         button.prepareMenu()
         precondition(root.item(withTitle: "Queue Priority")?.isEnabled == false)
         precondition(root.item(withTitle: "Tags")?.isEnabled == false)
@@ -1054,8 +1568,17 @@ struct TorrentLibraryTests {
     }
 
     @MainActor static func main() {
-        precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
+        // A live bridge owns the transfer array. Exercise synthetic selection
+        // changes against the Swift reducer before attaching the isolated
+        // integration bridge, which starts with an empty library.
+        precondition(unsetenv("GUI_BRIDGE_DYLIB") == 0)
+        precondition(setenv("GUI_BRIDGE_ALLOW_EXTERNAL", "0", 1) == 0)
         testActionsMenu()
+        testTransferMenus()
+        testMenuBarTracking()
+        testToolbarTargets()
+        testMountedLibrary()
+        precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
         testConnectionSettings()
         try! testPeerInspector()
         testTransferStatus()
@@ -1067,6 +1590,17 @@ struct TorrentLibraryTests {
         testPieceSwitching()
         try! testPaneInputs()
         testPieceStrip()
+        testLibraryPresentation()
+        testTransferTable()
+        testPeerTable()
+        testFileTable()
+        let help = TorrentHelp.Topic.allCases
+        precondition(help.allSatisfy { !$0.entries.isEmpty && $0.matches("") })
+        precondition(TorrentHelp.Topic.peers.matches("HOLEPUNCH"))
+        precondition(TorrentHelp.Topic.storage.matches("folder"))
+        precondition(TorrentHelp.Topic.shortcuts.matches("⌘F"))
+        precondition(!help.contains { $0.matches("nonexistent help topic") })
+        testTransferSelectionPixels()
         testPiecePixels()
         testPieceMapSizing()
         testTransferActivity()

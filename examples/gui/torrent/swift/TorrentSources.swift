@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CryptoKit
 import Darwin
 import Foundation
@@ -737,7 +738,9 @@ final class TorrentSources: ObservableObject {
     }
 
     private static let key = "CpsTorrent.automaticSources.v1"
+    private static let concurrentChecks = 3
     private weak var store: GUIStore?
+    private var availability: AnyCancellable?
     private let defaults: UserDefaults?
     private let cache: URL
     private var cacheReady: Task<Void, Never>?
@@ -748,6 +751,7 @@ final class TorrentSources: ObservableObject {
     @Published private(set) var sources: [TorrentSource] = []
     @Published private(set) var health: [UUID: Health] = [:]
     @Published private(set) var checking = Set<UUID>()
+    @Published private(set) var available = false
 
     init(defaults: UserDefaults?, cache: URL) {
         self.defaults = defaults
@@ -777,6 +781,10 @@ final class TorrentSources: ObservableObject {
     func start(store: GUIStore) {
         guard self.store !== store else { return }
         self.store = store
+        // Keep source menus independent of progress and rate updates.
+        availability = store.$state.map(\.pollActive).removeDuplicates().sink { [weak self] in
+            self?.available = $0
+        }
         let directory = cache
         cacheReady = Task { [weak store] in
             // Both native appear handlers run before this task. If startup
@@ -830,8 +838,12 @@ final class TorrentSources: ObservableObject {
         defaults?.set(try? JSONEncoder().encode(sources), forKey: Self.key)
     }
 
+    func canCheckNow(_ source: TorrentSource) -> Bool {
+        source.enabled && available && !checking.contains(source.id) && checking.count < Self.concurrentChecks
+    }
+
     func checkNow(_ id: UUID) {
-        guard !checking.contains(id), let source = sources.first(where: { $0.id == id }) else { return }
+        guard let source = sources.first(where: { $0.id == id }), canCheckNow(source) else { return }
         schedule(source)
     }
 
@@ -931,7 +943,7 @@ final class TorrentSources: ObservableObject {
         await cacheReady?.value
         guard !Task.isCancelled else { return nil }
         guard store.state.pollActive else { return 2 }
-        guard checking.count < 3 else { return 1 }
+        guard checking.count < Self.concurrentChecks else { return 1 }
         let id = source.id
         checking.insert(id)
         var summary = health[id] ?? Health()
@@ -1008,7 +1020,7 @@ final class TorrentSources: ObservableObject {
 }
 
 struct TorrentSourcesButton: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     @SourceState private var show = false
 
     var body: some View {
@@ -1034,7 +1046,7 @@ private struct SourceManager: View {
     @StateObject private var panels = TorrentPanels()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Group {
             if let draft {
                 SourceEditor(source: draft, service: service, defaultFolder: defaultFolder,
                              existing: service.sources.contains { $0.id == draft.id }) { result in
@@ -1043,39 +1055,11 @@ private struct SourceManager: View {
                 }
                 .id(draft.id)
             } else {
-                HStack {
-                    Text("Feeds and Watch Folders").font(.headline)
-                    Spacer()
-                    Button { draft = TorrentSource() } label: {
-                        Label("Add Source…", systemImage: "plus")
-                    }
-                }
-                Text("Only enabled sources are checked. New transfers start paused unless you change the source settings.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                ScrollView {
-                    if service.sources.isEmpty {
-                        ContentUnavailableView("No automatic imports", systemImage: "tray.and.arrow.down",
-                            description: Text("Add an HTTPS feed or choose a folder containing .torrent files."))
-                            .padding(.top, 35)
-                    } else {
-                        LazyVStack(spacing: 0) {
-                            ForEach(service.sources) { source in
-                                row(source)
-                                Divider()
-                            }
-                        }
-                    }
-                }
-                .frame(height: 252)
-                .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-                HStack {
-                    Spacer()
-                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
-                }
+                sources
             }
         }
         .padding(20)
-        .frame(width: 590, alignment: .leading)
+        .frame(width: 640, height: draft == nil ? 432 : 496, alignment: .topLeading)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .environmentObject(panels)
         .alert("Remove this source?", isPresented: Binding(
@@ -1088,6 +1072,33 @@ private struct SourceManager: View {
             }
     }
 
+    private var sources: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Feeds and Watch Folders").font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Enabled sources import matching torrents. New transfers start paused by default.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if service.sources.isEmpty {
+                ContentUnavailableView("No Automatic Imports", systemImage: "tray.and.arrow.down",
+                    description: Text("Add an HTTPS feed or choose a folder containing .torrent files."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(service.sources) { source in row(source) }
+                    .listStyle(.bordered)
+                    .accessibilityLabel("Automatic import sources")
+            }
+            Divider()
+            HStack {
+                Button("Add Source…", systemImage: "plus") { draft = TorrentSource() }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .onExitCommand { dismiss() }
+    }
+
     private func row(_ source: TorrentSource) -> some View {
         let health = service.health[source.id]
         let busy = service.checking.contains(source.id)
@@ -1096,30 +1107,38 @@ private struct SourceManager: View {
         let conflict = source.enabled ? nil : service.problem(for: proposed)
         return HStack(spacing: 12) {
             Image(systemName: source.kind == .feed ? "dot.radiowaves.left.and.right" : "folder")
-                .font(.title3).foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(source.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                .font(.title2).foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
+                .frame(width: 26).accessibilityLabel(source.kind.rawValue)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(verbatim: source.title).font(.body.weight(.medium))
+                        .lineLimit(1).truncationMode(.middle).help(source.title)
                     Text(source.paused ? "Starts paused" : "Starts automatically")
-                        .foregroundStyle(.secondary).font(.caption)
+                        .foregroundStyle(.secondary).font(.callout).fixedSize()
                 }
                 if let conflict {
-                    Text(conflict).foregroundStyle(.secondary).lineLimit(2).help(conflict)
+                    TorrentDiscoveryIssue(message: conflict)
                 } else if !source.enabled {
                     Text("Disabled").foregroundStyle(.secondary)
+                } else if !service.available {
+                    Text("Waiting for the transfer service").foregroundStyle(.secondary)
                 } else if busy {
-                    Text("Checking…").foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking…")
+                    }
                 } else if let problem = health?.problem {
-                    Text(problem).foregroundStyle(.red).lineLimit(2).help(problem)
+                    TorrentDiscoveryIssue(message: problem)
                 } else {
-                    Text(health?.message ?? "Waiting for first check").foregroundStyle(.secondary)
+                    Text(health?.message ?? "Waiting for first check")
                 }
                 if let health, let checked = health.checked {
-                    Text("Checked \(checked.formatted(date: .abbreviated, time: .shortened)) · \(health.total) submitted")
-                        .foregroundStyle(.secondary).font(.caption)
+                    Text("Checked \(checked.formatted(date: .abbreviated, time: .shortened)) · \(health.total.formatted()) submitted in total")
+                        .foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            .font(.subheadline)
+            .font(.callout)
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 4)
             Toggle("Enable \(source.title)", isOn: Binding(get: { source.enabled }, set: { enabled in
                 var edited = source
@@ -1130,19 +1149,23 @@ private struct SourceManager: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .disabled(conflict != nil)
+            .help(conflict ?? (source.enabled ? "Disable " : "Enable ") + source.title)
             Button("Edit…") { draft = source }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("Edit \(source.title)")
             Menu {
-                Button("Check Now") { service.checkNow(source.id) }
-                    .disabled(!source.enabled || busy)
-                Button("Remove…", role: .destructive) { pendingRemoval = source }
+                Button("Check Now", systemImage: "arrow.clockwise") { service.checkNow(source.id) }
+                    .disabled(!service.canCheckNow(source))
+                Divider()
+                Button("Remove…", systemImage: "trash", role: .destructive) { pendingRemoval = source }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                Label("Actions for \(source.title)", systemImage: "ellipsis.circle")
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).labelStyle(.iconOnly)
             .fixedSize()
-            .accessibilityLabel("Actions for " + source.title)
+            .help("Actions for \(source.title)")
         }
-        .padding(12)
+        .padding(.vertical, 8)
     }
 }
 
@@ -1163,102 +1186,102 @@ private struct SourceEditor: View {
         self.done = done
     }
 
+    @SourceState private var alternateLocation = ""
+    @FocusState private var nameFocused: Bool
+
     var body: some View {
         let problem = service.problem(for: draft.cleaned)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(existing ? "Edit Source" : "Add Source").font(.headline)
+                Text(existing ? "Edit Source" : "Add Source")
+                    .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Toggle("Enabled", isOn: $draft.enabled).toggleStyle(.switch).controlSize(.small)
+                Toggle("Enabled", isOn: $draft.enabled).toggleStyle(.switch)
             }
-            Picker("Type", selection: $draft.kind) {
-                ForEach(TorrentSource.Kind.allCases, id: \.self) { kind in
-                    Text(kind.rawValue).tag(kind)
+            ScrollView {
+                Form {
+                    sourceFields
+                    Divider()
+                    TextField("Include", text: $draft.include, prompt: Text("Any phrase, or leave empty for all"))
+                    TextField("Exclude", text: $draft.exclude, prompt: Text("Skip titles containing any phrase"))
+                    guidance("Separate phrases with commas. Exclusions take precedence. Matching ignores case and accents.")
+                    Divider()
+                    TextField("Tags", text: $draft.tags, prompt: Text("Optional, comma-separated"))
+                    folderField("Download to", prompt: "Default · \(defaultFolder)", path: $draft.destination)
+                    Toggle("Start new transfers paused", isOn: $draft.paused).toggleStyle(.checkbox)
                 }
+                .formStyle(.columns)
+                .textFieldStyle(.roundedBorder)
+                .padding(4)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .onChange(of: draft.kind) { _, _ in draft.location = "" }
-
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 9) {
-                GridRow {
-                    Text("Name").gridColumnAlignment(.trailing)
-                    TextField("Optional", text: $draft.name).accessibilityLabel("Source name")
-                }
-                GridRow {
-                    Text(draft.kind == .feed ? "Feed URL" : "Watch folder")
-                    if draft.kind == .feed {
-                        TextField("https://example.org/feed.xml", text: $draft.location)
-                            .accessibilityLabel("Feed URL")
-                    } else {
-                        folderField("Folder containing .torrent files", path: $draft.location)
-                    }
-                }
-                if draft.kind == .feed {
-                    GridRow {
-                        Text("Check every")
-                        Picker("Check every", selection: $draft.minutes) {
-                            ForEach([5, 15, 30, 60], id: \.self) { minutes in
-                                Text("\(minutes) minutes").tag(minutes)
-                            }
-                        }
-                        .labelsHidden().frame(width: 148)
-                    }
-                }
-                GridRow {
-                    Text("Include")
-                    TextField("Any matching phrase, or leave empty for all", text: $draft.include)
-                        .accessibilityLabel("Include any of these phrases")
-                }
-                GridRow {
-                    Text("Exclude")
-                    TextField("Skip titles containing any of these phrases", text: $draft.exclude)
-                        .accessibilityLabel("Exclude any of these phrases")
-                }
-                GridRow {
-                    Text("Tags")
-                    TextField("Optional, comma-separated", text: $draft.tags).accessibilityLabel("Tags")
-                }
-                GridRow {
-                    Text("Download to")
-                    folderField("Default · \(defaultFolder)", path: $draft.destination)
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            Text("Separate phrases with commas. Matching ignores case and accents. Exclusions take precedence.")
-                .font(.caption).foregroundStyle(.secondary)
-            Toggle("Start new transfers paused", isOn: $draft.paused).toggleStyle(.checkbox)
+            .scrollBounceBehavior(.basedOnSize)
             Divider()
-            if let problem, !draft.location.isEmpty {
-                Text(problem).foregroundStyle(.red)
-            } else {
-                Text(draft.kind == .feed
-                     ? "Enabling this feed requests its current and future matching torrent links and imports magnets."
-                     : "Checks the top level every 15 seconds. Transfer payloads are excluded. Imported files stay in place.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Spacer()
+            HStack(spacing: 10) {
+                if let problem, !draft.location.isEmpty {
+                    TorrentDiscoveryIssue(message: problem)
+                }
+                Spacer(minLength: 4)
                 Button("Cancel") { done(nil) }.keyboardShortcut(.cancelAction)
                 Button(existing ? "Save" : "Add Source") { done(draft) }
                     .keyboardShortcut(.defaultAction).disabled(problem != nil)
             }
         }
+        .onAppear { nameFocused = true }
     }
 
-    private func folderField(_ label: String, path: Binding<String>) -> some View {
-        HStack(spacing: 8) {
-            TextField(label, text: path).accessibilityLabel(label)
-            Button("Choose…") {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.allowsMultipleSelection = false
-                panel.canCreateDirectories = true
-                panel.prompt = "Choose"
-                panels.present(panel) { url in path.wrappedValue = url.path }
+    @ViewBuilder private var sourceFields: some View {
+        Picker("Type", selection: $draft.kind) {
+            ForEach(TorrentSource.Kind.allCases, id: \.self) { kind in
+                Text(kind.rawValue).tag(kind)
             }
-            .fixedSize()
+        }
+        .pickerStyle(.segmented).fixedSize()
+        .onChange(of: draft.kind) { _, _ in
+            // Switching back restores the unsaved address for that type.
+            let previous = draft.location
+            draft.location = alternateLocation
+            alternateLocation = previous
+        }
+        TextField("Name", text: $draft.name, prompt: Text("Optional")).focused($nameFocused)
+        if draft.kind == .feed {
+            TextField("Feed URL", text: $draft.location, prompt: Text("https://example.org/feed.xml"))
+                .autocorrectionDisabled()
+            Picker("Check every", selection: $draft.minutes) {
+                ForEach([5, 15, 30, 60], id: \.self) { minutes in
+                    Text("\(minutes) minutes").tag(minutes)
+                }
+            }.fixedSize()
+            guidance("Enabling this feed fetches matching torrent files and imports magnet links from current and future entries.")
+        } else {
+            folderField("Watch folder", prompt: "Folder containing .torrent files", path: $draft.location)
+            guidance("Checks the top level every 15 seconds. Transfer payloads are excluded. Imported files stay in place.")
+        }
+    }
+
+    private func guidance(_ text: String) -> some View {
+        // Keep long descriptions from expanding the form's value column.
+        Text(text).font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 460, alignment: .leading)
+    }
+
+    private func folderField(_ label: String, prompt: String, path: Binding<String>) -> some View {
+        LabeledContent(label) {
+            HStack(spacing: 8) {
+                TextField(label, text: path, prompt: Text(prompt))
+                    .labelsHidden().autocorrectionDisabled()
+                Button("Choose…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.allowsMultipleSelection = false
+                    panel.canCreateDirectories = true
+                    panel.prompt = "Choose"
+                    panels.present(panel) { url in path.wrappedValue = url.path }
+                }
+                .fixedSize()
+                .accessibilityLabel(label == "Watch folder" ? "Choose watch folder" : "Choose download folder")
+            }
         }
     }
 }

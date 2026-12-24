@@ -9,12 +9,27 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: "2.2.6"
-      - name: Install dependencies
-        run: nimble install -d -y
-      - name: Run tests
+      - name: Install locked dependencies
+        run: |
+          nimble install -d -y
+          nimble setup -y
+      - name: Run Nim and CLI tests
         run: nimble test -y
+      - name: Build the locked GUI generator
+        run: |
+          nim c -d:release --out:"$RUNNER_TEMP/gui" scripts/generate_gui.nim
+          echo "GUI_CLI=$RUNNER_TEMP/gui" >> "$GITHUB_ENV"
+      - name: Run Swift and native menu tests
+        run: bash tests/gui/run_swift_tests.sh
+      - name: Run remote control and WebKit tests on loopback
+        run: bash tests/gui/run_remote_tests.sh --web
+      - name: Check the release bundle and quit with a disposable library
+        run: |
+          bash scripts/build_macos.sh
+          bash tests/gui/check_bundle.sh
+          bash tests/gui/run_swift_tests.sh --quit-store "$PWD/out/CpsTorrent.app"
 

@@ -205,7 +205,7 @@ extension TorrentDesktop: NSMenuDelegate {
         if !state.activeSchedule.isEmpty { add("Schedule · \(state.activeSchedule)") }
         menu.addItem(.separator())
         add("Pause All", #selector(pause), enabled: state.torrents.contains(where: \.canPause))
-        add("Resume All", #selector(resume), enabled: state.torrents.contains { $0.state == "paused" })
+        add("Resume All", #selector(resume), enabled: state.torrents.contains { $0.state == "paused" && !$0.transitionPending })
         menu.addItem(.separator())
         add("Quit CPS Torrent", #selector(quit))
     }
@@ -228,28 +228,25 @@ struct TorrentDesktopSettings: View {
     @ObservedObject private var desktop = TorrentDesktop.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("BACKGROUND & ALERTS").font(.system(size: 10, weight: .bold))
-                .tracking(0.8).foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Show in the menu bar and keep transfers running when the window closes",
-                       isOn: Binding(get: { desktop.menuEnabled }, set: desktop.setMenuEnabled))
-                Toggle("Notify me about completed downloads, failures, and drive issues",
-                       isOn: Binding(get: { desktop.notificationsEnabled }, set: desktop.setNotificationsEnabled))
-                    .disabled(desktop.requesting)
-                if !desktop.problem.isEmpty {
-                    Text(desktop.problem).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-                Divider()
-                HStack {
-                    TorrentSourcesButton(store: store)
-                    Spacer()
-                    Text("Changes here apply immediately.").foregroundStyle(.secondary).font(.caption)
-                }
+        Section {
+            Toggle("Keep transfers running when the window closes",
+                   isOn: Binding(get: { desktop.menuEnabled }, set: desktop.setMenuEnabled))
+                .accessibilityHint("Shows CPS Torrent in the menu bar.")
+            Toggle("Show notifications for completed downloads, failures and drive issues",
+                   isOn: Binding(get: { desktop.notificationsEnabled }, set: desktop.setNotificationsEnabled))
+                .disabled(desktop.requesting)
+            if !desktop.problem.isEmpty {
+                Label(desktop.problem, systemImage: "exclamationmark.triangle")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
-            .font(.system(size: 12))
-            .toggleStyle(.checkbox)
-            .padding(14).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+            LabeledContent("Automatic imports") {
+                TorrentSourcesButton(store: store)
+            }
+        } header: {
+            Text("Background and notifications")
+        } footer: {
+            Text("Background transfers add CPS Torrent to the menu bar. Changes here apply immediately.")
         }
+        .toggleStyle(.switch)
     }
 }

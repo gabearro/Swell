@@ -8,6 +8,7 @@ extension TorrentLibraryTests {
          "resumeReason":"Coarse file timestamps require verification.",
          "samples":[
            {"time":1,"down":5000,"up":1,"disk":300},
+           {"time":61,"down":1000,"up":5},
            {"time":121,"down":200,"up":30,"verified":150,"disk":160,"read":100,"hash":180,
             "queueBytes":1024,"queueDepth":2,"queueLimit":4096,"diskWaitMs":1.25,
             "peers":8,"interested":5,"choked":2,"pending":3,"requests":15,"requestTarget":45,
@@ -16,6 +17,7 @@ extension TorrentLibraryTests {
            {"time":91,"down":250,"up":40,"received":0,"duplicateBytes":0},
            {"time":117,"down":240,"up":50,"received":10,"duplicateBytes":20}],
          "events":[
+           {"time":9,"kind":"lsd","message":"Found a peer"},
            {"time":10,"kind":"network","message":"Connected"},
            {"time":12,"kind":"nat","message":"No gateway","level":"warning"},
            {"time":11,"kind":"tracker","message":"Failed","level":"error"},
@@ -27,14 +29,18 @@ extension TorrentLibraryTests {
         let trace = TransferTrace.decode(wire, for: 5)!
         precondition(trace.diagnosis == "Waiting for disk")
         precondition(trace.resumeReason == "Coarse file timestamps require verification.")
-        precondition(trace.history(kind: "all").map(\.time) == [13, 12, 11, 10])
+        precondition(trace.history(kind: "all").map(\.time) == [13, 12, 11, 10, 9])
+        precondition(trace.history(kind: "network").map(\.time) == [10])
+        precondition(trace.history(kind: "lsd").map(\.time) == [9])
         precondition(trace.history(kind: "nat").first?.level == "warning")
         precondition(trace.history(kind: "tracker").first?.level == "error")
         precondition(trace.history(kind: "holepunch").count == 1)
         precondition(trace.history(kind: "other").isEmpty)
         precondition(trace.recent(seconds: 30).map(\.time) == [91, 117, 121])
+        precondition(trace.recent(seconds: 60).map(\.time) == [61, 91, 117, 121])
+        precondition(trace.recent(seconds: 120).map(\.time) == [1, 61, 91, 117, 121])
         precondition(trace.samples.last?.duplicateShare == 0.005)
-        precondition(trace.samples[1].duplicateShare == nil && trace.samples[2].duplicateShare == nil)
+        precondition(trace.samples[2].duplicateShare == nil && trace.samples[3].duplicateShare == nil)
         precondition(trace.samples.last?.sampleSpacing == 64 && trace.samples.last?.verifiedBytes == 6200)
         precondition(trace.samples.last?.queueDepth == 2 && trace.samples.last?.queueLimit == 4096)
         precondition(trace.samples.last?.interested == 5 && trace.samples.last?.choked == 2)
@@ -215,6 +221,12 @@ extension TorrentLibraryTests {
         precondition(map.automaticPitch(in: .zero) == 8)
         let large = PieceMapView(data: "", pieceCount: 1_000_000, isDark: true)
         precondition(large.automaticPitch(in: CGSize(width: 1200, height: 850)) == 8)
+        let viewport = CGSize(width: 480, height: 240)
+        for zoom: CGFloat in [0, 6, 8, 12, 16, 24] {
+            let grid = large.visibleGrid(in: viewport, pitch: zoom)!
+            precondition(grid.pitch == (zoom == 0 ? large.automaticPitch(in: viewport) : zoom))
+            precondition(grid.piece(in: 0, at: CGPoint(x: grid.pitch, y: 0)) == 1)
+        }
         let first = PieceMapView.Grid(count: 3, columns: 20, pitch: 24, height: 240)
         precondition(first.piece(in: 0, at: CGPoint(x: 70, y: 22)) == 2)
         let grid = PieceMapView.Grid(count: 7, columns: 3, pitch: 16, height: 48)

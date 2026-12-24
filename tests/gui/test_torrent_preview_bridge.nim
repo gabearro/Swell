@@ -54,6 +54,8 @@ when declared(readPlayback) and declared(setPlaybackWindow) and declared(pieceDe
       let events = gEventQueue.drainAll()
       doAssert events.len == 1 and parseJson(events[0].text)["waiting"].getBool
       doAssert tc.playbackWindow.offset == offset and tc.pieceDeadline(offset div 16384) > 0
+      when declared(setStreamingWindow):
+        doAssert tc.playbackWindow.streaming and not tc.playbackWindow.automatic
     doAssert tc.pieceDeadline(0) == 0
     # Hold the client lock to park a real range read. Its delayed
     # completion must not publish a stale response or block the close.

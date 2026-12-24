@@ -1,22 +1,67 @@
 import SwiftUI
 
 extension Torrent {
+    var transitionPending: Bool { !pendingAction.isEmpty }
+    var canRevise: Bool { !changingLocation && !transitionPending }
     var canPause: Bool {
-        state == "downloading" || state == "seeding" || state == "selected" || state == "idle" ||
+        guard !transitionPending else { return false }
+        return state == "downloading" || state == "seeding" || state == "selected" || state == "idle" ||
             state == "checking" || state == "queued" || state == "waiting"
     }
 }
 
 enum LibraryFilter: String, CaseIterable {
     case all = "All Torrents", downloading = "Downloading", seeding = "Seeding"
-    case selected = "Selection complete", idle = "No files selected"
-    case checking = "Checking", moving = "Moving", paused = "Paused", error = "Error"
-    case queued = "Queued", waiting = "Waiting for drive"
+    case queued = "Queued", paused = "Paused", checking = "Checking", moving = "Moving"
+    case selected = "Selection Complete", idle = "No Files Selected"
+    case waiting = "Waiting for Drive", error = "Errors"
+
+    var state: String {
+        switch self {
+        case .selected: "selected"
+        case .idle: "idle"
+        case .waiting: "waiting"
+        case .error: "error"
+        default: rawValue.lowercased()
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: "tray.full"
+        case .downloading: "arrow.down.circle"
+        case .seeding: "arrow.up.circle"
+        case .selected: "checkmark.circle"
+        case .idle: "minus.circle"
+        case .paused: "pause.circle"
+        case .checking: "checkmark.shield"
+        case .queued: "clock"
+        case .moving: "folder.badge.gearshape"
+        case .waiting: "externaldrive.badge.exclamationmark"
+        case .error: "exclamationmark.triangle"
+        }
+    }
 }
 
 enum LibraryOrder: String, CaseIterable {
-    case queue = "Queue Order"
-    case added = "Recently Added", name = "Name", progress = "Progress", speed = "Transfer Speed"
+    case queue = "Queue Order", added = "Recently Added", name = "Name"
+    case progress = "Progress", speed = "Transfer Speed", status = "Status", size = "Size"
+    case download = "Download Speed", upload = "Upload Speed", eta = "Time Remaining"
+    case peers = "Peers", ratio = "Ratio", tags = "Tags"
+
+    var ascending: Bool {
+        switch self {
+        case .queue, .name, .status, .eta, .tags: true
+        default: false
+        }
+    }
+}
+
+extension Torrent {
+    var estimatedSeconds: Double {
+        guard !eta.isEmpty, downloadRate > 0 else { return .infinity }
+        return max(0, wantedRemaining) / downloadRate
+    }
 }
 
 /// Keep the order separate from the live transfer values. A status update can
@@ -40,6 +85,7 @@ struct LibraryIndex {
 
     private struct Criteria: Equatable {
         let order: LibraryOrder
+        let reversed: Bool
         let term: String
         let filter: LibraryFilter
         let group: LibraryGroup
@@ -63,6 +109,14 @@ struct LibraryIndex {
             case .added: return true
             case .name: return previous.name == current.name
             case .progress: return previous.sidebarProgress == current.sidebarProgress
+            case .download: return previous.downloadRate == current.downloadRate
+            case .upload: return previous.uploadRate == current.uploadRate
+            case .size: return previous.totalSize == current.totalSize
+            case .status: return previous.activityLabel == current.activityLabel
+            case .eta: return previous.estimatedSeconds == current.estimatedSeconds
+            case .peers: return previous.peerCount == current.peerCount
+            case .ratio: return previous.ratio == current.ratio
+            case .tags: return true // Group membership was already checked.
             case .speed:
                 return previous.downloadRate + previous.uploadRate == current.downloadRate + current.uploadRate
             }
@@ -73,14 +127,16 @@ struct LibraryIndex {
     private var previous: [Torrent] = []
     private var cached: [Row] = []
     private(set) var labels: [String] = []
+    private(set) var stateCounts: [String: Int] = [:]
+    private(set) var groupCounts: [LibraryGroup: Int] = [:]
     private(set) var canPause = false
     private(set) var canResume = false
 
     mutating func rows(_ torrents: [Torrent], order: LibraryOrder, query: String, filter: LibraryFilter,
-                       group: LibraryGroup = .all, rules: [LibraryRule] = []) -> [Row] {
+                       group: LibraryGroup = .all, rules: [LibraryRule] = [], reversed: Bool = false) -> [Row] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let locale = order == .name || !term.isEmpty || !rules.isEmpty ? Locale.current.identifier : ""
-        let key = Criteria(order: order, term: term, filter: filter, group: group, rules: rules, locale: locale)
+        let locale = order == .name || order == .tags || order == .status || !term.isEmpty || !rules.isEmpty ? Locale.current.identifier : ""
+        let key = Criteria(order: order, reversed: reversed, term: term, filter: filter, group: group, rules: rules, locale: locale)
         // Graphs, selections and detail updates also invalidate this view.
         // Identical query inputs and array storage need no row comparisons.
         let sameCriteria = criteria == key
@@ -88,16 +144,19 @@ struct LibraryIndex {
         if sameCriteria && sameInput { return cached }
         // The global commands apply to the entire library, including filtered
         // rows. Never rescan for these while switching between transfers.
-        if !sameInput {
-            canPause = torrents.contains { $0.canPause }
-            canResume = torrents.contains { $0.state == "paused" }
+        if !sameInput && (previous.count != torrents.count ||
+            torrents.indices.contains(where: { previous[$0].state != torrents[$0].state ||
+                                              previous[$0].pendingAction != torrents[$0].pendingAction })) {
+            stateCounts.removeAll(keepingCapacity: true)
+            canPause = false
+            canResume = false
+            for item in torrents {
+                stateCounts[item.state, default: 0] += 1
+                canPause = canPause || item.canPause
+                canResume = canResume || (item.state == "paused" && !item.transitionPending)
+            }
         }
-        let state = switch filter {
-        case .selected: "selected"
-        case .idle: "idle"
-        case .waiting: "waiting"
-        default: filter.rawValue.lowercased()
-        }
+        let state = filter.state
         // A speed or progress change can reorder matches without changing
         // which rows pass the filter. Reuse those offsets and compare sort
         // values only for visible matches, avoiding thousands of text searches.
@@ -112,11 +171,18 @@ struct LibraryIndex {
             cached.removeAll(keepingCapacity: true)
             cached.reserveCapacity(torrents.count)
             var allLabels: [String: String] = [:]
+            var totals: [String: Int] = [:]
+            var untagged = 0
             for rule in rules { allLabels[rule.label.lowercased()] = rule.label }
             // The input is in insertion order. Reverse only the offsets.
             for offset in torrents.indices.reversed() {
                 let tags = LibraryGroup.labels(torrents[offset], rules: rules)
-                for tag in tags { allLabels[tag.lowercased()] = tag }
+                if tags.isEmpty { untagged += 1 }
+                for tag in tags {
+                    let key = tag.lowercased()
+                    allLabels[key] = tag
+                    totals[key, default: 0] += 1
+                }
                 guard group.includes(tags) else { continue }
                 if filter != .all && torrents[offset].state != state { continue }
                 if !term.isEmpty && !torrents[offset].name.localizedCaseInsensitiveContains(term)
@@ -124,10 +190,15 @@ struct LibraryIndex {
                     && !tags.contains(where: { $0.localizedCaseInsensitiveContains(term) }) { continue }
                 cached.append(Row(id: torrents[offset].id, offset: offset, groups: tags.joined(separator: ", ")))
             }
+            groupCounts = [.all: torrents.count, .untagged: untagged]
+            for (key, label) in allLabels { groupCounts[.tag(label)] = totals[key] ?? 0 }
             labels = allLabels.values.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         }
-        if order != .added {
-            cached.sort { lhs, rhs in
+        if order == .added {
+            if reversed { cached.reverse() }
+        } else {
+            cached.sort { first, second in
+                let (lhs, rhs) = reversed ? (second, first) : (first, second)
                 let a = lhs.offset
                 let b = rhs.offset
                 switch order {
@@ -138,6 +209,30 @@ struct LibraryIndex {
                     return lhs.id < rhs.id
                 case .name:
                     let comparison = torrents[a].name.localizedStandardCompare(torrents[b].name)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                case .download:
+                    if torrents[a].downloadRate != torrents[b].downloadRate {
+                        return torrents[a].downloadRate > torrents[b].downloadRate
+                    }
+                case .upload:
+                    if torrents[a].uploadRate != torrents[b].uploadRate {
+                        return torrents[a].uploadRate > torrents[b].uploadRate
+                    }
+                case .size:
+                    if torrents[a].totalSize != torrents[b].totalSize { return torrents[a].totalSize > torrents[b].totalSize }
+                case .status:
+                    let comparison = torrents[a].activityLabel.localizedStandardCompare(torrents[b].activityLabel)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                case .eta:
+                    let seconds = torrents[a].estimatedSeconds, other = torrents[b].estimatedSeconds
+                    if seconds.isFinite != other.isFinite { return first.offset == (seconds.isFinite ? a : b) }
+                    if seconds != other { return seconds < other }
+                case .peers:
+                    if torrents[a].peerCount != torrents[b].peerCount { return torrents[a].peerCount > torrents[b].peerCount }
+                case .ratio:
+                    if torrents[a].ratio != torrents[b].ratio { return torrents[a].ratio > torrents[b].ratio }
+                case .tags:
+                    let comparison = lhs.groups.localizedStandardCompare(rhs.groups)
                     if comparison != .orderedSame { return comparison == .orderedAscending }
                 case .speed:
                     let left = torrents[a].downloadRate + torrents[a].uploadRate
@@ -154,6 +249,25 @@ struct LibraryIndex {
         }
         criteria = key
         return cached
+    }
+}
+
+/// The root window only needs presentation state. Rate, peer and piece
+/// publications should not rebuild the window or any of its presentations.
+struct TorrentDialogs: ViewModifier {
+    let store: GUIStore
+    let isDark, adding, removing: Bool
+    let removalID: Int
+
+    func body(content: Content) -> some View {
+        let add = Binding(get: { adding }, set: { store.state.showAddTorrent = $0 })
+        let remove = Binding(get: { removing }, set: { store.state.showRemoveConfirm = $0 })
+        content
+            .sheet(isPresented: add) { Component_AddTorrentSheet(store: store, isDark: isDark) }
+            .alert(removalPrompt(store.state.torrents, removalID, removing), isPresented: remove) {
+                Button("Cancel", role: .cancel) { store.send(.hideRemoveConfirm) }
+                Button("Remove", role: .destructive) { store.send(.confirmRemove) }
+            }
     }
 }
 
@@ -192,9 +306,30 @@ final class TorrentLibraryControls: ObservableObject {
     @Published var query = ""
     @Published var filter = LibraryFilter.all
     @Published var order = LibraryOrder.queue
+    @Published var reversed = false
+    @Published var showSearch = false
+    @Published var presentation = LibraryPresentation.split
+    @Published var searchFocus = false
+    @Published var tableLayout: Bool {
+        didSet {
+            defaults?.set(tableLayout, forKey: "library.tableLayout")
+            presentation = .split
+        }
+    }
+    @Published var compactRows: Bool {
+        didSet { defaults?.set(compactRows, forKey: "library.compactRows") }
+    }
+
+    func sort(by order: LibraryOrder, reversed: Bool = false) {
+        if self.order != order { self.order = order }
+        if self.reversed != reversed { self.reversed = reversed }
+    }
     @Published var group = LibraryGroup.all
     @Published private(set) var rules: [LibraryRule]
     @Published var editor: LibraryEditor?
+    // Modeless panels own their own drafts. Opening or closing one does
+    // not require a redraw of the sidebar and every command.
+    var limitPanels: [Set<Int>: TransferLimitsPanel] = [:]
     // A changed primary ID already invalidates the sidebar through GUIStore.
     // Reconciliation mirrors that rendered selection without publishing a
     // second update to every control and menu in the library.
@@ -205,6 +340,8 @@ final class TorrentLibraryControls: ObservableObject {
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
+        tableLayout = defaults?.bool(forKey: "library.tableLayout") ?? false
+        compactRows = defaults?.bool(forKey: "library.compactRows") ?? false
         rules = LibraryRule.load(defaults)
     }
 
@@ -263,185 +400,4 @@ func removalPrompt(_ torrents: [Torrent], _ id: Int, _ presented: Bool) -> Strin
         return "Remove from the library and keep downloaded files?"
     }
     return "Remove “\(target.name)” from the library and keep downloaded files?"
-}
-
-// Rate changes, detail switches and piece updates do not change the search
-// field or filter menus. Retain the current ordering for Select All Visible.
-private struct LibraryFilters: View, Equatable {
-    let store: GUIStore
-    let rows: [LibraryIndex.Row]
-    let total: Int
-    let labels: [String]
-    let canPause: Bool
-    let canResume: Bool
-    @EnvironmentObject private var controls: TorrentLibraryControls
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.store === rhs.store && lhs.total == rhs.total &&
-            lhs.canPause == rhs.canPause && lhs.canResume == rhs.canResume &&
-            lhs.labels == rhs.labels && LibraryIndex.sharesStorage(lhs.rows, rhs.rows)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search name, hash or tag", text: $controls.query)
-                    .textFieldStyle(.plain)
-                    .accessibilityLabel("Search torrents")
-                if !controls.query.isEmpty {
-                    Button { controls.query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Clear search")
-                }
-            }
-            .padding(7)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-
-            HStack(spacing: 6) {
-                Picker("Filter torrents", selection: $controls.filter) {
-                    ForEach(LibraryFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 132, alignment: .leading)
-                Text(rows.count == total ? "\(rows.count)" : "\(rows.count) of \(total)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                LibraryGroupMenu(controls: controls, labels: labels)
-                Menu {
-                    Picker("Sort by", selection: $controls.order) {
-                        ForEach(LibraryOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    Divider()
-                    Text("Drag to reorder the unfiltered queue.")
-                    Button("Select All Visible") {
-                        controls.select(Set(rows.map(\.id)), rows: rows, store: store)
-                    }.disabled(rows.isEmpty)
-                    Divider()
-                    Button("Pause All") { store.send(.pauseAll) }
-                        .disabled(!canPause)
-                    Button("Resume All") { store.send(.resumeAll) }
-                        .disabled(!canResume)
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Sort and manage all torrents")
-                .accessibilityLabel("Sort and manage all torrents")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            if controls.group != .all {
-                HStack {
-                    Label(controls.group.title, systemImage: "tag").lineLimit(1)
-                    Spacer()
-                    Button { controls.group = .all } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).accessibilityLabel("Clear group filter")
-                }
-                .font(.callout).foregroundStyle(.secondary)
-                .padding(.horizontal, 14).padding(.bottom, 8)
-            }
-        }
-    }
-}
-
-// The parent subscribes to the store. A request overlay or tracker change
-// can leave the entire native List, its menus and its selection untouched.
-struct TorrentLibrary: View, Equatable {
-    let store: GUIStore
-    let isDark: Bool
-    let torrents: [Torrent]
-    let selectedID: Int
-    @EnvironmentObject private var controls: TorrentLibraryControls
-    @EnvironmentObject private var location: TorrentLocationFlow
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.store === rhs.store && lhs.isDark == rhs.isDark && lhs.selectedID == rhs.selectedID &&
-            LibraryIndex.sharesStorage(lhs.torrents, rhs.torrents)
-    }
-
-    private func reorder(_ rows: [LibraryIndex.Row]) -> ((IndexSet, Int) -> Void)? {
-        guard controls.order == .queue, rows.count == torrents.count else { return nil }
-        return { offsets, target in
-            if let action = queueMove(rows, from: offsets, to: target) { store.send(action) }
-        }
-    }
-
-    @ViewBuilder private func editor(_ editor: LibraryEditor) -> some View {
-        switch editor {
-        case .rules:
-            LibraryRuleEditor(controls: controls)
-        case .tag(let ids):
-            LibraryTagEditor(count: ids.count) { store.send(.library(ids, "addTag", $0)) }
-        case .limits(let rows):
-            TransferLimitsEditor(rows: rows) { store.send(.library(rows.map(\.id), "limits", $0)) }
-        }
-    }
-
-    var body: some View {
-        let rows = controls.index.rows(torrents, order: controls.order, query: controls.query,
-                                       filter: controls.filter, group: controls.group, rules: controls.rules)
-        let selection = LibrarySelection(id: selectedID, rows: rows, total: torrents.count,
-                                         selected: controls.selected)
-        let ids = selection.visible
-        VStack(spacing: 0) {
-            LibraryFilters(store: store, rows: rows, total: torrents.count, labels: controls.index.labels,
-                           canPause: controls.index.canPause, canResume: controls.index.canResume)
-                .equatable()
-            if !ids.isEmpty {
-                HStack {
-                    Text("\(ids.count) selected").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                    LibraryActionsMenu(store: store, ids: ids, controls: controls, location: location)
-                        .fixedSize()
-                }
-                .padding(.horizontal, 14).padding(.bottom, 8)
-            }
-            Divider()
-            if rows.isEmpty {
-                VStack(spacing: 8) {
-                    Text("No matching torrents").foregroundStyle(.secondary)
-                    Button("Clear filters", action: controls.clearFilters)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    List(selection: Binding(get: { ids }, set: { controls.select($0, rows: rows, store: store) })) {
-                        ForEach(rows) { row in
-                            Component_TorrentRow(store: store, torrent: torrents[row.offset],
-                                                 isSelected: ids.contains(row.id), isDark: isDark,
-                                                 groupNames: row.groups)
-                                .tag(row.id)
-                                .moveDisabled(torrents[row.offset].changingLocation)
-                                .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
-                                .listRowSeparator(.hidden)
-                        }
-                        .onMove(perform: reorder(rows))
-                    }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .contextMenu(forSelectionType: Int.self) { targets in
-                        if !targets.isEmpty {
-                            LibraryCommands(store: store, entries: torrents.filter { targets.contains($0.id) },
-                                            controls: controls, location: location)
-                        }
-                    }
-                    .onChange(of: selection, initial: true) { _, target in
-                        if target.id >= 0 && !target.hidden { proxy.scrollTo(target.id) }
-                    }
-                }
-            }
-        }
-        .onChange(of: selection, initial: true) { _, target in
-            controls.reconcile(target, store: store)
-        }
-        .sheet(item: $controls.editor, content: editor)
-        .onDisappear { controls.index = LibraryIndex() }
-    }
 }

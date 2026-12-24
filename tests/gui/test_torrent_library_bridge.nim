@@ -21,6 +21,80 @@ proc serviceSeeding(nowSeconds: float): bool =
   var rows: seq[int]
   serviceSeeding(nowSeconds, rows)
 
+proc desktopFeedback() =
+  reset()
+  let home = createTempDir("cps-finder-", "")
+  defer: removeDir(home)
+  let threadPool = initMtRuntime(numWorkers = 1, numBlockingThreads = 1)
+  defer: shutdownMtRuntime(threadPool)
+  let key = repeat("cd", 20)
+  let magnet = "magnet:?xt=urn:btih:" & key & "&tr=https%3A%2F%2Ftracker.invalid%2Fprivate-token"
+  let name = "Test 'Archive' $1"
+  let id = registerTorrent(name, "", true, @[], magnetUri = magnet, infoHash = key, downloadDir = home)
+  let fields = [input(fldActionTorrentId, id)]
+
+  proc queued(tag: uint32): BridgeCommand =
+    let reply = issue(tag, fields)
+    doAssert reply.stringValue(fldStatusText).len == 0
+    let work = gCommandQueue.drainAll()
+    doAssert work.len == 1 and work[0].kind == cmdExecuteEffect
+    work[0]
+
+  proc finish(cmd: BridgeCommand, runner: DesktopRunner): string =
+    let task = executeEffectTask(BridgeEffectKind(cmd.intParam), cmd.text, runner)
+    runCps(task)
+    task.read()
+    result = issue(tagPoll).stringValue(fldStatusText)
+    doAssert result.len > 0 and result == gStatusText
+    doAssert "private-token" notin result and key notin result and home notin result and name notin result
+
+  proc mock(program: string, args: seq[string], stdin = "", status = 0): DesktopRunner =
+    result = proc(exe: string, argv: seq[string], data: string): int {.gcsafe.} =
+      doAssert exe == program and argv == args and data == stdin
+      if status < 0: raise newException(IOError, data & $argv)
+      status
+
+  let copy = queued(tagCopyMagnetLink)
+  doAssert copy.text == magnet and copy.intParam == effCopyText.ord
+  doAssert finish(copy, mock("/usr/bin/pbcopy", @[], magnet)) == "Magnet link copied"
+  for failure in [1, -1]:
+    doAssert finish(queued(tagCopyMagnetLink), mock("/usr/bin/pbcopy", @[], magnet, failure)) ==
+      effectFailure(effCopyText)
+  gTorrents[0].protocol.isPrivate = true
+  let privateCopy = queued(tagCopyMagnetLink)
+  doAssert "private-token" notin privateCopy.text and "&tr=" notin privateCopy.text
+
+  let folder = home / name
+  let file = folder / name
+  createDir(folder)
+  writeFile(file, "fixture")
+  let reveal = queued(tagOpenInFinder)
+  doAssert reveal.intParam == effOpenPath.ord and reveal.text == folder
+  doAssert finish(reveal, mock("/usr/bin/open", @["-R", file])) == "Revealed in Finder"
+  gTorrents[0].seedSource = "folder"
+  let original = queued(tagOpenInFinder)
+  doAssert original.intParam == effRevealOriginal.ord
+  doAssert finish(original, mock("/usr/bin/open", @["-R", folder])) == "Revealed in Finder"
+  for failure in [2, -1]:
+    doAssert finish(original, mock("/usr/bin/open", @["-R", folder], status = failure)) ==
+      effectFailure(effRevealOriginal)
+  removeDir(folder)
+  doAssert "containing folder" in finish(reveal, mock("/usr/bin/open", @[home]))
+  writeFile(folder, "original")
+  gTorrents[0].seedSource = "file"
+  let originalFile = queued(tagOpenInFinder)
+  doAssert originalFile.intParam == effRevealOriginal.ord
+  doAssert finish(originalFile, mock("/usr/bin/open", @["-R", folder])) == "Revealed in Finder"
+  gTorrents[0].downloadDir = home / "absent"
+  doAssert "Folder unavailable" in finish(queued(tagOpenInFinder), mock("", @[]))
+  gTorrents[0].removalPending = true
+  for tag in [tagCopyMagnetLink, tagOpenInFinder]:
+    for stale in [-1, id, id + 1]:
+      let reply = issue(tag, [input(fldActionTorrentId, stale)])
+      doAssert "no longer available" in reply.stringValue(fldStatusText)
+      doAssert gCommandQueue.drainAll().len == 0
+  echo "PASS: asynchronous clipboard and Finder replies report real outcomes without disclosing payloads"
+
 proc periodicCheckpoints() =
   reset()
   proc tick(expected: bool) =
@@ -902,4 +976,5 @@ when declared(MagnetLink): hybridSource()
 sourceReceipts()
 when declared(DownloadReservation): batchLocations()
 testActivity()
+desktopFeedback()
 gEventLoopRunning = false

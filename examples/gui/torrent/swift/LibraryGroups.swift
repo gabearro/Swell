@@ -11,6 +11,13 @@ enum LibraryGroup: Hashable {
         }
     }
 
+    // Keep tag colors stable when the list is resorted or a new tag appears.
+    static func tagColor(_ name: String) -> Color {
+        let colors: [Color] = [.pink, .orange, .yellow, .green, .teal, .blue, .purple, .indigo]
+        let index = name.lowercased().utf8.reduce(0) { ($0 &* 31) &+ Int($1) }
+        return colors[Int(index.magnitude % UInt(colors.count))]
+    }
+
     func includes(_ labels: [String]) -> Bool {
         switch self {
         case .all: true
@@ -95,33 +102,20 @@ struct LibraryRule: Codable, Equatable, Identifiable {
     }
 }
 
-struct LibraryGroupMenu: View {
-    @ObservedObject var controls: TorrentLibraryControls
+struct LibraryGroupPicker: View {
+    let controls: TorrentLibraryControls
+    let selected: LibraryGroup
     let labels: [String]
 
     var body: some View {
-        Menu {
-            Picker("Group", selection: Binding(get: { controls.group.available(in: labels) },
-                                               set: { controls.group = $0 })) {
-                Text("All Groups").tag(LibraryGroup.all)
-                Text("Untagged").tag(LibraryGroup.untagged)
-                Divider()
-                ForEach(labels, id: \.self) { tag in
-                    Text(tag).tag(LibraryGroup.tag(tag))
-                }
-            }
+        Picker("Tags", selection: Binding(get: { selected.available(in: labels) },
+                                          set: { controls.group = $0 })) {
+            Text("All Groups").tag(LibraryGroup.all)
+            Text("Untagged").tag(LibraryGroup.untagged)
             Divider()
-            Button("Edit Automatic Groups…") { controls.editor = .rules }
-        } label: {
-            Image(systemName: controls.group == .all ? "tag" : "tag.fill")
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help("Filter by tag and edit automatic groups")
-        .accessibilityLabel("Groups and tags")
-        .onChange(of: labels, initial: true) { _, available in
-            let group = controls.group.available(in: available)
-            if group != controls.group { controls.group = group }
+            ForEach(labels, id: \.self) { tag in
+                Text(tag).tag(LibraryGroup.tag(tag))
+            }
         }
     }
 }

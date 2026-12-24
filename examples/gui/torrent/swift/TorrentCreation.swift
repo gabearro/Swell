@@ -697,110 +697,106 @@ struct TorrentCreationForm: View {
     @EnvironmentObject private var panels: TorrentPanels
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             if let saved = creator.saved {
-                Label("Torrent saved", systemImage: "checkmark.circle.fill")
-                    .font(.headline)
-                Text(saved.path).lineLimit(2).truncationMode(.middle).help(saved.path)
-                Text("Review the torrent to choose where to download or seed it.")
-                    .foregroundStyle(.secondary)
-                Divider()
-                HStack {
-                    Button("Create Another…", action: choose)
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
-                    Spacer()
-                    Button("Done", action: close).keyboardShortcut(.cancelAction)
-                    Button("Review Torrent") { review(saved) }.keyboardShortcut(.defaultAction)
-                }
+                savedConfirmation(saved)
             } else {
-                options.disabled(creator.busy)
-                Divider()
-                if creator.busy {
-                    if creator.source != nil {
-                        ProgressView(value: creator.progress) {
-                            Text("Hashing pieces…")
-                        } currentValueLabel: {
-                            Text(creator.progress, format: .percent).monospacedDigit()
-                        }
-                    } else {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text("Reading file list…")
-                        }
-                    }
-                } else if let problem = creator.trackerError ?? (creator.error.isEmpty ? nil : creator.error) {
-                    Text(problem).foregroundStyle(.red).lineLimit(2).help(problem)
-                } else {
-                    Text("Creates the .torrent file locally. Sharing starts only if you add it.")
-                        .foregroundStyle(.secondary)
+                let trackerError = creator.trackerError
+                VStack(alignment: .leading, spacing: 18) {
+                    source
+                    formatOptions
+                    trackers
                 }
-                HStack {
+                .padding(.horizontal, 20)
+                .padding(.bottom, 18)
+                .disabled(creator.busy)
+                creationStatus(trackerError: trackerError)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 16)
+                TorrentSheetActions {
                     Spacer()
                     if creator.busy {
-                        Button("Stop", action: creator.cancel).keyboardShortcut(.cancelAction)
+                        Button("Stop", action: creator.cancel)
+                            .keyboardShortcut(.cancelAction)
                     } else {
-                        Button("Cancel", action: close).keyboardShortcut(.cancelAction)
+                        Button("Cancel", role: .cancel, action: close)
+                            .keyboardShortcut(.cancelAction)
                         Button("Create and Save…", action: save)
+                            .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.defaultAction)
-                            .disabled(creator.source == nil || creator.trackerError != nil)
+                            .disabled(creator.source == nil || trackerError != nil)
                     }
                 }
             }
         }
     }
 
-    @ViewBuilder private var options: some View {
-        HStack(spacing: 10) {
-            Button(action: choose) {
-                Label(creator.source == nil ? "Choose File or Folder…" : "Change Source…",
-                      systemImage: "folder.badge.plus")
+    @ViewBuilder private func savedConfirmation(_ saved: URL) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                TorrentSourceSummary(name: saved.lastPathComponent, path: saved.path,
+                                     symbol: "checkmark.circle.fill")
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                    .fixedSize()
             }
-            .fixedSize()
-            if let source = creator.source {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(source.url.path).fontWeight(.medium)
-                        .lineLimit(1).truncationMode(.middle).help(source.url.path)
-                    let size = creator.pieceSize == 0 ? source.automaticPieceSize : creator.pieceSize
-                    let count = source.count(for: size, format: creator.format)
-                    let files = source.files.count == 1 ? "1 file" : "\(source.files.count) files"
-                    let pieces = count == 1 ? "1 piece" : "\(count) pieces"
-                    Text("\(files) · \(formatBytes(Double(source.bytes))) · \(pieces) · \(formatBytes(Double(size))) piece size")
-                        .foregroundStyle(.secondary).font(.caption).lineLimit(1)
+            Text("Review the torrent to seed the original files or choose a download folder.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 20)
+        TorrentSheetActions {
+            Button("Create Another…", action: choose)
+            Spacer()
+            Button("Done", action: close).keyboardShortcut(.cancelAction)
+            Button("Review Torrent") { review(saved) }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private var source: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                if let source = creator.source {
+                    TorrentSourceSummary(name: source.url.lastPathComponent, path: source.url.path,
+                                         symbol: source.directory ? "folder" : "doc")
+                } else {
+                    Text("Source").font(.headline)
+                    Spacer()
                 }
+                Button(creator.source == nil ? "Choose File or Folder…" : "Change Source…", action: choose)
+                    .fixedSize()
+                    .keyboardShortcut("o", modifiers: .command)
             }
-            Spacer(minLength: 0)
-        }
-
-        if creator.source?.directory == true {
-            Text("Hidden files and symbolic links are excluded.").font(.caption).foregroundStyle(.secondary)
-        }
-
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Trackers").fontWeight(.medium)
-                Text("One URL per line").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Toggle("Private torrent", isOn: $creator.isPrivate)
-                    .toggleStyle(.checkbox)
-                    .help("Private torrents require a tracker and disable peer discovery outside trackers.")
+            if let source = creator.source {
+                let size = creator.pieceSize == 0 ? source.automaticPieceSize : creator.pieceSize
+                let count = source.count(for: size, format: creator.format)
+                let files = source.files.count == 1 ? "1 file" : "\(source.files.count) files"
+                let pieces = count == 1 ? "1 piece" : "\(count.formatted()) pieces"
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(files) · \(formatBytes(Double(source.bytes))) · \(pieces) · \(formatBytes(Double(size))) per piece")
+                        .monospacedDigit()
+                    if source.directory {
+                        Text("Hidden files and symbolic links are excluded.")
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            TextEditor(text: $creator.trackers)
-                .font(.system(.body, design: .monospaced))
-                .frame(height: 76)
-                .padding(4)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
-                .accessibilityLabel("Tracker URLs, one per line")
         }
+    }
 
-        HStack(spacing: 10) {
+    private var formatOptions: some View {
+        HStack(spacing: 18) {
             Picker("Format", selection: $creator.format) {
                 ForEach(TorrentCreation.Format.allCases, id: \.self) { format in
                     Text(format.rawValue).tag(format)
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 266)
+            .fixedSize()
             .help("v1 supports older clients. Hybrid supports both versions. v2 requires a BEP 52 client.")
             Spacer(minLength: 0)
             Picker("Piece size", selection: $creator.pieceSize) {
@@ -809,7 +805,57 @@ struct TorrentCreationForm: View {
                     Text(formatBytes(Double(size))).tag(size)
                 }
             }
-            .frame(width: 212)
+            .fixedSize()
+        }
+    }
+
+    private var trackers: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text("Trackers").font(.headline)
+                Spacer()
+                Toggle("Private torrent", isOn: $creator.isPrivate)
+                    .toggleStyle(.checkbox)
+                    .help("Private torrents require a tracker and disable peer discovery outside trackers.")
+            }
+            TextEditor(text: $creator.trackers)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+                .frame(height: 76)
+                .padding(4)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: .separatorColor)))
+                .accessibilityLabel("Tracker URLs, one per line")
+            Text(creator.isPrivate
+                 ? "Enter one URL per line. Private torrents discover peers only through their trackers."
+                 : "Enter one URL per line, or leave this blank to use peer discovery.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private func creationStatus(trackerError: String?) -> some View {
+        if creator.busy {
+            if creator.source != nil {
+                ProgressView(value: creator.progress) {
+                    Text("Hashing pieces…")
+                } currentValueLabel: {
+                    Text(creator.progress, format: .percent).monospacedDigit()
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Reading file list…")
+                }
+            }
+        } else if let problem = trackerError ?? (creator.error.isEmpty ? nil : creator.error) {
+            TorrentSheetIssue(message: problem)
+        } else {
+            Text("Saving creates a .torrent file. Sharing starts only after you add it.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

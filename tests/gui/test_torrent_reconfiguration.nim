@@ -255,6 +255,44 @@ when declared(NetworkRoute):
     doAssert gRuntime.completedDir.len > 0 and gListenPort == $port
     echo "PASS: a failed bind suspends admissions, a checked Save retries it without reverting the index"
 
+  when declared(updateSharedPeerListener):
+    proc checkIncomingToggle(port: int) =
+      let before = gTorrents[0].metadataGeneration
+      for i in 1 .. 3:
+        let unfinished = blockingNet.newSocket()
+        unfinished.connect(loopback, blockingNet.Port(port))
+        unfinished.send("\x13")
+        issue(tagSaveSettings, [input(fldIncomingPeersEnabled, false)])
+        let off = "off-" & $i
+        command(off, "get-profile")
+        discard reply(off) # Worker barrier after the live settings command.
+        doAssert not gRuntime.networkChanging and not gRuntime.incomingPeersEnabled
+        doAssert configSnapshot().disableIncomingPeers
+        try:
+          doAssert unfinished.recv(1, timeout = 2000).len == 0
+        except OSError: discard
+        unfinished.close()
+        # A peer seeing an immediate FIN is insufficient. The kernel
+        # must actually release this address for a different TCP listener.
+        let released = tcpListen(loopback, port)
+        released.close()
+        gRuntime.routerCheck = ""
+        doAssert enqueueCommand(BridgeCommand(kind: cmdCheckRouter))
+        eventually("TCP off" in gRuntime.routerCheck, "Missing local TCP status after disabling")
+        doAssert "uTP off" in gRuntime.routerCheck
+        doAssert running(0) and gTorrents[0].metadataGeneration == before
+        issue(tagSaveSettings, [input(fldIncomingPeersEnabled, true)])
+        let on = "on-" & $i
+        command(on, "get-profile")
+        discard reply(on)
+        doAssert not gRuntime.networkChanging and gRuntime.incomingPeersEnabled
+        gRuntime.routerCheck = ""
+        doAssert enqueueCommand(BridgeCommand(kind: cmdCheckRouter))
+        eventually(("TCP " & $port & " (IPv4)") in gRuntime.routerCheck,
+          "Local status did not reflect the rebound IPv4 socket")
+        doAssert running(0) and gTorrents[0].metadataGeneration == before
+      echo "PASS: live settings release and rebind TCP without restarting the transfer"
+
   proc liveProfiles(home, path: string) =
     let reserved = tcpListen(loopback, 0)
     let port = reserved.localPort
@@ -345,6 +383,7 @@ when declared(NetworkRoute):
     echo "PASS: validation errors keep the old route, bind errors suspend starts until corrected"
 
     when defined(torrentDhtFixture) and declared(startIndex): indexRestart()
+    when declared(checkIncomingToggle): checkIncomingToggle(port)
     let replacement = changeListener(home, port)
     let remote = blockingNet.newSocket()
     remote.connect(loopback, blockingNet.Port(port))

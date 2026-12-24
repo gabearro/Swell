@@ -4,9 +4,9 @@ app CpsTorrent {
 
   window {
     title: "CPS Torrent"
-    width: 1100
-    height: 700
-    minWidth: 800
+    width: 1180
+    height: 760
+    minWidth: 720
     minHeight: 500
     closeAppOnLastWindowClose: true
   }
@@ -14,9 +14,12 @@ app CpsTorrent {
   tokens {
     // Older GUI compilers accept custom tokens but reject new window fields.
     scene.singleWindow = true
+    scene.commands = "TorrentMenuCommands"
+    scene.isolateCommands = true
+    scene.hideOnQuit = true
     // Read-only panes observe the state fields they render. Binding editors
     // and services keep the complete published state.
-    scene.observeFields = "Toolbar,TorrentSidebar,StatusBar,TorrentDetail,DetailOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
+    scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
     bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
@@ -126,7 +129,12 @@ app CpsTorrent {
     torrentFormat: String,
     seedSource: String,
     spacePending: Bool,
-    protocolHolepunchActive: Int
+    protocolHolepunchActive: Int,
+    protocolDhtProbes: Int,
+    protocolDhtConnects: Int,
+    protocolDhtDeclines: Int,
+    protocolDhtIntroduced: Int,
+    pendingAction: String
   }
 
   model TorrentFile {
@@ -278,6 +286,7 @@ app CpsTorrent {
     blockRacingEnabled: Bool = true
     incomingPeersEnabled: Bool = true
     routerMappings: String = ""
+    removalTargetId: Int = -1
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -402,13 +411,18 @@ app CpsTorrent {
     }
     on ShowRemoveConfirm(torrentId) {
       set actionTorrentId = torrentId
+      set removalTargetId = torrentId
       set showRemoveConfirm = true
       set removeDeleteFiles = false
     }
     on HideRemoveConfirm {
       set showRemoveConfirm = false
+      set removalTargetId = -1
     }
     on ConfirmRemove {
+      set actionTorrentId = removalTargetId
+      set removalTargetId = -1
+      set removeDeleteFiles = false
       set showRemoveConfirm = false
     }
     on ToggleRemoveFiles {
@@ -456,8 +470,14 @@ app CpsTorrent {
   }
 
   escape swiftFile "swift/TorrentLibrary.swift"
+  escape swiftFile "swift/TransferArtwork.swift"
+  escape swiftFile "swift/TransferTable.swift"
+  escape swiftFile "swift/TorrentWorkspace.swift"
+  escape swiftFile "swift/TorrentMenuCommands.swift"
+  escape swiftFile "swift/TorrentHelp.swift"
   escape swiftFile "swift/TorrentFiles.swift"
   escape swiftFile "swift/TorrentPeers.swift"
+  escape swiftFile "swift/PeerTable.swift"
   escape swiftFile "swift/RouterMappings.swift"
   escape swiftFile "swift/TrackerExchange.swift"
   escape swiftFile "swift/ConnectionCommands.swift"

@@ -93,31 +93,27 @@ struct TransferScheduleSettings: View {
 
     var body: some View {
         let valid = (0...100_000).contains(Int(store.state.maxConcurrent) ?? -1)
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("Concurrent downloads")
-                TextField("0", text: $store.state.maxConcurrent)
-                    .monospacedDigit()
-                    .frame(width: 60)
-                    .accessibilityLabel("Concurrent downloads")
-                    .help("Use 0 for unlimited downloads or a whole number up to 100,000.")
-                Text(valid ? "0 = unlimited" : "Use 0–100,000")
-                    .foregroundStyle(valid ? Color.secondary : .red)
                 Spacer(minLength: 0)
+                Text(valid ? "0 = unlimited" : "Use 0–100,000")
+                    .font(.callout).foregroundStyle(valid ? Color.secondary : .red)
+                TextField("Concurrent downloads", text: $store.state.maxConcurrent, prompt: Text("0"))
+                    .labelsHidden().textFieldStyle(.roundedBorder)
+                    .monospacedDigit().multilineTextAlignment(.trailing).frame(width: 84)
+                    .help("Use 0 for unlimited downloads or a whole number up to 100,000.")
+            }
+            HStack {
+                Text(store.state.activeSchedule.isEmpty ? "No schedule active" : "Active schedule · \(store.state.activeSchedule)")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
                 Button { editing = true } label: {
                     Label("Schedule…", systemImage: "calendar.badge.clock")
                 }
-                .help("Set bandwidth limits by day and time")
-            }
-            if !store.state.activeSchedule.isEmpty {
-                Text("Active schedule · \(store.state.activeSchedule)")
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(store.state.activeSchedule)
+                .fixedSize().help("Set bandwidth limits by day and time")
             }
         }
-        .font(.system(size: 11))
-        .controlSize(.small)
         .sheet(isPresented: $editing) {
             ScheduleEditor(store: store)
         }

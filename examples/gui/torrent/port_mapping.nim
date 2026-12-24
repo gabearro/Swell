@@ -26,9 +26,9 @@ type
   PortMappingSession* = ref object
     manager: NatManager
     tcpPort, udpPort: uint16
-    udpEnabled, closing: bool
+    tcpEnabled, udpEnabled, closing: bool
     tcpDone, udpDone: bool
-    tcpProblem, udpProblem, discoveryProblem: string
+    tcpProblem, udpProblem, discoveryProblem, cleanupProblem: string
     ready: bool
     last: MappingStatus
     report: MappingUpdate
@@ -38,7 +38,7 @@ type
     ## Owned by the listener reactor. A retiring session must finish its
     ## deletes before a new one can request those same ports.
     tcpPort, udpPort: uint16
-    udpEnabled, enabled, closed: bool
+    tcpEnabled, udpEnabled, enabled, closed: bool
     session: PortMappingSession
     when supportsGracefulShutdown:
       retiring: NatManager
@@ -125,17 +125,43 @@ proc describe(status: var MappingStatus, mgr: NatManager, proto: MappingProto,
     else:
       result.add(" → " & $outer.externalPort)
 
+proc hasListener(owner: PortMappingControl | PortMappingSession): bool {.inline.} =
+  (owner.tcpEnabled and owner.tcpPort != 0) or (owner.udpEnabled and owner.udpPort != 0)
+
+proc addProblem(status: var MappingStatus, problem: string) =
+  if problem.len == 0: return
+  if status.detail.len > 0: status.detail.add(" ")
+  status.detail.add(problem)
+
+proc checkBindings(status: var MappingStatus) =
+  if status.tcp == "No listener": status.addProblem("TCP listener unavailable.")
+  if status.udp == "No listener": status.addProblem("UDP listener unavailable.")
+
+proc noListeners(tcpEnabled, udpEnabled: bool): MappingStatus =
+  result = MappingStatus(protocol: "Disabled", tcp: "Disabled", udp: "Disabled")
+  if tcpEnabled or udpEnabled:
+    result.protocol = "Not available"
+    if tcpEnabled: result.tcp = "No listener"
+    if udpEnabled: result.udp = "No listener"
+    result.checkBindings()
+
 proc newPortMappingSession*(mgr: NatManager, tcpPort, udpPort: uint16,
-                            udpEnabled: bool, report: MappingUpdate = nil): PortMappingSession =
+                            udpEnabled: bool, report: MappingUpdate = nil,
+                            tcpEnabled = tcpPort != 0): PortMappingSession =
   ## Pass the ports returned by the sockets, which can differ from preferences.
+  ## A zero TCP port means disabled unless tcpEnabled explicitly indicates
+  ## that a listener was requested but could not bind.
   PortMappingSession(manager: mgr, tcpPort: tcpPort, udpPort: udpPort,
-    udpEnabled: udpEnabled, report: report, stopSignal: newCpsVoidFuture())
+    tcpEnabled: tcpEnabled, udpEnabled: udpEnabled, report: report, stopSignal: newCpsVoidFuture())
 
 proc snapshot*(session: PortMappingSession): MappingStatus =
   ## Count only current grants for this session's bound transports. The
   ## presence of a second gateway alone says nothing about its mappings.
   if session == nil or session.closing:
     return MappingStatus(protocol: "Disabled")
+  if not session.hasListener:
+    return noListeners(session.tcpEnabled, session.udpEnabled)
+  defer: result.addProblem(session.cleanupProblem)
   let mgr = session.manager
   result.gateway = mgr.gatewayIp
   result.localIp = mgr.localIp
@@ -152,36 +178,35 @@ proc snapshot*(session: PortMappingSession): MappingStatus =
     if mgr.outerMgr.protocol == npNone or mgr.outerMgr.doubleNat or
         isPrivateIp(mgr.outerMgr.getExternalIp()):
       result.forwarded = false
-  result.tcp = result.describe(mgr, mpTcp, session.tcpPort, session.tcpDone)
+  result.tcp = if session.tcpEnabled:
+                 result.describe(mgr, mpTcp, session.tcpPort, session.tcpDone)
+               else: "Disabled"
   result.udp = if session.udpEnabled:
                  result.describe(mgr, mpUdp, session.udpPort, session.udpDone)
                else: "Disabled"
-  result.forwarded = result.forwarded and result.active == (if session.udpEnabled: 2 else: 1)
+  let requested = ord(session.tcpEnabled) + ord(session.udpEnabled)
+  result.forwarded = result.forwarded and result.active == requested
+  result.checkBindings()
   if mgr.protocol == npNone:
-    result.detail = session.discoveryProblem
+    result.addProblem(session.discoveryProblem)
     return
 
-  var issues: seq[string]
-  if session.tcpPort == 0: issues.add("TCP listener unavailable.")
-  elif result.tcp == "Failed": issues.add("TCP: " & session.tcpProblem)
-  elif result.tcp == "Expired": issues.add("TCP lease expired.")
-  if session.udpEnabled:
-    if session.udpPort == 0: issues.add("UDP listener unavailable.")
-    elif result.udp == "Failed": issues.add("UDP: " & session.udpProblem)
-    elif result.udp == "Expired": issues.add("UDP lease expired.")
+  if result.tcp == "Failed": result.addProblem("TCP: " & session.tcpProblem)
+  elif result.tcp == "Expired": result.addProblem("TCP lease expired.")
+  if result.udp == "Failed": result.addProblem("UDP: " & session.udpProblem)
+  elif result.udp == "Expired": result.addProblem("UDP lease expired.")
   if result.tcp == "Pending" or result.udp == "Pending":
-    issues.add("Waiting for the router to confirm mappings.")
+    result.addProblem("Waiting for the router to confirm mappings.")
   elif result.doubleNat and not result.forwarded:
-    issues.add("Forwarding through the upstream router is unconfirmed.")
-  if result.forwarded and session.udpEnabled:
+    result.addProblem("Forwarding through the upstream router is unconfirmed.")
+  if result.forwarded and requested == 2:
     var tcp = mgr.findMapping(mpTcp, session.tcpPort)
     var udp = mgr.findMapping(mpUdp, session.udpPort)
     if result.doubleNat:
       tcp = mgr.outerMgr.findMapping(mpTcp, tcp.externalPort)
       udp = mgr.outerMgr.findMapping(mpUdp, udp.externalPort)
     if tcp != nil and udp != nil and tcp.externalPort != udp.externalPort:
-      issues.add("The router assigned different TCP and UDP ports. Incoming uTP may be limited.")
-  result.detail = issues.join(" ")
+      result.addProblem("The router assigned different TCP and UDP ports. Incoming uTP may be limited.")
 
 proc refresh*(session: PortMappingSession) =
   ## Re-evaluate leases after renewal, expiry or a gateway reboot.
@@ -194,7 +219,7 @@ proc refresh*(session: PortMappingSession) =
 proc requestMappings(session: PortMappingSession): CpsVoidFuture {.cps.} =
   let mgr = session.manager
   var udpSuggestion = session.udpPort
-  if session.tcpPort != 0:
+  if session.tcpEnabled and session.tcpPort != 0:
     try:
       let tcp = await mgr.addMapping(mpTcp, session.tcpPort, session.tcpPort, 7200)
       if tcp.active: udpSuggestion = tcp.externalPort
@@ -249,7 +274,12 @@ proc runDiscovery(session: PortMappingSession): CpsVoidFuture {.cps.} =
 proc start*(session: PortMappingSession): CpsVoidFuture =
   ## Run discovery alongside peer and tracker startup.
   if session == nil or session.closing: return completedVoidFuture()
-  if session.discovery == nil: session.discovery = session.runDiscovery()
+  if session.discovery == nil:
+    if session.hasListener:
+      session.discovery = session.runDiscovery()
+    else:
+      session.discovery = completedVoidFuture()
+      session.refresh()
   session.discovery
 
 proc stopManager(manager: NatManager, liveDisable: bool): CpsVoidFuture =
@@ -270,26 +300,36 @@ proc stop*(session: PortMappingSession, liveDisable: bool = false): CpsVoidFutur
   # task is released. Closing prevents a subsequent UDP request.
   when not declared(isShuttingDown):
     if pending != nil and not pending.finished: pending.cancel()
-  await stopManager(session.manager, liveDisable)
+  if session.manager != nil: await stopManager(session.manager, liveDisable)
   if pending != nil and not pending.finished:
     await waitAllOrTimeout([pending], 1000)
     if not pending.finished: pending.cancel()
   session.discovery = nil
 
-proc enable(control: PortMappingControl) =
+proc enable(control: PortMappingControl, cleanupProblem = "") =
   # Each session gets an exclusive manager. Its lease list contains only
   # these listeners' grants, never those of a diagnostic or another app.
+  if not control.hasListener:
+    # Even constructing a real manager would look up the default gateway.
+    control.attach(NatManager(protocol: npNone))
+    var status = noListeners(control.tcpEnabled, control.udpEnabled)
+    status.addProblem(cleanupProblem)
+    control.report(status)
+    return
   try:
     let manager = if control.createManager == nil: newNatManager() else: control.createManager()
     if manager == nil or manager.mappings.len != 0 or manager.outerMgr != nil:
       raise newException(NatError, "Port mapping requires a fresh router session.")
     control.attach(manager)
     control.session = newPortMappingSession(manager, control.tcpPort, control.udpPort,
-      control.udpEnabled, control.report)
+      control.udpEnabled, control.report, control.tcpEnabled)
+    control.session.cleanupProblem = cleanupProblem
     discard control.session.start()
   except CatchableError as err:
     control.attach(NatManager(protocol: npNone))
-    control.report(MappingStatus(protocol: "Not available", detail: err.msg))
+    var status = MappingStatus(protocol: "Not available", detail: err.msg)
+    status.addProblem(cleanupProblem)
+    control.report(status)
 
 proc finishDisable(control: PortMappingControl, previous: PortMappingSession): CpsVoidFuture {.cps.} =
   var problem = ""
@@ -311,7 +351,7 @@ proc finishDisable(control: PortMappingControl, previous: PortMappingSession): C
     control.retiring = nil
   if control.closed: return
   if control.enabled:
-    control.enable()
+    control.enable(problem)
   else:
     control.report(MappingStatus(protocol: "Disabled", detail: problem))
 
@@ -328,8 +368,10 @@ proc disable(control: PortMappingControl) =
 
 proc newPortMappingControl*(tcpPort, udpPort: uint16, udpEnabled, enabled: bool,
                             report: MappingUpdate, attach: proc(manager: NatManager) {.nimcall.},
-                            createManager: proc(): NatManager {.nimcall.} = nil): PortMappingControl =
-  result = PortMappingControl(tcpPort: tcpPort, udpPort: udpPort, udpEnabled: udpEnabled,
+                            createManager: proc(): NatManager {.nimcall.} = nil,
+                            tcpEnabled = tcpPort != 0): PortMappingControl =
+  result = PortMappingControl(tcpPort: tcpPort, udpPort: udpPort,
+    tcpEnabled: tcpEnabled, udpEnabled: udpEnabled,
     enabled: enabled, report: report, attach: attach, createManager: createManager)
   if enabled: result.enable()
   else: result.disable()
@@ -344,20 +386,26 @@ proc setEnabled*(control: PortMappingControl, enabled: bool) =
   else: control.disable()
 
 proc updateListeners*(control: PortMappingControl, tcpPort, udpPort: uint16,
-                      udpEnabled, enabled: bool) =
+                      udpEnabled, enabled: bool, tcpEnabled = tcpPort != 0) =
   ## Keep grants on unchanged listener ports. When they change, remove the
   ## old session's grants on the live deadline before opening the latest pair.
   if control == nil or control.closed: return
-  if control.tcpPort == tcpPort and control.udpPort == udpPort and control.udpEnabled == udpEnabled:
+  if control.tcpEnabled == tcpEnabled and control.udpEnabled == udpEnabled and
+      (not tcpEnabled or control.tcpPort == tcpPort) and
+      (not udpEnabled or control.udpPort == udpPort):
     control.setEnabled(enabled)
     return
   control.tcpPort = tcpPort
   control.udpPort = udpPort
+  control.tcpEnabled = tcpEnabled
   control.udpEnabled = udpEnabled
   if control.session == nil:
-    # A previous change may still be closing. Its completion reads these
-    # updated ports and the last enabled flag, so no extra job is needed.
-    control.setEnabled(enabled)
+    # An enabled control can be idle until its first listener binds.
+    # A pending close will pick up the latest ports on completion.
+    if enabled and control.enabled:
+      if control.stopping == nil or control.stopping.finished: control.enable()
+    else:
+      control.setEnabled(enabled)
     return
   control.enabled = enabled
   control.disable()

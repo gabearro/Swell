@@ -48,16 +48,24 @@ extension PeerInfo {
     var holepunched: Bool { source == "Holepunch" }
     var relayed: Bool { source == "Relayed" }
 
-    // Keep an address and its statistics in one VoiceOver row. Otherwise
-    // the flags tooltip is repeated for each icon and both rate labels.
+    // A capabilities cell owns the flag description. Speeds have separate
+    // accessible cells, so rate ticks need not redraw the icons.
     var accessibilityTitle: String {
         [address, client, transport, sourceLabel].filter { !$0.isEmpty }.joined(separator: ", ")
     }
 
     var accessibilityStatus: String {
-        var attributes = [formatPercent(progress) + " complete",
-                          "Download " + formatRate(downloadRate),
-                          "Upload " + formatRate(uploadRate)]
+        [formatPercent(progress) + " complete", "Download " + formatRate(downloadRate),
+         "Upload " + formatRate(uploadRate), accessibilityCapabilities].joined(separator: ", ")
+    }
+
+    var accessibilityCapabilities: String {
+        var attributes: [String] = []
+        if flags.contains("D") { attributes.append("Downloading") }
+        if flags.contains("Q") { attributes.append("Waiting for requested blocks") }
+        if flags.contains("W") { attributes.append("Unchoked, no outstanding requests") }
+        if flags.contains("U") { attributes.append("Uploading") }
+        if flags.contains("G") { attributes.append("Upload slot granted, no recent payload") }
         if flags.contains("S") { attributes.append("Seed") }
         if flags.contains("d") { attributes.append("Download choked") }
         if flags.contains("u") { attributes.append("Upload choked") }
@@ -65,6 +73,7 @@ extension PeerInfo {
         if holepunched { attributes.append("Connected through a hole punch") }
         else if relayed { attributes.append("Introduced a direct uTP connection") }
         if flags.contains("H") { attributes.append("Hole punching supported") }
+        if flags.contains("T") { attributes.append("uTP supported") }
         if flags.contains("P") { attributes.append("Peer exchange supported") }
         if flags.contains("X") { attributes.append("Tracker exchange advertised") }
         attributes.append(flags.contains("E") ? "Encrypted" : "Unencrypted")
@@ -125,13 +134,19 @@ enum PortMappingStatus {
 extension GUIState {
     var holepunchNotice: String {
         if !utpEnabled { return "Enable uTP in BitTorrent settings to use hole punching." }
-        if !pexEnabled { return "Enable PEX to request introductions. Peers can still introduce you to others." }
+        if !pexEnabled && dhtEnabled { return "Ask connected peers to introduce public DHT peers. Enable PEX to prioritize known relays." }
+        if !pexEnabled { return "Enable PEX or DHT to request introductions. Peers can still introduce you to others." }
         return "Use relay peers to connect through NAT. Private torrents are excluded."
     }
 
     // The toggle edits a draft until Save. Cleanup can also be in progress
     // while a saved request to enable mapping again is queued.
     var mappingPreferenceHint: String {
+        if !incomingPeersEnabled && portMappingEnabled {
+            return utpEnabled
+                ? "Only the uTP (UDP) port will be mapped while incoming connections are off."
+                : "No ports will be mapped while incoming connections and uTP are off."
+        }
         switch mappingStatus {
         case .disabled, .cleanupWarning:
             if portMappingEnabled { return "Save to request mappings for the current listening ports." }
@@ -176,12 +191,20 @@ extension GUIState {
         }
     }
 
-    var mappingHelp: String {
-        guard gatewayDetected(natProtocol) else { return mappingLabel + "\n" + mappingNotice }
-        var lines = [mappingLabel + " · " + natProtocol, mappingNotice]
+    var mappingHeading: String {
+        gatewayDetected(natProtocol) ? mappingLabel + " · " + natProtocol : mappingLabel
+    }
+
+    var mappingDetails: String {
+        guard gatewayDetected(natProtocol) else { return mappingStatus == .disabled ? "" : mappingNotice }
+        var lines = [mappingNotice]
         if !natTcpMapping.isEmpty { lines.append("TCP " + natTcpMapping) }
         if !natUdpMapping.isEmpty { lines.append("UDP " + natUdpMapping) }
         return lines.joined(separator: "\n")
+    }
+
+    var mappingHelp: String {
+        [mappingHeading, mappingDetails].filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }
 
@@ -194,6 +217,8 @@ extension Torrent {
     }
 
     var activityLabel: String {
+        if pendingAction == "removing" { return "Removing…" }
+        if pendingAction == "pausing" { return "Pausing…" }
         if state == "queued" { return "Queued · #\(queuePosition + 1)" }
         if showsMetadataStage { return metadataStage }
         if openingFiles { return "Opening files" }
@@ -431,7 +456,11 @@ extension Torrent {
 
     var lsdHelp: String {
         let title = name.isEmpty ? "Local discovery for this torrent" : "Local discovery for “\(name)”"
-        let summary = title + "\n" + lsdStatusLabel
+        return title + "\n" + lsdDetails
+    }
+
+    var lsdDetails: String {
+        let summary = lsdStatusLabel
         guard protocolLsdEnabled && !protocolPrivate else { return summary }
         if !protocolLsdLastError.isEmpty { return summary + "\n" + protocolLsdLastError }
         if awaitingMetadata {
@@ -458,6 +487,18 @@ extension Torrent {
 
     var holepunchActiveLabel: String {
         protocolHolepunchActive == 1 ? "1 active peer" : "\(protocolHolepunchActive) active peers"
+    }
+
+    var dhtRelayLabel: String {
+        let asked = protocolDhtProbes == 1 ? "1 request" : "\(protocolDhtProbes) requests"
+        return "\(asked) · \(protocolDhtDeclines) declined · \(protocolDhtIntroduced) connected"
+    }
+
+    var dhtRelayHelp: String {
+        let replies = protocolDhtConnects == 1 ? "1 CONNECT reply" : "\(protocolDhtConnects) CONNECT replies"
+        return "For DHT peers without a PEX hint, the client asks a relay while connecting directly. " +
+            "The relay may not know the peer. \(replies) matched a request. " +
+            "Connected counts peers that completed the BitTorrent handshake over uTP after an introduction."
     }
 
     var holepunchStatusLabel: String {

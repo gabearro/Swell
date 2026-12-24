@@ -52,8 +52,54 @@ enum RemoteWebTests {
         precondition(submitted)
         try await expect("document.querySelectorAll('#rows li').length === 3", "authenticated rows")
         try await expect("document.documentElement.scrollWidth <= window.innerWidth", "desktop layout")
+        web.frame.size.width = 320
+        try await expect("""
+            window.innerWidth === 320 && document.documentElement.scrollWidth <= 320 &&
+            document.getElementById('refresh').getBoundingClientRect().width >= 44 &&
+            document.getElementById('refresh').getBoundingClientRect().height >= 44
+            """, "compact toolbar tap target")
         web.frame.size.width = 360
         try await expect("window.innerWidth === 360 && document.documentElement.scrollWidth <= 360", "mobile layout")
+        let toolbarFits = await evaluate("""
+            const search = document.getElementById('search').getBoundingClientRect();
+            const state = document.getElementById('state');
+            const box = state.getBoundingClientRect(), style = getComputedStyle(state);
+            const ctx = document.createElement('canvas').getContext('2d');
+            ctx.font = style.fontSize + ' ' + style.fontFamily;
+            const label = Math.max(...Array.from(state.options, o => ctx.measureText(o.textContent).width));
+            const space = state.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            return search.bottom <= box.top && label <= space && search.height >= 44 && box.height >= 44;
+            """)
+        precondition(toolbarFits, "Search and all status labels must fit at phone width")
+        let editor = await evaluate("""
+            document.getElementById('show-add').click();
+            const magnet = document.getElementById('magnet'), paused = document.getElementById('paused');
+            const check = paused.getBoundingClientRect(), label = paused.labels[0].getBoundingClientRect();
+            return document.activeElement === magnet && paused.checked &&
+                Math.abs(check.top + check.height / 2 - label.top - label.height / 2) < 2;
+            """)
+        precondition(editor, "Opening Add must focus the link and align Start paused")
+        let invalid = await evaluate("""
+            document.getElementById('magnet').value = 'invalid';
+            document.getElementById('add').requestSubmit();
+            return true;
+            """)
+        precondition(invalid)
+        try await expect("""
+            document.querySelector('#magnet[aria-invalid=true]') &&
+            document.querySelector('#magnet-error').textContent.length > 0 &&
+            !document.querySelector('#notice').classList.contains('error') &&
+            document.activeElement === document.getElementById('magnet')
+            """, "inline magnet validation")
+        let cancelled = await evaluate("""
+            const magnet = document.getElementById('magnet'), add = document.getElementById('show-add');
+            magnet.dispatchEvent(new Event('input'));
+            if (document.getElementById('magnet-error').textContent) return false;
+            magnet.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            return document.getElementById('add').hidden && !magnet.value &&
+                add.getAttribute('aria-expanded') === 'false' && document.activeElement === add;
+            """)
+        precondition(cancelled, "Escape must dismiss the draft and restore focus")
         let filtered = await evaluate("""
             const search = document.getElementById('search');
             search.value = 'beta';
@@ -73,6 +119,6 @@ enum RemoteWebTests {
                 !localStorage.length && !sessionStorage.length;
             """)
         precondition(cleared)
-        print("PASS: offscreen WebKit unlock, desktop and mobile layouts, search, pause and lock")
+        print("PASS: offscreen WebKit unlock, desktop and mobile layouts, magnet validation, Escape, search, pause and lock")
     }
 }

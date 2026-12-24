@@ -60,6 +60,26 @@ extension TorrentLibraryTests {
         precondition(!DhtSearchHit(row)!.magnet.absoluteString.contains("btih:"))
         row["infoHash"] = String(hash.prefix(37)) + "&x="
         precondition(DhtSearchHit(row) == nil)
+        let progress: [String: Any] = ["enabled": true, "running": true, "nodes": 42,
+            "nodes4": 34, "nodes6": 8, "recentContacts": 186, "sampleReplies": 3,
+            "sampleFailures": 7, "sampled": 32, "pending": 18, "resolving": 2]
+        let data = try JSONSerialization.data(withJSONObject: progress)
+        let status = DhtIndexStatus(try JSONSerialization.jsonObject(with: data) as! [String: Any])
+        precondition(status.title == "Indexing")
+        precondition(status.detail.contains("42 routes") && status.detail.contains("186 contacts in 15 min"))
+        precondition(status.nodes4 == 34 && status.nodes6 == 8)
+        precondition(status.sampling == "3 of 10" && status.queued == 16 && status.resolving == 2)
+        let waiting = DhtIndexStatus(["running": true, "sampleReplies": 0, "sampleFailures": 0])
+        precondition(waiting.title == "Connecting to DHT" && waiting.sampling == "Awaiting samples")
+        let oldBridge = DhtIndexStatus(["running": true, "nodes": 1, "sampled": 1])
+        precondition(oldBridge.detail.contains("1 hash sampled") && oldBridge.sampling == nil)
+        let paused = DhtIndexStatus(["enabled": false, "count": 3])
+        precondition(paused.title == "Index paused")
+        precondition(DhtIndexChange.start.isApplied(to: status) && !DhtIndexChange.pause.isApplied(to: status))
+        precondition(!DhtIndexChange.start.isApplied(to: paused) && DhtIndexChange.pause.isApplied(to: paused))
+        precondition(!DhtIndexChange.clear.isApplied(to: paused) && DhtIndexChange.clear.isApplied(to: DhtIndexStatus()))
+        precondition(DhtIndexChange.clear.rawValue == "index-clear" && DhtIndexChange.clear.retryTitle.hasSuffix("…"))
+        print("PASS: DHT routes, contacts, sampling replies and metadata queue have independent counters")
         print("PASS: verified DHT titles, file sizes and exact magnet topics")
     }
 
@@ -290,7 +310,7 @@ extension TorrentLibraryTests {
         let service = TorrentSources(defaults: nil, cache: cache)
         precondition(service.sources.isEmpty)
         service.save(source)
-        precondition(service.sources.count == 1 && service.checking.isEmpty)
+        precondition(service.sources.count == 1 && service.checking.isEmpty && !service.canCheckNow(source))
         let link = root.appendingPathComponent("alias", isDirectory: true)
         try fm.createSymbolicLink(at: link, withDestinationURL: folder)
         let aliased = TorrentSource(kind: .folder, location: link.path, exclude: "preview")
@@ -314,6 +334,22 @@ extension TorrentLibraryTests {
         precondition(service.sources.count == 1 && service.sources[0].title == "Updated")
         service.remove(source.id)
         precondition(service.sources.isEmpty)
+
+        // A paused engine must not offer a manual scan. Only use a local
+        // fixture and remove the watcher before yielding the main actor.
+        let store = GUIStore()
+        store.state.sourceCacheKeys = ""
+        store.state.pollActive = false
+        service.start(store: store)
+        service.save(source)
+        precondition(!service.canCheckNow(source))
+        store.state.pollActive = true
+        precondition(service.canCheckNow(source))
+        var off = source
+        off.enabled = false
+        service.save(off)
+        precondition(!service.canCheckNow(off))
+        service.remove(off.id)
 
         // Restoring two older representations of the same location must
         // preserve the second configuration without checking it twice.

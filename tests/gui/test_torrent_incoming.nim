@@ -1,10 +1,12 @@
 ## Real TCP and uTP handshakes on loopback. No trackers, storage or discovery.
 import std/[atomics, deques, importutils, nativesockets, strutils, tables]
+from std/times import epochTime
 import cps/[runtime, transform, eventloop]
+import cps/concurrency/sync
 import cps/mt/mtruntime
 import cps/private/concurrent_table
 import cps/io/[streams, tcp, udp, timeouts]
-import cps/bittorrent/[client, metainfo, mse, peer_protocol, utp_stream]
+import cps/bittorrent/[client, holepunch, metainfo, mse, peer, peer_protocol, utp_stream]
 import ../../examples/gui/torrent/incoming_peers
 import ./v2_fixture
 
@@ -117,6 +119,233 @@ else:
                     clients: ptr Table[int, TorrentClient]): CpsVoidFuture =
     completedVoidFuture()
 
+when compiles(lock(default(TorrentClient).mtx)):
+  proc waitingForClient(dispatcher: IncomingPeers): int =
+    privateAccess(IncomingPeers)
+    for pending in dispatcher.pending.values:
+      if pending.grant != nil: inc result
+
+  proc waitForClient(dispatcher: IncomingPeers, expected: int): CpsVoidFuture {.cps.} =
+    while dispatcher.waitingForClient() != expected: await cpsSleep(2)
+
+  proc holdRoute(listener: TcpListener, dispatcher: IncomingPeers,
+                 tc: TorrentClient): CpsFuture[TcpStream] {.cps.} =
+    doAssert tc.mtx.tryLock()
+    let stream = await tcpConnect(Loopback, listener.localPort)
+    await stream.write(tc.handshakeFor()[0 ..< 48])
+    await dispatcher.waitForClient(1)
+    doAssert dispatcher.pendingCount == 1 and tc.halfOpenCount == 0
+    return stream
+
+  proc checkWaitingRoutes(): CpsVoidFuture {.cps.} =
+    let listener = tcpListen(Loopback, 0)
+    let tc = fixture(5, false)
+    var clients = initTable[int, TorrentClient]()
+    clients[1] = tc
+    let dispatcher = startIncomingPeers(listener, nil, addr clients, timeoutMs = 500, maxPending = 1)
+
+    let timedOut = await listener.holdRoute(dispatcher, tc)
+    await expectClosed(timedOut)
+    timedOut.close()
+    doAssert dispatcher.pendingCount == 0 and tc.halfOpenCount == 0
+    tc.mtx.unlock()
+
+    let cancelled = await listener.holdRoute(dispatcher, tc)
+    dispatcher.setAccepting(false)
+    dispatcher.setAccepting(true)
+    await expectClosed(cancelled)
+    cancelled.close()
+    tc.mtx.unlock()
+    doAssert dispatcher.pendingCount == 0 and tc.halfOpenCount == 0
+
+    # A resumed transfer can own the same hash and numeric ID.
+    let replaced = await listener.holdRoute(dispatcher, tc)
+    let replacement = fixture(5, false)
+    clients[1] = replacement
+    tc.mtx.unlock()
+    await expectClosed(replaced)
+    replaced.close()
+    doAssert tc.halfOpenCount == 0 and replacement.halfOpenCount == 0
+    doAssert tc.mtx.tryLock()
+    tc.mtx.unlock()
+
+    let stopped = await listener.holdRoute(dispatcher, replacement)
+    replacement.state = csStopping
+    replacement.mtx.unlock()
+    await expectClosed(stopped)
+    stopped.close()
+    doAssert replacement.halfOpenCount == 0
+    replacement.state = csDownloading
+
+    let retiring = await listener.holdRoute(dispatcher, replacement)
+    dispatcher.close()
+    listener.close()
+    # Joining cannot depend on a busy transfer giving back its lock.
+    await withTimeout(dispatcher.join(), 250)
+    await expectClosed(retiring)
+    retiring.close()
+    doAssert dispatcher.pendingCount == 0 and replacement.halfOpenCount == 0
+    replacement.mtx.unlock()
+    doAssert replacement.mtx.tryLock()
+    replacement.mtx.unlock()
+    echo "PASS: routing slots and mutex grants retire on timeout, disable, replacement, stop and shutdown"
+
+when declared(waitForClient) and declared(alternateInfoHash) and
+    compiles(default(UtpStream).incomingSynAt) and compiles(default(PeerConn).incomingSynAt):
+  proc acceptedSyn(server, remote: UtpManager): float =
+    privateAccess(UtpManager)
+    for stream in server.connections.snapshotValues():
+      if stream.remoteIp == Loopback and stream.remotePort == remote.port:
+        doAssert stream.incomingSynAt > 0
+        return stream.incomingSynAt
+    doAssert false, "missing accepted uTP stream"
+
+  proc checkArrival(tc: TorrentClient, remote: UtpManager, syn: float,
+                    hash: array[20, byte], encrypted: bool) =
+    privateAccess(TorrentClient)
+    doAssert tc.peers.len == 1
+    for p in tc.peers.values:
+      doAssert p.inbound and p.transport == ptUtp and p.mseEncrypted == encrypted
+      doAssert p.ip == Loopback and p.port == remote.port.uint16
+      doAssert p.incomingSynAt == syn and p.connectedAt - syn > 2.0
+      doAssert p.requestedSwarm == hash
+      when compiles(p.pendingIntroductions):
+        if tc.isPrivate:
+          doAssert p.source == srcIncoming and p.pendingIntroductions.len == 0
+        else:
+          doAssert p.source == srcHolepunch and p.pendingIntroductions.len == 1
+          doAssert p.pendingIntroductions[0].swarm == hash
+
+  proc checkDelayedRouting(privateHybrid: bool): CpsVoidFuture {.cps.} =
+    let listener = tcpListen(Loopback, 0)
+    let server = localManager()
+    let a = localManager()
+    let b = localManager()
+    let first = fixture(6, true)
+    let second = newTorrentClient(v2Fixture(true, privateHybrid),
+      ClientConfig(maxPeers: 4, enableUtp: true, enableHolepunch: true))
+    doAssert second.isPrivate == privateHybrid
+    second.state = csDownloading
+    let alternate = second.metainfo.info.alternateInfoHash
+    doAssert alternate != second.metainfo.info.infoHash
+    var clients = initTable[int, TorrentClient]()
+    clients[1] = first
+    clients[2] = second
+    let dispatcher = startIncomingPeers(listener, server, addr clients, timeoutMs = 6000, maxPending = 2)
+
+    let plain = await utpConnect(a, Loopback, server.port)
+    let encrypted = await utpConnect(b, Loopback, server.port)
+    await dispatcher.waitPending(2)
+    let plainSyn = server.acceptedSyn(a)
+    let encryptedSyn = server.acceptedSyn(b)
+    when compiles(server.sharedListener):
+      doAssert server.sharedListener
+      first.config.enableHolepunch = true
+      # Inject the same evidence for the private control. Admission must
+      # still enforce the torrent's policy when handing off that stream.
+      let relay: RelayRef = ("[::1]:65001", 42'u32)
+      first.hp.rememberConnect(Loopback & ":" & $a.port, relay, first.metainfo.info.infoHash, plainSyn)
+      second.hp.rememberConnect(Loopback & ":" & $b.port, relay, alternate, encryptedSyn)
+    # Both SYNs predate the routing prefix and the client mutex wait.
+    # A wrapped stream's handoff time must never replace that evidence.
+    await cpsSleep(2100)
+    doAssert first.mtx.tryLock() and second.mtx.tryLock()
+    await plain.write(first.handshakeFor())
+    let session = await withTimeout(mseInitiate(encrypted, alternate, MseCryptoRc4), 2000)
+    await session.stream.write(encodeHandshake(alternate, default(array[20, byte]),
+                                              supportExtensions = false))
+    await dispatcher.waitForClient(2)
+    doAssert first.halfOpenCount == 0 and second.halfOpenCount == 0
+    let rejected = await tcpConnect(Loopback, listener.localPort)
+    await expectClosed(rejected)
+    rejected.close()
+    doAssert dispatcher.pendingCount == 2
+    first.mtx.unlock()
+    second.mtx.unlock()
+    await checkHandshake(plain, first)
+    let reply = await withTimeout(readExactRaw(session.stream, HandshakeLength), 2000)
+    doAssert decodeHandshake(reply).infoHash == alternate
+    doAssert dispatcher.pendingCount == 0
+    first.checkArrival(a, plainSyn, first.metainfo.info.infoHash, false)
+    second.checkArrival(b, encryptedSyn, alternate, true)
+    dispatcher.close()
+    listener.close()
+    plain.close()
+    session.stream.close()
+    a.close()
+    b.close()
+    server.close()
+    await dispatcher.join()
+    echo "PASS: delayed plain and MSE uTP handoffs preserve SYN time, endpoint, swarm and privacy, private=", privateHybrid
+
+when declared(allowIntroducedPeer) and declared(introductionWindow):
+  proc permit(server, remote: UtpManager, tc: TorrentClient) =
+    let key = Loopback & ":" & $remote.port
+    let swarm = tc.metainfo.info.infoHash
+    let relay: RelayRef = ("127.0.0.1:61000", 3'u32)
+    tc.hp.rememberConnect(key, relay, swarm, epochTime())
+    let window = tc.hp.introductionWindow(key, swarm)
+    doAssert window.until > window.since
+    server.allowIntroducedPeer(Loopback, remote.port.uint16, swarm, window.since, window.until)
+
+  proc checkRestrictedRouting(): CpsVoidFuture {.cps.} =
+    let server = localManager()
+    let early = localManager()
+    let encrypted = localManager()
+    let wrong = localManager()
+    let first = fixture(7, true)
+    let second = fixture(8, true)
+    var clients = initTable[int, TorrentClient]()
+    for tc in [first, second]:
+      tc.config.enableHolepunch = true
+      tc.config.disableIncomingPeers = true
+      tc.config.sharedUtpMgr = server
+      tc.utpMgr = server
+      clients[clients.len] = tc
+    let dispatcher = startIncomingPeers(nil, server, addr clients, timeoutMs = 3000, enabled = false)
+    let dialing = early.utpConnect(Loopback, server.port)
+    await cpsSleep(50)
+    doAssert not dialing.finished and dispatcher.pendingCount == 0 and server.connectionCount == 0
+    server.permit(early, first)
+    let plain = await dialing
+    await plain.write(first.handshakeFor())
+    await checkHandshake(plain, first)
+    # This CONNECT arrived before Save. The new restricted listener must
+    # respect the original grant without granting unrelated addresses.
+    dispatcher.setAccepting(true)
+    first.config.disableIncomingPeers = false
+    first.hp.rememberConnect(Loopback & ":" & $encrypted.port, ("127.0.0.1:61000", 3'u32),
+                             first.metainfo.info.infoHash, epochTime())
+    dispatcher.setAccepting(false)
+    first.updateSharedPeerListener(nil)
+    let mse = await encrypted.utpConnect(Loopback, server.port)
+    await encryptedHandshake(mse, first)
+    # One socket and IP serve both torrents. Neither is permission to
+    # exchange data on the wrong swarm or use a different source port.
+    server.permit(wrong, first)
+    let denied = await wrong.utpConnect(Loopback, server.port)
+    await denied.write(second.handshakeFor())
+    await expectClosed(denied)
+    doAssert second.halfOpenCount == 0 and dispatcher.pendingCount == 0
+    # Outbound uTP uses the same manager while incoming is off.
+    let outbound = server.utpConnect(Loopback, wrong.port)
+    let accepted = await wrong.utpAccept()
+    let connected = await outbound
+    await connected.write("ok")
+    let data = await readExactRaw(accepted, 2)
+    doAssert data == "ok"
+    dispatcher.close()
+    plain.close()
+    denied.close()
+    connected.close()
+    accepted.close()
+    early.close()
+    encrypted.close()
+    wrong.close()
+    server.close()
+    await dispatcher.join()
+    echo "PASS: restricted uTP permits only introduced swarms, with plain, MSE and outbound peers"
+
 proc exercise(): CpsVoidFuture {.cps.} =
   let listener = tcpListen(Loopback, 0)
   let server = localManager()
@@ -195,12 +424,26 @@ proc exercise(): CpsVoidFuture {.cps.} =
   listener.close()
   remote.close()
   server.close()
+  await dispatcher.join()
 
 let loop = initMtRuntime(numWorkers = 1, numBlockingThreads = 0)
 try:
   let checked = withTimeout(exercise(), 10_000)
   runCps(checked)
   checked.read()
+  when declared(checkRestrictedRouting):
+    let restricted = withTimeout(checkRestrictedRouting(), 8000)
+    runCps(restricted)
+    restricted.read()
+  when declared(checkWaitingRoutes):
+    let waiting = withTimeout(checkWaitingRoutes(), 5000)
+    runCps(waiting)
+    waiting.read()
+  when declared(checkDelayedRouting):
+    for privateHybrid in [false, true]:
+      let delayed = withTimeout(checkDelayedRouting(privateHybrid), 10000)
+      runCps(delayed)
+      delayed.read()
 finally:
   shutdownMtRuntime(loop)
 echo "PASS: shared TCP/uTP deadlines, capacity, routing and shutdown"

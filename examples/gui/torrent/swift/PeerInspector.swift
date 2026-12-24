@@ -19,6 +19,17 @@ struct PeerActivity {
             generation = data["generation"] as? Int ?? 0
         }
 
+        // A peer's history also includes connections it helped introduce.
+        // Suppress only the endpoint already named in the inspector header.
+        func endpoints(relativeTo address: String?) -> [String] {
+            var labels: [String] = []
+            if !endpoint.isEmpty && endpoint != address {
+                labels.append(address == nil ? endpoint : "Target · \(endpoint)")
+            }
+            if !via.isEmpty && via != address { labels.append("Introducer · \(via)") }
+            return labels
+        }
+
         private static func reason(_ text: String, endpoint: String) -> String {
             // Older engines embedded the address and low-level parser errors
             // in the reason. The history row already shows the address.
@@ -35,6 +46,15 @@ struct PeerActivity {
             if message == "Read failed: Connection reset by peer" {
                 return "Connection reset by peer"
             }
+            if message == "Relay declined — NotConnected" {
+                return "Relay had no connection to the target"
+            }
+            if message == "Relay declined — NoSupport" {
+                return "Relay reported that the target lacks hole punching"
+            }
+            if message == "Relay declined — NoSuchPeer" {
+                return "Relay did not recognize the target"
+            }
             return message
         }
     }
@@ -43,6 +63,7 @@ struct PeerActivity {
     let limit, nodes4, nodes6, seeds, peers, responses: Int
     let dhtAttempts, dhtHandshakes: Int
     let dhtErrorSummary: String?
+    let uploadSummary: String?
     let ready: Bool
 
     private static func count(_ value: Int, _ noun: String, plural: String? = nil) -> String {
@@ -72,6 +93,12 @@ struct PeerActivity {
     init(_ data: [String: Any]) {
         events = (data["history"] as? [[String: Any]] ?? []).compactMap(Event.init)
         limit = data["limit"] as? Int ?? 0
+        if let slots = data["uploadSlots"] as? Int, let granted = data["uploadGrants"] as? Int {
+            let mode = data["automaticSlots"] as? Bool == true ? "Automatic" : "Fixed"
+            uploadSummary = "Upload slots · \(granted) of \(slots) granted · \(mode)"
+        } else {
+            uploadSummary = nil
+        }
         let dht = data["dht"] as? [String: Any]
         nodes4 = dht?["nodes4"] as? Int ?? 0
         nodes6 = dht?["nodes6"] as? Int ?? 0
@@ -90,70 +117,101 @@ struct PeerActivity {
 struct PeerHistoryView: View {
     let activity: PeerActivity
     let dhtEnabled: Bool
-    var singlePeer = false
+    var address: String?
+    private var singlePeer: Bool { address != nil }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(activity.limitSummary)
+                Spacer()
+                if dhtEnabled {
+                    Text("DHT nodes · \(activity.nodes4) IPv4 · \(activity.nodes6) IPv6")
+                        .help(activity.ready ? "Routing nodes shared by all torrents" : "Waiting for DHT responses")
+                }
+            }
+            if let uploads = activity.uploadSummary {
+                Text(uploads)
+                    .help("A grant lets a peer request blocks. The peer may not be transferring yet. This limit only affects uploads.")
+            }
+            if dhtEnabled && activity.dhtAttempts > 0 {
+                Text(activity.dialSummary)
+                    .help("Outbound connections to peers found through DHT for this torrent during this run. Retries count again. A switch from uTP to TCP on the same dial counts once.")
+            }
+            if dhtEnabled, let summary = activity.dhtErrorSummary {
+                Text(summary)
+                    .help("Resets, timeouts and refusals before a connection was established, from the latest 64 events. Repeated attempts to one address and port count as one endpoint.")
+            }
+            if dhtEnabled && activity.responses > 0 {
+                Text(activity.swarmSummary).foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout).monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func row(_ event: PeerActivity.Event) -> some View {
+        let endpoints = event.endpoints(relativeTo: address)
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(event.when, format: .dateTime.hour().minute().second())
+                .monospacedDigit().foregroundStyle(.secondary)
+                .frame(width: 86, alignment: .trailing)
+                .help(event.when.formatted(date: .abbreviated, time: .standard))
+            if singlePeer {
+                Image(systemName: event.via.isEmpty ? "network" : "arrow.triangle.branch")
+                    .foregroundStyle(event.via.isEmpty ? Color.secondary : .accentColor)
+                    .frame(width: 14)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(event.detail).font(.body.weight(.medium))
+                if !event.context.isEmpty {
+                    Text(event.context).foregroundStyle(.secondary)
+                }
+                ForEach(endpoints, id: \.self) { value in
+                    Text(value).fontDesign(.monospaced)
+                        .foregroundStyle(value == event.endpoint ? Color.primary : .secondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.callout).padding(.vertical, 7)
+        // Text selection can prevent VoiceOver from combining child labels.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(event.detail))
+        .accessibilityValue(Text([
+            event.when.formatted(date: .abbreviated, time: .standard), event.context,
+            endpoints.joined(separator: ", ")
+        ].filter { !$0.isEmpty }.joined(separator: ", ")))
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !singlePeer {
-                HStack {
-                    Text(activity.limitSummary)
-                    Spacer()
-                    if dhtEnabled {
-                        Text("DHT nodes · \(activity.nodes4) IPv4 · \(activity.nodes6) IPv6")
-                            .help(activity.ready ? "Routing nodes shared by all torrents" : "Waiting for DHT responses")
-                    }
-                }
-                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                if dhtEnabled && activity.dhtAttempts > 0 {
-                    Text(activity.dialSummary)
-                        .font(.callout).monospacedDigit()
-                        .help("Outbound connections to peers found through DHT for this torrent during this run. Retries count again. A switch from uTP to TCP on the same dial counts once.")
-                }
-                if dhtEnabled, let summary = activity.dhtErrorSummary {
-                    Text(summary)
-                        .font(.callout).monospacedDigit()
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help("Resets, timeouts and refusals before a connection was established, from the latest 64 events. Repeated attempts to one address and port count as one endpoint.")
-                }
-                if dhtEnabled && activity.responses > 0 {
-                    Text(activity.swarmSummary)
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                Divider()
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            if !singlePeer { summary }
             if activity.events.isEmpty {
                 ContentUnavailableView("No Recent Events", systemImage: "clock",
                     description: Text("Failed connection attempts, hole punches and disconnects will appear here."))
             } else {
+                HStack(spacing: 12) {
+                    Text("Time").frame(width: 86, alignment: .trailing)
+                    Text("Event").padding(.leading, singlePeer ? 26 : 0)
+                }
+                .font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                Divider()
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(activity.events.indices, id: \.self) { i in
-                            let event = activity.events[i]
-                            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                                Text(event.when, format: .dateTime.hour().minute().second())
-                                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(event.detail).fontWeight(.medium)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    if !event.context.isEmpty {
-                                        Text(event.context).font(.callout).foregroundStyle(.secondary)
-                                    }
-                                    Text(event.endpoint).fontDesign(.monospaced)
-                                    if !event.via.isEmpty {
-                                        Text("Introducer · \(event.via)").foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            Divider()
+                            row(activity.events[i])
+                            if i != activity.events.indices.last { Divider() }
                         }
                     }
                     .padding(.trailing, 6)
                     .textSelection(.enabled)
                 }
-                Text(singlePeer ? "Recent events at this address, including previous connections." :
+                Text(singlePeer ? "Includes earlier connections at this address and introductions made by this peer." :
                         "Up to 64 events this run. A failed handshake affects only that peer connection.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -177,22 +235,34 @@ struct PeerTarget: Identifiable {
         holepunched = remote.holepunched
     }
 
-    @MainActor func copy() {
-        let board = NSPasteboard.general
+    @MainActor @discardableResult
+    func copy(to board: NSPasteboard = .general) -> Bool {
         board.clearContents()
-        board.setString(address, forType: .string)
+        return board.setString(address, forType: .string)
     }
 }
 
 struct PeerInspection {
-    struct Block {
+    struct Block: Identifiable {
+        // Both queues share a LazyVStack. Reusing the same indices for both
+        // sections lets SwiftUI discard upload rows with a matching index.
+        enum ID: Hashable { case download(Int), upload(Int) }
+        let id: ID
         let piece, offset, length: Int
         let age: Double
         let deadline: Date?
 
-        init?(_ data: [String: Any]) {
+        var ageText: String {
+            guard age.isFinite, age > 0 else { return "—" }
+            if age < 0.01 { return "<0.01 s" }
+            if age >= 60 { return PeerInspection.interval(age) }
+            return String(format: "%.2f s", age)
+        }
+
+        init?(_ data: [String: Any], id: ID) {
             guard let index = data["piece"] as? Int, (0...Int(Int32.max)).contains(index),
                   let start = data["offset"] as? Int, start >= 0 else { return nil }
+            self.id = id
             piece = index
             offset = start
             length = data["length"] as? Int ?? 0
@@ -207,8 +277,12 @@ struct PeerInspection {
     let activity: PeerActivity
     init(_ data: [String: Any]) {
         self.data = data
-        requests = (data["requests"] as? [[String: Any]] ?? []).compactMap(Block.init)
-        uploads = (data["uploads"] as? [[String: Any]] ?? []).compactMap(Block.init)
+        requests = (data["requests"] as? [[String: Any]] ?? []).enumerated().compactMap {
+            Block($0.element, id: .download($0.offset))
+        }
+        uploads = (data["uploads"] as? [[String: Any]] ?? []).enumerated().compactMap {
+            Block($0.element, id: .upload($0.offset))
+        }
         activity = PeerActivity(data)
     }
 
@@ -246,6 +320,35 @@ struct PeerInspection {
          ("shareMode", "Share mode")].compactMap { flag($0.0) ? $0.1 : nil }
     }
 
+    // Keep the extension name and the remote ID available verbatim,
+    // including unknown or vendor-specific extensions.
+    static func extensionName(_ value: String) -> String? {
+        switch value.prefix(while: { $0 != " " }) {
+        case "ut_pex": "Peer exchange"
+        case "ut_metadata": "Metadata exchange"
+        case "ut_holepunch": "Hole punching"
+        case "lt_tex": "Tracker exchange"
+        case "lt_donthave": "Piece unavailable"
+        case "upload_only": "Upload only"
+        case "share_mode": "Share mode"
+        case "lt_trackers": "Tracker list"
+        default: nil
+        }
+    }
+
+    var latencyText: String {
+        let delay = seconds("roundTripMs")
+        if !delay.isFinite || delay <= 0 { return "—" }
+        return delay < 0.1 ? "<0.1 ms" : String(format: "%.1f ms", delay)
+    }
+
+    var scoreText: String {
+        guard number("score") >= 0, number("completed") > 0 || number("rejected") > 0 || number("timedOut") > 0
+            else { return "No samples" }
+        let reliability = formatPercent(seconds("reliability"))
+        return "\(number("score")) / 100 · \(reliability) reliable"
+    }
+
     static func interval(_ duration: Double) -> String {
         guard duration.isFinite, duration >= 0, duration < 1e12 else { return "—" }
         let total = Int(duration)
@@ -270,81 +373,120 @@ struct PeerInspector: View {
     @LibraryState private var received = false
     @LibraryState private var confirming = false
     @LibraryState private var copied = false
+    @LibraryState private var retrying = false
+
+    private var canManage: Bool {
+        received && !retrying && reader.error.isEmpty && commands.error.isEmpty && !commands.busy
+    }
 
     private func refresh() {
         guard !commands.busy && !reader.busy else { return }
         reader.request(store, "inspect", id: peer.torrent, data: peer.parameters) { result in
             sample = PeerInspection(result)
             received = true
+            retrying = false
         }
     }
 
     private func manage(_ operation: String) {
+        guard canManage else { return }
         reader.cancel()
         commands.request(store, operation, id: peer.torrent, data: peer.parameters) { _ in dismiss() }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "network").font(.title).foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(sample.text("client").isEmpty ? peer.client : sample.text("client"))
-                            .font(.title2.bold()).lineLimit(1).textSelection(.enabled)
-                        if sample.isHolepunched(peer) {
-                            Text("Holepunch").font(.caption.weight(.semibold))
-                                .foregroundStyle(.tint)
-                                .padding(.horizontal, 7).padding(.vertical, 3)
-                                .background(.tint.opacity(0.13), in: Capsule())
-                                .fixedSize().help("A peer introduced this direct uTP connection.")
-                        }
+    private var heading: some View {
+        let client = sample.text("client").isEmpty ? peer.client : sample.text("client")
+        let name = client.isEmpty || client == "Unknown" ? "Unknown Client" : client
+        let punched = sample.isHolepunched(peer)
+        return HStack(spacing: 12) {
+            Image(systemName: "network")
+                .font(.system(size: 32, weight: .regular))
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 10) {
+                    Text(name).font(.title2.weight(.semibold))
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(name)
+                    if punched {
+                        Label("Holepunch", systemImage: "arrow.triangle.branch")
+                            .font(.callout.weight(.medium)).foregroundStyle(.tint)
+                            .fixedSize().help("A peer introduced this direct uTP connection.")
                     }
-                    Text(peer.address).fontDesign(.monospaced).textSelection(.enabled)
                 }
-                Spacer()
-                Button(copied ? "Copied" : "Copy Address", systemImage: copied ? "checkmark" : "doc.on.doc") {
-                    peer.copy()
-                    copied = true
-                }
+                Text(peer.address)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(copied ? "Copied" : "Copy Address", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                copied = peer.copy()
+            }
+            .fixedSize()
+            .help("Copy the peer’s IP address and port")
+            .task(id: copied) {
+                guard copied else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                copied = false
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 18)
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            heading
             Picker("Peer details", selection: $page) {
                 ForEach(Page.allCases, id: \.self) { page in Text(page.rawValue).tag(page) }
             }
-            .labelsHidden().pickerStyle(.segmented)
+            .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 430)
             Group {
                 if received {
                     switch page {
                     case .connection: details
                     case .requests: outstanding
                     case .capabilities: capabilities
-                    case .history: PeerHistoryView(activity: sample.activity, dhtEnabled: false, singlePeer: true)
+                    case .history: PeerHistoryView(activity: sample.activity, dhtEnabled: false, address: peer.address)
                     }
-                } else if reader.error.isEmpty { ProgressView() }
+                } else if reader.error.isEmpty { ProgressView("Reading connection details…") }
                 else { ContentUnavailableView("Peer Unavailable", systemImage: "network.slash") }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 20)
             if !reader.error.isEmpty || !commands.error.isEmpty {
-                HStack {
-                    Text(commands.error.isEmpty ? reader.error : commands.error).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Retry") { commands.error = ""; refresh() }.controlSize(.small)
-                }.font(.callout)
-            }
-            Divider()
-            HStack {
-                Group {
-                    Button("Disconnect") { manage("disconnect") }
-                        .help("Disconnect this peer and prevent reconnection for one minute")
-                    Button("Ban IP…", role: .destructive) { confirming = true }
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(commands.error.isEmpty ? reader.error : commands.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Reload Details") {
+                        commands.error = ""
+                        retrying = true
+                        refresh()
+                    }
+                    .disabled(commands.busy || reader.busy)
+                    .help("Refresh this connection without repeating a disconnect or ban.")
                 }
-                .disabled(!received || !reader.error.isEmpty || commands.busy)
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                .font(.callout).padding(.horizontal, 20)
+            }
+            VStack(spacing: 0) {
+                Divider()
+                HStack(spacing: 10) {
+                    Group {
+                        Button("Disconnect") { manage("disconnect") }
+                            .help("Disconnect this peer and prevent reconnection for one minute")
+                        Button("Ban IP…", role: .destructive) { confirming = true }
+                    }
+                    .disabled(!canManage)
+                    Spacer()
+                    if commands.busy || retrying && reader.busy { ProgressView().controlSize(.small) }
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+                .padding(.horizontal, 20).padding(.vertical, 14)
             }
         }
-        .padding(20)
-        .frame(width: 548, height: 520)
+        .frame(width: 628, height: 562)
         .task {
             while !Task.isCancelled {
                 if !confirming && reader.error.isEmpty { refresh() }
@@ -360,114 +502,172 @@ struct PeerInspector: View {
         }
     }
 
+    private func statistic(_ key: String, _ value: String, icon: String? = nil,
+                           color: Color = .secondary, help: String = "") -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                if let icon { Image(systemName: icon).foregroundStyle(color) }
+                Text(key).foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            Text(value).font(.title3.weight(.semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help(help.isEmpty ? key : help)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(key))
+        .accessibilityValue(Text(value == "—" ? "Unavailable" : value))
+    }
+
     private func metric(_ key: String, _ value: String, help: String = "") -> some View {
-        LabeledContent {
-            Text(value.isEmpty ? "—" : value).monospacedDigit().multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
-        } label: { Text(key).foregroundStyle(.secondary) }
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(key).foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 0)
+            Text(value.isEmpty ? "—" : value)
+                .monospacedDigit().textSelection(.enabled)
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         .help(help.isEmpty ? key : help)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(key))
         .accessibilityValue(Text(value.isEmpty ? "Unavailable" : value))
     }
 
-    private var latencyText: String {
-        let delay = sample.seconds("roundTripMs")
-        if delay <= 0 { return "—" }
-        return delay < 0.1 ? "<0.1 ms" : String(format: "%.1f ms", delay)
-    }
-
-    private var scoreText: String {
-        let count = sample.number("completed") + sample.number("rejected") + sample.number("timedOut")
-        if count == 0 || sample.number("score") < 0 { return "No samples" }
-        let reliability = formatPercent(sample.seconds("reliability"))
-        return "\(sample.number("score")) / 100 · \(reliability) reliable"
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            GroupBox {
+                VStack(alignment: .leading, spacing: 7) { content() }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6).padding(.vertical, 4)
+            }
+        }
     }
 
     private var details: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 9) {
-                metric("Transport", [sample.text("transport"),
-                    sample.flag("v2") ? "v2" : "v1", sample.text("encryption")].joined(separator: " · "))
-                if sample.isHolepunched(peer) {
-                    metric("Introducer", sample.introduction(peer),
-                           help: "This peer helped establish a direct uTP connection. Data flows directly between the two endpoints.")
-                } else {
-                    metric("Hole punching", sample.introduction(peer),
-                           help: "A hole punch requires a matching relay introduction. H indicates support. Incoming connections can arrive with Auto-NAT off.")
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    statistic("Downloaded", formatBytes(Double(sample.number("downloaded"))),
+                              icon: "arrow.down.circle.fill", color: .accentColor)
+                    statistic("Uploaded", formatBytes(Double(sample.number("uploaded"))),
+                              icon: "arrow.up.circle.fill", color: .green)
+                    statistic(sample.flag("proxied") ? "Proxy round trip" : "Round trip", sample.latencyText,
+                              icon: "waveform.path.ecg", help: "Smoothed transport round trip when a measurement is available.")
+                    statistic("Connected", PeerInspection.interval(sample.seconds("age")), icon: "clock")
                 }
-                let direction = sample.direction(peer)
-                let incoming = peer.address.first == "[" ? "Incoming IPv6" : "Incoming IPv4"
-                metric(sample.isHolepunched(peer) ? "uTP handshake" : "Direction",
-                       direction == "Incoming" ? incoming : direction)
-                if sample.number("introductions") > 0 {
-                    metric("Successful introductions", String(sample.number("introductions")))
+                section("Connection") {
+                    metric("Transport", [sample.text("transport"), sample.flag("v2") ? "v2" : "v1",
+                                         sample.text("encryption")].filter { !$0.isEmpty }.joined(separator: " · "))
+                    let direction = sample.direction(peer)
+                    if sample.isHolepunched(peer) {
+                        metric("uTP handshake", direction)
+                        metric("Introducer", sample.introduction(peer),
+                               help: "This peer helped establish a direct uTP connection. Data flows directly between the two endpoints.")
+                    } else {
+                        let incoming = peer.address.first == "[" ? "Incoming IPv6" : "Incoming IPv4"
+                        metric("Direction", direction == "Incoming" ? incoming : direction)
+                        metric("Hole punching", sample.introduction(peer),
+                               help: "A hole punch requires a matching introduction. An incoming connection can arrive with Auto-NAT off.")
+                    }
+                    if sample.number("introductions") > 0 {
+                        metric("Successful introductions", String(sample.number("introductions")))
+                    }
+                    if sample.number("remotePort") > 0 {
+                        metric("Advertised port", String(sample.number("remotePort")))
+                    }
+                    if !sample.location.isEmpty { metric("Local address lookup", sample.location) }
                 }
-                if !sample.location.isEmpty { metric("Local address lookup", sample.location) }
-                if sample.number("remotePort") > 0 { metric("Advertised port", String(sample.number("remotePort"))) }
-                metric("Connection age", PeerInspection.interval(sample.seconds("age")))
-                metric("Peer idle time", PeerInspection.interval(sample.seconds("idle")),
-                       help: "Excludes time waiting on local bandwidth or processing capacity.")
-                Divider()
-                metric("Downloaded", formatBytes(Double(sample.number("downloaded"))))
-                metric("Uploaded", formatBytes(Double(sample.number("uploaded"))))
-                metric(sample.flag("proxied") ? "Round trip to proxy" : "Round trip", latencyText,
-                       help: "Smoothed transport round trip when a measurement is available.")
-                let response = sample.number("responseMs")
-                metric("Block response", response > 0 ? "\(response) ms" : "—",
-                       help: "Smoothed request to block time, including the peer’s queue.")
-                metric("Delivery score", scoreText,
-                       help: "A scheduling estimate based on useful transfer rate, response time and reliability.")
-                if sample.number("bytesPerSecond") > 0 {
-                    metric("Recent delivery rate", formatRate(Double(sample.number("bytesPerSecond"))),
-                           help: "Rate during the most recent burst of useful downloads.")
+                section("Performance") {
+                    let response = sample.number("responseMs")
+                    metric("Block response", response > 0 ? "\(response) ms" : "—",
+                           help: "Smoothed request to block time, including the peer’s queue.")
+                    metric("Delivery score", sample.scoreText,
+                           help: "A scheduling estimate based on useful transfer rate, response time and reliability.")
+                    if sample.number("bytesPerSecond") > 0 {
+                        metric("Recent delivery rate", formatRate(Double(sample.number("bytesPerSecond"))),
+                               help: "Rate during the most recent burst of useful downloads.")
+                    }
+                    metric("Peer idle time", PeerInspection.interval(sample.seconds("idle")),
+                           help: "Excludes time waiting on local bandwidth or processing capacity.")
                 }
             }
-            .padding(.trailing, 8).padding(.vertical, 4)
+            .padding(.trailing, 6)
         }
     }
 
-    @ViewBuilder private func queue(_ title: String, blocks: [PeerInspection.Block]) -> some View {
+
+    @ViewBuilder private func queue(_ title: String, blocks: [PeerInspection.Block], uploads: Bool) -> some View {
         if !blocks.isEmpty {
-            Text(title).font(.headline)
-            ForEach(blocks.indices, id: \.self) { i in
-                let block = blocks[i]
-                HStack {
-                    Text("Piece \(block.piece + 1)").frame(width: 114, alignment: .leading)
-                    Text("Offset \(block.offset)")
-                    Spacer()
-                    if block.length > 0 { Text(formatBytes(Double(block.length))) }
-                    else if let deadline = block.deadline {
-                        Text("Due \(deadline, format: .dateTime.hour().minute().second())")
-                            .foregroundStyle(.secondary)
-                    } else if block.age > 0 {
-                        Text(String(format: "%.2f s", block.age)).foregroundStyle(.secondary)
+            Section {
+                ForEach(blocks) { block in
+                    HStack(spacing: 8) {
+                        Text("Piece \(block.piece + 1)").frame(maxWidth: .infinity, alignment: .leading)
+                        Text(block.offset, format: .number).frame(width: 132, alignment: .trailing)
+                            .accessibilityLabel("Offset \(block.offset) bytes")
+                        if uploads {
+                            Text(formatBytes(Double(block.length))).frame(width: 150, alignment: .trailing)
+                        } else {
+                            Text(block.ageText).frame(width: 80, alignment: .trailing)
+                            Group {
+                                if let deadline = block.deadline {
+                                    Text(deadline, format: .dateTime.hour().minute().second())
+                                } else { Text("—").foregroundStyle(.secondary) }
+                            }.frame(width: 112, alignment: .trailing)
+                        }
+                    }
+                    .monospacedDigit().textSelection(.enabled).padding(.vertical, 4)
+                }
+            } header: {
+                HStack(spacing: 8) {
+                    Label("\(title) (\(blocks.count))", systemImage: uploads ? "arrow.up" : "arrow.down")
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Offset (bytes)").frame(width: 132, alignment: .trailing)
+                    if uploads {
+                        Text("Size").frame(width: 150, alignment: .trailing)
+                    } else {
+                        Text("Age").frame(width: 80, alignment: .trailing)
+                        Text("Deadline").frame(width: 112, alignment: .trailing)
                     }
                 }
-                .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                Divider()
+                .font(.callout.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.vertical, 6)
+                .background(.regularMaterial)
             }
         }
     }
 
     private var outstanding: some View {
-        VStack(spacing: 8) {
-            metric("In flight / target", "\(sample.number("pending")) / \(sample.number("target"))")
-            let limit = sample.number("queueLimit")
-            metric("Peer request limit", limit > 0 ? String(limit) : "Not advertised")
-            metric("Received / rejected / timed out",
-                   "\(sample.number("completed")) / \(sample.number("rejected")) / \(sample.number("timedOut"))")
-            metric("Download / upload", (sample.flag("choked") ? "Choked" : "Open") + " / " +
-                    (sample.flag("choking") ? "Choked" : "Open"))
-            Divider()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                statistic("In flight / target", "\(sample.number("pending")) / \(sample.number("target"))")
+                statistic("Received", sample.number("completed").formatted())
+                statistic("Rejected", sample.number("rejected").formatted())
+                statistic("Timed out", sample.number("timedOut").formatted())
+            }
+            HStack(spacing: 12) {
+                let limit = sample.number("queueLimit")
+                Text("Peer limit \u{2002}\(limit > 0 ? String(limit) : "Not advertised")")
+                Spacer(minLength: 0)
+                Text(sample.flag("choked") ? "Download choked" : "Download open")
+                Divider().frame(height: 12)
+                Text(sample.flag("choking") ? "Upload choked" : "Upload open")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            .help("Choked means that block requests in this direction are temporarily suspended.")
             if sample.requests.isEmpty && sample.uploads.isEmpty {
                 ContentUnavailableView("No Outstanding Blocks", systemImage: "square.stack.3d.up")
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 7) {
-                        queue("Downloading", blocks: sample.requests)
-                        queue("Queued for upload", blocks: sample.uploads)
-                    }.padding(.trailing, 8)
+                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                        queue("Downloading", blocks: sample.requests, uploads: false)
+                        queue("Queued for upload", blocks: sample.uploads, uploads: true)
+                    }
+                    .padding(.trailing, 10)
                 }
             }
         }
@@ -475,36 +675,51 @@ struct PeerInspector: View {
 
     private var capabilities: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 11) {
-                metric("Advertised client", sample.flag("advertised") ? sample.text("client") : "Not reported")
-                metric("Peer ID family", sample.text("idClient"))
-                if !sample.text("idVersion").isEmpty {
-                    metric("Peer ID version code", sample.text("idVersion"),
-                           help: "Clients encode versions differently. This is the original code.")
+            VStack(alignment: .leading, spacing: 14) {
+                section("Peer identity") {
+                    metric("Advertised client", sample.flag("advertised") ? sample.text("client") : "Not reported")
+                    metric("Peer ID family", sample.text("idClient"))
+                    if !sample.text("idVersion").isEmpty {
+                        metric("Peer ID version code", sample.text("idVersion"),
+                               help: "Clients encode versions differently. This is the original code.")
+                    }
                 }
-                Divider()
-                capabilityList("Protocol features", sample.extensions, empty: "No capabilities reported.")
-                capabilityList("Shared extensions", sample.list("negotiated"), empty: "None negotiated.")
-                if !sample.list("supported").isEmpty {
-                    capabilityList("Other advertised extensions", sample.list("supported"), empty: "")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Protocol features").font(.headline)
+                    Text(sample.extensions.isEmpty ? "No capabilities reported." : sample.extensions.joined(separator: " · "))
+                        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Numbers in parentheses are the extension IDs assigned by this peer.")
-                    .font(.caption).foregroundStyle(.secondary)
+                extensions("Shared extensions", sample.list("negotiated"))
+                let other = sample.list("supported")
+                if !other.isEmpty { extensions("Other advertised extensions", other) }
+                if !other.isEmpty || !sample.list("negotiated").isEmpty {
+                    Text("Numbers in parentheses are the extension IDs assigned by this peer.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
-            .padding(.trailing, 8)
+            .padding(.trailing, 6)
         }
     }
 
-    private func capabilityList(_ title: String, _ values: [String], empty: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.headline)
-            Text(values.isEmpty ? empty : values.joined(separator: " · "))
-                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    private func extensions(_ title: String, _ values: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+            if values.isEmpty { Text("None negotiated.").foregroundStyle(.secondary) }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 7) {
+                ForEach(values.indices, id: \.self) { i in
+                    let name = values[i]
+                    let description = PeerInspection.extensionName(name)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let description { Text(description) }
+                        Text(name).font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(description == nil ? Color.primary : .secondary)
+                            .textSelection(.enabled)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text([description, name].compactMap { $0 }.joined(separator: ", ")))
+                }
+            }
         }
-        // Selectable text uses a native text view. Combining the stack on
-        // macOS can drop that view's value and announce only the heading.
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(title))
-        .accessibilityValue(Text(values.isEmpty ? empty : values.joined(separator: ", ")))
     }
 }

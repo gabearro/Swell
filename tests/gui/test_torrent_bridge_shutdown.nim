@@ -105,6 +105,28 @@ proc testTerminalDuplicate() =
   releaseStoppedClient(71, replacement)
   doAssert gPeerBudget.peerSlots == free
 
+proc testQuitDuringPause() =
+  bridgeResetForTest()
+  let queue = newTransferCommands()
+  let id = 19
+  let client = newTorrentClient(TorrentMetainfo(info: privateInfo(id)), ClientConfig(maxPeers: 4))
+  client.state = csDownloading
+  let owner = newCpsVoidFuture()
+  gClients[id] = client
+  gClientRuns[id] = owner
+  gPeerBudget.registerTransfer(client)
+  queue.scheduleStop(id, false, "")
+  let paused = queue.stops[id]
+  doAssert id notin gClients and queue.stoppingClients[id] == client
+  queue.expediteStops()
+  doAssert queue.stoppingClients.len == 0 and not paused.finished and not owner.finished
+  doAssert gEventQueue.drainAll().len == 0
+  client.state = csStopped
+  owner.complete()
+  finish(paused)
+  let events = gEventQueue.drainAll()
+  doAssert events.len == 1 and events[0].kind == uiTorrentPaused and events[0].torrentId == id
+
 proc testFinalTransfers(home, path: string) =
   bridgeResetForTest()
   gDownloadDir = home
@@ -135,7 +157,13 @@ proc testFinalTransfers(home, path: string) =
     let tc = newTorrentClient(TorrentMetainfo(info: info), config)
     tc.state = if id == 2: csSeeding else: csDownloading
     when compiles(tc.initialCheckComplete): tc.initialCheckComplete = true
-    tc.pieceMgr.downloaded = 4
+    # Startup found a complete file. Quit before the first progress poll
+    # publishes its verified count, just as a restored seed can do.
+    when declared(restoreVerifiedPiece):
+      tc.pieceMgr.restoreVerifiedPiece(0)
+    else:
+      tc.pieceMgr.verifiedCount = 1
+      tc.pieceMgr.downloaded = 4
     tc.pieceMgr.uploaded = 11
     gClients[id] = tc
     gClientRuns[id] = completedVoidFuture()
@@ -145,6 +173,10 @@ proc testFinalTransfers(home, path: string) =
   gTorrents[0].infoHash = ""
   let join = newCpsVoidFuture()
   gClientRuns[1] = join
+  # A separate network job must stay joined without withholding the
+  # counters of a client that has already finished its own disk I/O.
+  let background = newCpsVoidFuture()
+  trackNetwork(background)
   action(tagAppShutdown)
   let initial = gNextRevision
   doAssert gSavedRevision.load(moAcquire) < initial
@@ -176,10 +208,14 @@ proc testFinalTransfers(home, path: string) =
   saveFinalPauses()
   let interim = gNextRevision
   doAssert interim > initial and gSavedRevision.load(moAcquire) < interim
-  doAssert gTorrents[0].uploaded == 87 and gTorrents[1].uploaded == 82
+  doAssert gTorrents[0].uploaded == 87 and gTorrents[0].clientActive
+  doAssert gTorrents[1].uploaded == 85 and not gTorrents[1].clientActive
   doAssert gTorrents[4].uploaded == 80 and gTorrents[5].uploaded == 80
   doAssert gTorrents[2].paused and not gTorrents[3].paused and gTorrents[3].status == tsQueued
   doAssert flushSessionSave() == "" and gSavedRevision.load(moAcquire) == interim
+  let partial = parseFile(path)["torrents"]
+  doAssert partial[0]["uploaded"].getFloat == 87
+  doAssert partial[1]["uploaded"].getFloat == 85 and partial[1]["verifiedPieces"].getInt == 1
 
   # The final sample must follow the owner join, without rebasing a second
   # time on counters the first drain already reflected.
@@ -188,13 +224,23 @@ proc testFinalTransfers(home, path: string) =
   active.pieceMgr.uploaded = 13
   active.state = csStopped
   join.complete()
+  finish(cpsYield())
+  doAssert not closing.finished and not background.finished
+  checkpointShutdown()
+  doAssert parseFile(path)["torrents"][0]["uploaded"].getFloat == 93
+  let savedBeforeJoin = gSavedRevision.load(moAcquire)
+  background.complete()
   finish(closing)
   doAssert bridgeWaitShutdown(0) == 0
   let committed = gSavedRevision.load(moAcquire)
-  doAssert committed > interim and committed == gNextRevision
+  doAssert committed > interim and committed == savedBeforeJoin and committed == gNextRevision
   let saved = parseFile(path)["torrents"]
   doAssert saved.len == 6 and not saved[0]["paused"].getBool
   doAssert saved[0]["uploaded"].getFloat == 93 and saved[0]["infoHash"].getStr == identity
+  for i in 0 .. 1:
+    doAssert saved[i]["pieceCount"].getInt == 1 and saved[i]["verifiedPieces"].getInt == 1
+    doAssert saved[i]["progress"].getFloat == 1 and saved[i]["wantedProgress"].getFloat == 1
+    doAssert saved[i]["wantedBytes"].getFloat == 4 and saved[i]["wantedRemaining"].getFloat == 0
   when declared(payloadBytesReceived):
     doAssert saved[0]["downloaded"].getFloat == 115
     doAssert saved[1]["downloaded"].getFloat == 0
@@ -326,6 +372,7 @@ proc testShutdown() =
   doAssert not gEventLoopRunning and waitShutdown(0) == 0
   doAssert parseFile(path) == saved
   testTerminalDuplicate()
+  testQuitDuringPause()
   testFinalTransfers(home, path)
   echo "PASS: terminal magnet ownership and durable final transfer totals"
 

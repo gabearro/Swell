@@ -13,12 +13,15 @@ proc configureIndex(index: DhtIndex, snapshot: ClientConfig) =
       index.unavailable = "DHT is unavailable with a TCP proxy."
     elif not snapshot.enableDht:
       index.unavailable = "Enable DHT in Settings to index public swarms."
+    elif snapshot.maxPeers <= 0:
+      index.unavailable = "Allow at least one peer per torrent in Settings to verify metadata."
     elif index.enabled and not gClosingNetwork and not gRuntime.shutdownRequested.load(moAcquire):
       try:
         var cfg = snapshot
         gWorkerNetwork.applyNetwork(cfg, sessionDir.expandTilde)
         cfg.useSharedDht()
-        index.startIndex(cfg)
+        # All concurrent probes share one background allocation.
+        index.startIndex(cfg, transferBandwidth())
       except CatchableError:
         index.unavailable = "Couldn’t open the DHT. Check your connection settings."
   else:
