@@ -115,7 +115,7 @@ struct SwarmAvailability: Sendable {
         let owner, count: Int
         let encoded: String
         fileprivate let width: Int
-        private static let digits: [Int] = {
+        fileprivate static let digits: [Int] = {
             var result = [Int](repeating: -1, count: 256)
             let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
             for (value, byte) in alphabet.utf8.enumerated() { result[Int(byte)] = value }
@@ -157,6 +157,14 @@ struct SwarmAvailability: Sendable {
 
         func copies(_ piece: Int) -> Int? { withBytes { copies(piece, in: $0) } }
 
+        // A bounded scan can supply the first frame directly. Wider counts
+        // may need a sparse histogram and sorting, so keep that limit lower.
+        var needsWorker: Bool { count > (width <= 2 ? 32_768 : 512) }
+
+        func matchesLayout(of other: Source) -> Bool {
+            owner == other.owner && count == other.count
+        }
+
         // Older one-digit snapshots saturated at 63. Wide counts are exact.
         func saturated(_ count: Int) -> Bool { width == 1 && count == 63 }
 
@@ -193,8 +201,18 @@ struct SwarmAvailability: Sendable {
         var small = [Int](repeating: 0, count: source.width == 1 ? 64 : 4096)
         var high = [Int: Int]()
         let valid = source.withBytes { bytes in
+            if source.width == 1 {
+                let digits = Source.digits
+                for i in bytes.indices {
+                    if i & 0x3fff == 0 && source.needsWorker && Task.isCancelled { return false }
+                    let copies = digits[Int(bytes[i])]
+                    guard copies >= 0 else { return false }
+                    small[copies] += 1
+                }
+                return true
+            }
             for i in 0..<source.count {
-                if i & 0x3fff == 0 && Task.isCancelled { return false }
+                if i & 0x3fff == 0 && source.needsWorker && Task.isCancelled { return false }
                 guard let copies = source.copies(i, in: bytes) else { return false }
                 if copies < small.count { small[copies] += 1 }
                 else { high[copies, default: 0] += 1 }
@@ -232,6 +250,79 @@ struct SwarmAvailability: Sendable {
         }
         self.source = source
         bands = result
+    }
+
+    // A fast-changing swarm can deliver updates faster than a cold histogram
+    // finishes. Complete the active scan and keep only the latest follow-up.
+    // Only a different layout, missing data or dismissal cancels a scan.
+    @MainActor @Observable final class Cache {
+        struct Frame: Sendable {
+            let source: Source
+            let scale: SwarmAvailability?
+
+            init(_ input: Source) {
+                source = input
+                scale = SwarmAvailability(input)
+            }
+        }
+
+        @ObservationIgnored private var small: Frame?
+        @ObservationIgnored private var pending: Source?
+        @ObservationIgnored private var worker: Task<Frame, Never>?
+        private var completed: Frame?
+
+        func frame(for source: Source?) -> Frame? {
+            guard let source else { return nil }
+            if !source.needsWorker {
+                // This memo is presentation-only. Reading it never invalidates
+                // the view or requires a second SwiftUI layout pass.
+                if small?.source != source { small = Frame(source) }
+                return small
+            }
+            guard let completed, completed.source.matchesLayout(of: source) else { return nil }
+            return completed
+        }
+
+        func update(_ source: Source?, visible: Bool) {
+            guard let source, source.needsWorker else {
+                cancel()
+                return
+            }
+            if let previous = pending ?? completed?.source, !previous.matchesLayout(of: source) {
+                cancel()
+            }
+            // Warm one large snapshot when Pieces opens. While another layer
+            // is selected, skip all subsequent availability-only work.
+            guard visible || (worker == nil && completed == nil) else { return }
+            if worker != nil {
+                pending = source
+            } else if completed?.source != source {
+                start(source)
+            }
+        }
+
+        func cancel() {
+            worker?.cancel()
+            worker = nil
+            pending = nil
+            if completed != nil { completed = nil }
+        }
+
+        private func start(_ source: Source) {
+            pending = source
+            let scan = Task.detached(priority: .userInitiated) { Frame(source) }
+            worker = scan
+            Task { [weak self] in
+                let frame = await scan.value
+                guard let self, self.worker == scan, let latest = self.pending else { return }
+                self.worker = nil
+                self.pending = nil
+                // A burst can also return to the last displayed snapshot.
+                guard self.completed?.source != latest else { return }
+                self.completed = frame
+                if frame.source != latest { self.start(latest) }
+            }
+        }
     }
 
     func rarity(_ copies: Int) -> String? {
@@ -1020,7 +1111,7 @@ struct PieceMapView: View, Equatable {
         @MapState private var showingCounts = false
         @MapState private var pointer = Pointer()
         @MapState private var navigation = Navigation()
-        @MapState private var cached: SwarmAvailability?
+        @MapState private var scales = SwarmAvailability.Cache()
         @FocusState private var gridFocused: Bool
 
         private var layer: PieceLayer { navigation.layer }
@@ -1029,14 +1120,11 @@ struct PieceMapView: View, Equatable {
             navigation.pin?.index(on: map.transferID, count: map.pieceCount)
         }
 
-        private var swarm: SwarmAvailability? {
-            // Keep the last complete frame while a newer histogram is running.
-            // A transfer switch or a missing snapshot must hide it immediately.
-            guard layer == .availability, let cached, cached.source.owner == map.transferID,
-                  cached.source.count == map.pieceCount, map.availabilitySource != nil else { return nil }
-            return cached
+        private var frame: SwarmAvailability.Cache.Frame? {
+            layer == .availability ? scales.frame(for: map.availabilitySource) : nil
         }
 
+        private var swarm: SwarmAvailability? { frame?.scale }
         private var unavailable: Bool { layer == .availability && swarm == nil }
 
         private func select(_ piece: Int?, reveal: Bool = false) {
@@ -1227,19 +1315,23 @@ struct PieceMapView: View, Equatable {
 
         var body: some View {
             let recent = recentCheckIndices(map.recentChecks, pieceCount: map.pieceCount)
-            let source = layer == .availability ? map.availabilitySource : nil
+            let source = map.availabilitySource
             VStack(spacing: compact ? 4 : 8) {
                 controls
-                if unavailable {
-                    Text("No peer availability data yet.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    GeometryReader { geo in
-                        if let grid = map.visibleGrid(in: geo.size, pitch: pitch) {
-                            tiles(grid: grid, recent: recent)
-                                .onChange(of: grid.pitch) { _, _ in pointer.show(nil) }
-                        }
+                // Retain the grid, scroll position and keyboard focus while
+                // waiting for an initial availability frame.
+                GeometryReader { geo in
+                    if let grid = map.visibleGrid(in: geo.size, pitch: pitch) {
+                        tiles(grid: grid, recent: recent)
+                            .onChange(of: grid.pitch) { _, _ in pointer.show(nil) }
+                    }
+                }
+                .allowsHitTesting(!unavailable)
+                .accessibilityHidden(unavailable)
+                .overlay {
+                    if unavailable {
+                        Text(source != nil && frame == nil ? "Preparing availability…" : "No peer availability data yet.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                 }
                 Divider()
@@ -1248,27 +1340,17 @@ struct PieceMapView: View, Equatable {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, compact ? 5 : 9)
-            // Only a new availability snapshot warrants a scan. Selection,
-            // zoom and activity changes reuse it and touch visible cells only.
-            .task(id: source) {
-                guard let source else {
-                    if layer == .availability { cached = nil }
-                    return
-                }
-                guard cached?.source != source else { return }
-                let scan = Task.detached(priority: .userInitiated) { SwarmAvailability(source) }
-                let result = await withTaskCancellationHandler {
-                    await scan.value
-                } onCancel: { scan.cancel() }
-                if !Task.isCancelled { cached = result }
+            .onChange(of: source, initial: true) { _, next in
+                scales.update(next, visible: layer == .availability)
             }
+            .onDisappear { scales.cancel() }
             .onChange(of: layer) { _, _ in
+                if layer == .availability { scales.update(source, visible: true) }
                 pointer.show(nil)
                 if selected != nil { navigation.jump += 1 }
             }
             .onChange(of: map.transferID) { _, _ in
                 if gridFocused { gridFocused = false }
-                if let cached, cached.source.owner != map.transferID { self.cached = nil }
                 pointer.show(nil)
                 if navigation.pin != nil { navigation.switchTransfer() }
             }

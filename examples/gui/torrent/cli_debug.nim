@@ -129,6 +129,7 @@ type
     trackerSnapshot: seq[TrackerState]
     protocolUtpPeers: int
     protocolTcpPeers: int
+    protocolWebTorrentPeers: int
     protocolHolepunchAttempts: int
     protocolHolepunchSuccesses: int
 
@@ -942,8 +943,9 @@ proc persistMetadata(client: TorrentClient): CpsFuture[bool] =
     if client.metainfo.info.metaVersion == 2 and
         (layers.len == 0 or not client.metainfo.info.layersComplete):
       return completedFuture(true)  # v1 fallback cannot reconstruct v2 layers
+  let hints = client.metainfo.magnetHints
   spawnBlocking(proc(): bool {.gcsafe.} =
-    cacheMagnetInfo(sessionDir.expandTilde, key, raw, layers))
+    cacheMagnetInfo(sessionDir.expandTilde, key, raw, layers, hints))
 
 type PeerSummarySnapshot = object
   when declared(DhtPeerDials):
@@ -984,17 +986,20 @@ when declared(DhtPeerDials):
       result.add " | recent closures"
       for key, count in counts: result.add " " & key & "=" & $count
 
-proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.cps.} =
+proc drainClientEvents(torrentId: int, client: TorrentClient, unresolved = false): CpsVoidFuture {.cps.} =
   log "[DRAIN] Started draining events for torrent " & $torrentId
-  var awaitingMetadata = client.metadataExchange != nil
+  var awaitingMetadata = unresolved or client.metadataExchange != nil
+  var publishedSource = false
   var lastPeerSummary: string
   # The client may finish before the drain is scheduled. Consume the final
   # error and stopped events even if the state has already changed.
   while true:
     let evt = await client.events.recv()
-    if awaitingMetadata and evt.kind in {cekProgress, cekStopped} and
+    if (awaitingMetadata or (client.exactSourceResolved and not publishedSource)) and
+        evt.kind in {cekStarted, cekProgress, cekStopped} and
         client.metadataExchange == nil and client.pieceMgr != nil and client.rawInfoDict.len > 0:
       awaitingMetadata = false
+      publishedSource = true
       let cached = await persistMetadata(client)
       if not cached: log "[CACHE] Could not store magnet metadata"
     case evt.kind
@@ -1028,8 +1033,9 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
           when declared(HolepunchExchange):
             if gPeerStats: diagnostics.countRoute(p)
           if p.transport == ptUtp: inc sample.protocolUtpPeers
+          elif p.transport == ptWebRtc: inc sample.protocolWebTorrentPeers
           else: inc sample.protocolTcpPeers
-        sample.intParam2 = sample.protocolUtpPeers + sample.protocolTcpPeers
+        sample.intParam2 = sample.protocolUtpPeers + sample.protocolTcpPeers + sample.protocolWebTorrentPeers
       finally:
         unlock(client.mtx)
       when declared(DhtPeerDials):
@@ -1097,9 +1103,9 @@ proc prepareSource(cmd: BridgeCommand): PreparedSource {.gcsafe.} =
   if cmd.expectedHash.len > 0 and cmpIgnoreCase(cmd.expectedHash, key) != 0:
     raise newException(ValueError, "Source no longer matches the saved info hash")
 
-proc watchClient(id: int, tc: TorrentClient, running: CpsVoidFuture): CpsVoidFuture {.cps.} =
+proc watchClient(id: int, tc: TorrentClient, running: CpsVoidFuture, unresolved: bool): CpsVoidFuture {.cps.} =
   # Drain errors and the terminal event before releasing the runtime.
-  let drain = drainClientEvents(id, tc)
+  let drain = drainClientEvents(id, tc, unresolved)
   await waitAll([running])
   if running.hasError:
     gRuntimeFailed.store(true, moRelease)
@@ -1185,6 +1191,7 @@ proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
     tc = newTorrentClient(source.meta[], config)
     if cmd.kind == cmdAddTorrentMagnet:
       when declared(setMagnetPeers): tc.setMagnetPeers(magnet.peerHints)
+      tc.setMagnetSources(magnet)
       log "[CACHE] Verified metadata for " & magnet.cliMagnetKey
       if priorities.len == 0 and magnet.selectedFiles.len > 0:
         priorities = newSeq[string](source.meta.info.files.len)
@@ -1218,10 +1225,11 @@ proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
   if tc.config.maxPeers < requested:
     log "[NETWORK] Runtime peer limit for " & $cmd.intParam & " is " &
       $tc.config.maxPeers & " (requested " & $requested & ")"
+  let unresolved = tc.metadataExchange != nil
   let running = tc.start()
   gClients[cmd.intParam] = tc
   pushEvent(ready)
-  gClientRuns.add(watchClient(cmd.intParam, tc, running))
+  gClientRuns.add(watchClient(cmd.intParam, tc, running, unresolved))
 
 # ============================================================
 # Command processor (event loop thread)
@@ -1364,7 +1372,7 @@ proc runOffline(path: string) =
   let events = gEventQueue.drainAll()
   doAssert events.len == 2 and events[0].kind == uiProgress and events[1].kind == uiStopped
   let sample = events[0]
-  doAssert sample.intParam2 == sample.protocolUtpPeers + sample.protocolTcpPeers
+  doAssert sample.intParam2 == sample.protocolUtpPeers + sample.protocolTcpPeers + sample.protocolWebTorrentPeers
   doAssert sample.intParam2 == 0 and sample.text2 == meta.info.name
   doAssert sample.floatParam == 1024 and sample.floatParam2 == 256
   doAssert sample.trackerSnapshot.len == 1 and sample.trackerSnapshot[0].seeders == 3
@@ -1468,6 +1476,7 @@ proc main() =
     peers: int
     dhtNodes: int
     utpPeers: int
+    webTorrentPeers: int
     tcpPeers: int
     holepunchAttempts: int
     holepunchSuccesses: int
@@ -1515,6 +1524,7 @@ proc main() =
           info.peers = evt.intParam2
           info.dhtNodes = (try: parseInt(evt.text) except: 0)
           info.utpPeers = evt.protocolUtpPeers
+          info.webTorrentPeers = evt.protocolWebTorrentPeers
           info.tcpPeers = evt.protocolTcpPeers
           info.holepunchAttempts = evt.protocolHolepunchAttempts
           info.holepunchSuccesses = evt.protocolHolepunchSuccesses
@@ -1569,7 +1579,7 @@ proc main() =
           log &"[STATUS] [{info.name}] {info.progress * 100:.1f}% " &
             &"DL:{formatRate(info.dlRate)} UL:{formatRate(info.ulRate)} " &
             &"Down:{formatBytes(info.downloaded)} Up:{formatBytes(info.uploaded)} " &
-            &"Peers:{info.peers} (uTP:{info.utpPeers} TCP:{info.tcpPeers}) DHT:{info.dhtNodes}" &
+            &"Peers:{info.peers} (uTP:{info.utpPeers} TCP:{info.tcpPeers} WebRTC:{info.webTorrentPeers}) DHT:{info.dhtNodes}" &
             (if info.holepunchAttempts > 0: &" HP:{info.holepunchSuccesses}/{info.holepunchAttempts}" else: "") &
             info.diskSummary
 

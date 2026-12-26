@@ -60,11 +60,21 @@ extension TorrentLibraryTests {
             state[keyPath: child] = false
             precondition(payload(childID) == Data([0]))
         }
+        // The build capability comes from the bridge and cannot be changed
+        // by a settings draft. The user's WebTorrent preference is separate.
+        precondition(state.webTorrentEnabled && payload(106) == Data([1]))
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 107, valueType: guiBridgeValueTypeBool,
+                                               payload: Data([1])))
+        precondition(state.webTorrentAvailable && payload(107) == nil)
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 106, valueType: guiBridgeValueTypeBool,
+                                               payload: Data([0])))
+        precondition(!state.webTorrentEnabled && state.webTorrentAvailable)
         let switches: [(WritableKeyPath<GUIState, Bool>, UInt16)] = [
             (\.pexEnabled, 21), (\.lsdEnabled, 22), (\.magnetPeersEnabled, 93),
             (\.trackerScrapeEnabled, 25), (\.trackerIpHintsEnabled, 96), (\.trackerUrlDataEnabled, 97),
             (\.superSeedingDefault, 89), (\.shareModeDefault, 90), (\.trackerExchangeDefault, 92),
-            (\.portMappingEnabled, 49), (\.pauseAfterDownload, 53), (\.incomingPeersEnabled, 103)
+            (\.portMappingEnabled, 49), (\.pauseAfterDownload, 53), (\.incomingPeersEnabled, 103),
+            (\.webTorrentEnabled, 106)
         ]
         for (setting, id) in switches {
             for value in [false, true] {

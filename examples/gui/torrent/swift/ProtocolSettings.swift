@@ -35,7 +35,7 @@ enum SettingsPane: Int, CaseIterable {
         case .bandwidth: "Speed limits, download queue and schedules"
         case .network: "Listen port, peer limits, encryption, proxy and disk settings"
         case .nat: "Incoming connections and router port mappings"
-        case .bitTorrent: "Peer discovery, trackers, web seeds, sharing and verification"
+        case .bitTorrent: "Peer discovery, WebTorrent, trackers, web seeds, sharing and verification"
         }
     }
 
@@ -235,7 +235,7 @@ enum TorrentPeerEncryption: String, CaseIterable {
         case .preferEncrypted: "Try encryption first and accept plaintext as a fallback."
         case .preferPlaintext: "Try plaintext first and accept encryption as a fallback."
         case .requireEncrypted: "Reject peers that refuse encryption."
-        case .forceRC4: "Use RC4 stream encryption for all peer traffic."
+        case .forceRC4: "Require RC4 stream encryption. This disables WebTorrent."
         }
     }
 }
@@ -380,7 +380,7 @@ struct TorrentSettings: View {
                 LabeledContent("Maximum peers per torrent") {
                     number("Maximum peers per torrent", value: $store.state.maxPeers, prompt: "50")
                 }
-                Picker("Peer encryption", selection: $store.state.encryptionChoice) {
+                Picker("Peer encryption (MSE)", selection: $store.state.encryptionChoice) {
                     ForEach(TorrentPeerEncryption.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
@@ -390,6 +390,9 @@ struct TorrentSettings: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(store.state.encryptionChoice.detail)
+                    if store.state.webTorrentAvailable && store.state.encryptionChoice != .forceRC4 {
+                        Text("WebRTC connections always use DTLS encryption, independently of MSE.")
+                    }
                     Text("Saving a new listen port reconnects active transfers.")
                 }
             }
@@ -487,6 +490,11 @@ struct ProtocolSettings: View {
             option("Hole punching", bep: 55,
                    store.state.utpEnabled ? store.state.holepunchNotice : "Enable uTP to connect through peer introductions.",
                    $store.state.holepunchEnabled, enabled: store.state.utpEnabled)
+            option("WebTorrent",
+                   store.state.webTorrentAvailable
+                    ? "Public v1 and hybrid torrents with WS or WSS trackers can use WebRTC. Peers, trackers and Google’s STUN service can see your public IP. A proxy, network binding, IP blocklist or Force RC4 disables WebTorrent."
+                    : "This build does not support WebRTC connections.",
+                   $store.state.webTorrentEnabled, enabled: store.state.webTorrentAvailable)
         }
     }
 

@@ -77,6 +77,13 @@ final class ConnectionSession: ObservableObject {
 /// A blank line separates tracker tiers. Preserve the order and escaped
 /// query strings exactly. The engine validates URLs and duplicate entries.
 enum TrackerTiers {
+    static func canonicalScheme(_ url: String) -> String {
+        // The engine expects lowercase schemes. Never reserialize passkeys
+        // or percent escapes in the remainder of an owner's tracker URL.
+        guard let colon = url.firstIndex(of: ":") else { return url }
+        return url[..<colon].lowercased() + url[colon...]
+    }
+
     static func text(_ tiers: [[String]]) -> String {
         tiers.map { $0.joined(separator: "\n") }.joined(separator: "\n\n")
     }
@@ -86,7 +93,7 @@ enum TrackerTiers {
         var tier = [String]()
         for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let item = line.trimmingCharacters(in: .whitespaces)
-            if !item.isEmpty { tier.append(item) }
+            if !item.isEmpty { tier.append(canonicalScheme(item)) }
             else if !tier.isEmpty { tiers.append(tier); tier = [] }
         }
         if !tier.isEmpty { tiers.append(tier) }

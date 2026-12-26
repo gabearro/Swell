@@ -4,6 +4,12 @@ import std/[importutils, tempfiles]
 include ../../examples/gui/torrent/bridge
 include "bridge_actions.nim.inc"
 
+block advertisedIdentity:
+  const manifestVersion = staticRead("../../cps_torrent_app.nimble").splitLines()[0].split('"')[1]
+  doAssert ClientIdentification == "Swell/" & manifestVersion
+  doAssert peerIdToString(generatePeerId()).startsWith("-NC1100-")
+  echo "PASS: Swell identifies itself with the release version and NC peer ID family"
+
 const
   Original = "https://original.invalid/announce"
   Primary = "https://one.invalid/announce"
@@ -105,7 +111,13 @@ proc profiles(root: string) =
   writeFile(geo, "network,country,provider\n198.51.100.0/24,Fixture,Example ISP\n")
   var cfg = ClientConfig(enableLsd: true, enableDht: true, enableUtp: true,
                          enableHolepunch: true, listenPort: 6881)
+  doAssert defaults.allowsWebTorrent and not profile.allowsWebTorrent
+  for restricted in [ConnectionProfile(bindAddress: "127.0.0.1"), ConnectionProfile(bindInterface: "en0"),
+                     ConnectionProfile(proxyKind: 1), ConnectionProfile(error: "invalid route")]:
+    doAssert not restricted.allowsWebTorrent
+  when compiles(cfg.enableWebTorrent): cfg.enableWebTorrent = true
   prepareNetwork(profile).applyNetwork(cfg, root)
+  when compiles(cfg.enableWebTorrent): doAssert not cfg.enableWebTorrent
   doAssert cfg.peerFilter.rangeCount == 2 and cfg.peerFilter.blocks("2001:db8::1")
   doAssert cfg.peerFilter.blocks("192.0.2.7") and not cfg.peerFilter.blocks(Host)
   doAssert cfg.peerLocations.lookup(Host).provider == "Example ISP"
@@ -126,7 +138,9 @@ proc profiles(root: string) =
     let changed = safe.copy()
     changed[key] = if safe[key].kind == JInt: %(safe[key].getInt + 1) else: %"other.invalid"
     doAssert parseConnectionProfile(changed, proxy, fromUI = true).proxyPassword.len == 0
+  when compiles(cfg.enableWebTorrent): cfg.enableWebTorrent = true
   prepareNetwork(proxy).applyNetwork(cfg, root)
+  when compiles(cfg.enableWebTorrent): doAssert not cfg.enableWebTorrent
   doAssert cfg.route.proxyHost == proxy.proxyHost and cfg.route.proxyPassword == secret
   doAssert cfg.listenPort == 0 and not cfg.enableDht and not cfg.enableHolepunch
   doAssert not cfg.enableLsd and not cfg.enableUtp and cfg.peerCacheDir.len == 0
@@ -178,6 +192,26 @@ proc profiles(root: string) =
 proc protocolDefaults() =
   reset()
   let original = settingsJson()
+  # Old sessions have no WebTorrent entry. An explicit opt-out must persist
+  # independently of whether a particular build supports WebRTC.
+  doAssert fldWebTorrentEnabled == 106 and fldWebTorrentAvailable == 107
+  let settings = issue(tagShowSettings)
+  let supported = if webTorrentSupported(): "\1" else: "\0"
+  doAssert settings.stringValue(fldWebTorrentEnabled, bridgeTypeBool) == supported
+  doAssert settings.stringValue(fldWebTorrentAvailable, bridgeTypeBool) == supported
+  issue(tagHideSettings, [input(fldWebTorrentEnabled, not webTorrentSupported())])
+  doAssert gRuntime.protocols.webTorrentEnabled == webTorrentSupported()
+  let legacy = original.copy()
+  legacy.delete("webTorrentEnabled")
+  doAssert legacy.loadProtocols.webTorrentEnabled == webTorrentSupported()
+  doAssert not protocolChanges(legacy, original)
+  let toggled = legacy.copy()
+  toggled["webTorrentEnabled"] = %(not webTorrentSupported())
+  doAssert protocolChanges(legacy, toggled)
+  when compiles(configSnapshot().enableWebTorrent):
+    doAssert configSnapshot().enableWebTorrent == webTorrentSupported()
+    if webTorrentSupported():
+      doAssert configSnapshot().webTorrentIceServers == defaultConfig().webTorrentIceServers
   let id = fixture()
   let row = findTorrentById(id)
   let fields = [
@@ -187,7 +221,8 @@ proc protocolDefaults() =
     input(fldUrlSeedsEnabled, false), input(fldTrackerIpHintsEnabled, false),
     input(fldTrackerUrlDataEnabled, false), input(fldDhtScrapeEnabled, false),
     input(fldDhtItemsEnabled, false), input(fldDhtSampleRepliesEnabled, false),
-    input(fldOptimisticVerificationEnabled, false), input(fldBlockRacingEnabled, false)]
+    input(fldOptimisticVerificationEnabled, false), input(fldBlockRacingEnabled, false),
+    input(fldWebTorrentEnabled, false)]
   issue(tagSetDetailTab, fields)
   doAssert gRuntime.protocols == defaultProtocols()
   issue(tagSaveSettings, [input(fldShareModeDefault, true), input(fldShareTargetDefault, "1")])
@@ -205,10 +240,13 @@ proc protocolDefaults() =
   doAssert cfg.disableTrackerIpHints and cfg.disableTrackerUrlData
   doAssert cfg.dhtFeatures.disableScrape and cfg.dhtFeatures.disableItems and cfg.dhtFeatures.disableSampleReplies
   let saved = parseJson(buildSessionJson())["settings"]
+  doAssert saved["webTorrentEnabled"] == %false
+  when compiles(cfg.enableWebTorrent): doAssert not cfg.enableWebTorrent
   doAssert protocolChanges(original, saved)
   restoreSettings(original)
   doAssert gRuntime.protocols == defaultProtocols()
   restoreSettings(saved)
+  doAssert not gRuntime.protocols.webTorrentEnabled
   doAssert gRuntime.protocols.shareTargetDefault == "7" and not gRuntime.protocols.trackerUrlDataEnabled
   local(id, "set-options", %*{"connectionLimit": 10})
   let inherited = local(id, "options")
@@ -270,6 +308,12 @@ proc pausedSettings() =
   doAssert not row.connections.overrideTrackers and row.announceUrls == @[Original]
   gSelectedTorrentId = id
   gDetailTab = 3
+  when declared(ptWebRtc):
+    let rtcTiers = @[@["wss://web.invalid/Swarm?key=Token%2FSecret"], @["ws://[::1]:8000/announce"]]
+    local(id, "set-trackers", %*{"tiers": rtcTiers})
+    doAssert local(id, "options")["tiers"] == %rtcTiers
+    doAssert loadConnections(row.connections.connectionsJson).tiers == rtcTiers
+    local(id, "set-trackers", %*{"tiers": [["wss://user:key@web.invalid/"]]}, ok = false)
   local(id, "set-trackers", edit)
   doAssert row.announceUrls == @[Primary, Backup] and row.trackerCount == 2
   doAssert gTrackers.len == 2 and gTrackers[0].url == Primary
@@ -442,6 +486,24 @@ proc liveConnections() =
   doAssert not tcpRoute.holepunched and tcpRoute.via == ""
   when compiles(p.relayedConnections):
     doAssert tcpRoute.introductions == 2 and tcpRoute.direction == "Incoming"
+  when declared(ptWebRtc):
+    p.transport = ptWebRtc
+    p.source = srcIncoming
+    doAssert sampleConnection(tc, p).encryption == "DTLS + MSE · RC4"
+    p.mseEncrypted = false
+    let rtc = sampleConnection(tc, p)
+    doAssert rtc.transport == "WebRTC" and rtc.encryption == "DTLS"
+    doAssert not rtc.holepunched and rtc.via.len == 0
+    var rates: PeerRates
+    var metrics: ActivityMetrics
+    var update = UiEvent(kind: uiProgress)
+    update.setPeerRead(readPeerCounters(rates, tc, 1, true, true, metrics, peerSampleTime()), 1)
+    doAssert update.intParam2 == 1 and update.protocol.webTorrentPeers == 1
+    doAssert update.protocol.tcpPeers == 0 and update.protocol.utpPeers == 0
+    doAssert update.peerSnapshot.len == 1 and update.peerSnapshot[0].transport == "WebRTC"
+    doAssert 'E' notin update.peerSnapshot[0].flags and "Incoming TCP" notin update.peerSnapshot[0].flagsTooltip
+    doAssert tc.trackerStatus("wss://web.invalid", "working", false) == "disabled" # IP filter
+    p.mseEncrypted = true
   p.transport = ptUtp
   p.source = srcIncoming
   p.introducedBy = ""
@@ -569,6 +631,45 @@ proc privateMagnet() =
   doAssert not limits[0].policies[0].policy.trackerExchange
   echo "PASS: private magnet metadata disables exchange without blocking limit changes"
 
+proc sourceTrackerUpdates() =
+  reset()
+  let key = repeat("ef", 20)
+  let id = registerTorrent("preview", "", true, @[], magnetUri = "magnet:?xt=urn:btih:" & key,
+                           infoHash = key)
+  let row = findTorrentById(id)
+  row.paused = false
+  row.clientActive = true
+  row.status = tsDownloading
+  const ws = "wss://tracker.invalid/announce"
+  issue(tagSelectTorrent, [input(fldSelectedTorrentId, id), input(fldDetailTab, 3)])
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiMagnetTrackers, torrentId: id,
+    text3: key, trackerTiers: @[@[Original], @[ws]]))
+  let rows = parseJson(issue(tagPoll).stringValue(fldTrackers))
+  doAssert rows.len == 2 and rows[1]["url"].getStr == "wss://tracker.invalid"
+  doAssert rows[1]["source"].getStr == "Magnet"
+  doAssert row.announceUrls == @[Original, ws] and row.trackerCount == 2
+  # A late refresh cannot overwrite user edits, or a different identity.
+  row.connections.overrideTrackers = true
+  row.connections.tiers = @[@[Primary]]
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiMagnetTrackers, torrentId: id,
+    text3: key, trackerTiers: @[@[Original, Backup], @[ws]]))
+  issue(tagPoll)
+  doAssert row.announceUrls == @[Primary] and row.trackerTiers == @[@[Original, Backup], @[ws]]
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiMagnetTrackers, torrentId: id,
+    text3: repeat("cc", 20), trackerTiers: @[@[Backup]]))
+  issue(tagPoll)
+  doAssert row.trackerTiers == @[@[Original, Backup], @[ws]]
+  row.connections.overrideTrackers = false
+  row[].refreshTrackerList()
+  gEncryptionMode = "force_rc4"
+  buildTrackerInfo(row[])
+  doAssert gTrackers[^1].status == "disabled"
+  gEncryptionMode = "prefer_encrypted"
+  row.torrentFormat = "v2"
+  buildTrackerInfo(row[])
+  doAssert gTrackers[^1].status == "disabled"
+  echo "PASS: verified magnet tiers appear immediately, respect edits and reject stale identities"
+
 proc exchangeInspector() =
   reset()
   const secret = "https://alice:pw@tracker.invalid:444/abcdef/announce?key=private-value"
@@ -588,6 +689,12 @@ proc exchangeInspector() =
   doAssert initial[0]["source"].getStr == "Original"
   doAssert row.announceUrls == @[secret]  # editing retains the owner's exact URL
   doAssert trackerOrigin("udp://[2001:db8::1]:6969/announce?private") == "udp://[2001:db8::1]:6969"
+  doAssert trackerOrigin("wss://user:pw@tracker.invalid:444/secret?key=Token") == "wss://tracker.invalid:444"
+  doAssert trackerOrigin("ws://[2001:db8::1]:8080/announce") == "ws://[2001:db8::1]:8080"
+  for url in ["ws://example.invalid", "wss://example.invalid/announce", "WSS://example.invalid"]:
+    doAssert waitingTrackerStatus(url, false, false, true) == "pending"
+    doAssert waitingTrackerStatus(url, false, true, false) == "disabled"
+    doAssert waitingTrackerStatus(url, true, true, true) == "disabled"
   doAssert trackerOrigin("not a URL") == ""
   doAssert exchangeEndpoint("https://example.invalid:4300").len == 0
   when compiles(ClientConfig(disableTrackerUrlData: true)):
@@ -614,6 +721,25 @@ proc exchangeInspector() =
   let tc = newTorrentClient(TorrentMetainfo(info: info, announce: Original),
       ClientConfig(enableTrackerExchange: true))
   tc.state = csDownloading
+  when declared(ptWebRtc):
+    const ws = "wss://web.invalid/announce"
+    var public = info
+    public.infoHashV1[0] = 1
+    let rtc = newTorrentClient(TorrentMetainfo(info: public, announce: ws),
+      ClientConfig(enableWebTorrent: true))
+    rtc.state = csDownloading
+    doAssert snapshotTrackers(rtc, false)[0].status ==
+      (if webTorrentSupported(): "pending" else: "disabled")
+    rtc.trackerRuntime[ws] = TrackerRuntime(status: "working", lastAnnounce: 1.0, seeders: 3)
+    let webRow = snapshotTrackers(rtc, false)[0]
+    doAssert webRow.status == (if webTorrentSupported(): "working" else: "disabled")
+    doAssert webRow.seeders == 3 and webRow.completed == -1
+    doAssert snapshotTrackers(rtc, true)[0].status == "disabled"
+    rtc.config.encryptionMode = emForceRc4
+    doAssert snapshotTrackers(rtc, false)[0].status == "disabled"
+    rtc.config.encryptionMode = emPreferEncrypted
+    rtc.config.enableWebTorrent = false
+    doAssert snapshotTrackers(rtc, false)[0].status == "disabled"
   when compiles(ClientConfig(disableTrackerUrlData: true)):
     const bare = "udp://three.invalid:6969"
     var privateInfo = info
@@ -735,6 +861,7 @@ proc main() =
   peerProgressSnapshots()
   liveConnections()
   privateMagnet()
+  sourceTrackerUpdates()
   exchangeInspector()
 
 main()

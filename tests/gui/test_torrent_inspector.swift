@@ -3,6 +3,44 @@ import Foundation
 import SwiftUI
 
 extension TorrentLibraryTests {
+    static func testWebTorrent() {
+        let ws = "ws://[2001:db8::1]:8080/announce"
+        let wss = "wss://tracker.example/Swarm?key=Token%2FSecret"
+        let text = ws + "\n\n WSS://tracker.example/Swarm?key=Token%2FSecret "
+        precondition(TrackerTiers.parse(text) == [[ws], [wss]])
+        precondition((try? TorrentCreation.trackers(text, isPrivate: false)) == [ws, wss])
+        precondition((try? TorrentCreation.trackers(text, isPrivate: false, format: .hybrid)) == [ws, wss])
+        precondition((try? TorrentCreation.trackers(text, isPrivate: false, format: .v2)) == nil)
+        precondition((try? TorrentCreation.trackers(text, isPrivate: true)) == nil)
+        for bad in ["ws://", "wss://example.test:0", "wss://user:key@example.test", "ws://host/#tag"] {
+            precondition((try? TorrentCreation.trackers(bad, isPrivate: false)) == nil)
+        }
+        precondition(TrackerExchangeReport.origin(ws) == "ws://[2001:db8::1]:8080")
+        precondition(TrackerExchangeReport.origin(wss) == "wss://tracker.example")
+        precondition(TrackerExchangeReport.origin("wss://user:key@example.test/path") == "wss://example.test")
+        precondition(TrackerInfo(url: wss, status: "disabled").webTorrentHint?.contains("Settings") == true)
+        precondition(TrackerInfo(url: wss, status: "working").webTorrentHint?.contains("secure") == true)
+        precondition(TrackerInfo(url: ws, status: "working").webTorrentHint?.contains("unencrypted") == true)
+        precondition(TrackerInfo(url: "https://example.test").webTorrentHint == nil)
+
+        var torrent = Torrent(state: "seeding", protocolWebTorrentEnabled: true,
+                              protocolUtpPeers: 1, protocolTcpPeers: 2, protocolWebTorrentPeers: 3)
+        precondition(torrent.showsProtocolFlags && torrent.enabledProtocolsLabel == "WebTorrent")
+        precondition(torrent.transportLabel == "uTP 1 / TCP 2 / WebRTC 3")
+        torrent.protocolWebTorrentEnabled = false
+        torrent.protocolWebTorrentPeers = 0
+        precondition(!torrent.showsProtocolFlags && torrent.transportLabel == "uTP 1 / TCP 2")
+        var peer = PeerInfo(flags: "S", source: "Incoming", transport: "WebRTC")
+        precondition(peer.isEncrypted && peer.accessibilityCapabilities == "Seed, Encrypted with DTLS")
+        peer.flags = "SE"
+        precondition(peer.encryptionDescription == "Encrypted with DTLS and MSE")
+        let inspection = PeerInspection(["direction": "Incoming", "transport": "WebRTC", "encryption": "DTLS"])
+        let target = PeerTarget(peer, torrent: 7)
+        precondition(!inspection.isHolepunched(target) && inspection.direction(target) == "Incoming")
+        precondition(inspection.introduction(target) == "Available over uTP only")
+        print("PASS: WebTorrent tracker editing, redaction, privacy, transport counts and WebRTC encryption")
+    }
+
     @MainActor static func testTrackerExchangeViewModel() {
         let store = GUIStore(initial: GUIState())
         var torrent = Torrent(id: 7, state: "seeding")
@@ -121,6 +159,7 @@ extension TorrentLibraryTests {
     }
 
     @MainActor static func testPeerInspector() throws {
+        testWebTorrent()
         testPeerHistoryMessages()
         testTrackerExchangeViewModel()
         let tiers = [["https://tracker.example/announce?a=1%2F2", "udp://[2001:db8::1]:80/announce"],
@@ -302,6 +341,17 @@ extension TorrentLibraryTests {
         precondition(target.value?.connection == "two")
         resize(1200, .wide)
         precondition(cell(.client).lines.first?.text == "Beta")
+        // A transport-only refresh must update the visible protocol and the
+        // encryption indicator even though the MSE flag has not changed.
+        peers[1].transport = "WebRTC"
+        coordinator.update(view(), table: table)
+        precondition(cell(.transport).lines.first?.text == "WebRTC")
+        let signals = table.column(withIdentifier: PeerTable.Column.signals.identifier)
+        let rtc = table.view(atColumn: signals, row: 0, makeIfNecessary: true) as! PeerTable.SignalsCell
+        precondition(rtc.accessibilityLabel()?.contains("Encrypted with DTLS") == true)
+        peers[1].transport = "TCP"
+        coordinator.update(view(), table: table)
+        precondition(rtc.accessibilityLabel()?.contains("Unencrypted") == true)
         resize(540, .compact)
         precondition(cell(.down).lines.first?.text == "↓ " + formatRate(16384))
         precondition((cell(.down).accessibilityValue() as? String)?.contains("Upload") == true)

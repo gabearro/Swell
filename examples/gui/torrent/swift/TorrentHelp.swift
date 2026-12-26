@@ -79,6 +79,7 @@ struct TorrentHelp: View {
             case .peers: [
                 ("Inspect a connection", "Double-click a peer to see connection details, requests, capabilities and history. Open Legend for the symbols. An advertised capability shows what a peer supports."),
                 ("Read connection origins", "Incoming IPv4 or IPv6 means this Mac accepted the connection. Holepunch identifies a direct uTP connection established through an introduction. Double-click a peer to see its introduction history."),
+                ("Connect to WebTorrent peers", "Public v1 and hybrid torrents with ws:// or wss:// trackers can connect to WebRTC peers, including browsers. WebRTC uses DTLS encryption. Peers, trackers and Google’s STUN service can see your public IP. Turn it off in Settings → BitTorrent → Peers and transport. A proxy, network binding, IP blocklist or Force RC4 also disables it."),
                 ("Understand a relay refusal", "NotConnected means the introducer had no connection to that peer. The client can still connect directly or use a different introducer. History shows whether the request came from peer exchange or a DHT lookup."),
                 ("Check tracker exchange", "TEX means a peer advertised tracker exchange. Check Trackers for actual messages, accepted URLs and successful announces. History explains rejected suggestions."),
                 ("Troubleshoot a quiet transfer", "Check the queue, selected files and destination drive first. Review Overview for network events, then inspect the trackers and peer history. A trackerless public torrent can use the DHT. Private torrents have stricter discovery rules.")
@@ -89,7 +90,7 @@ struct TorrentHelp: View {
                     : "Choose Swell → View GitHub Releases to download a new build. Find your version in Settings → General."),
                 ("Limit speed or concurrency", "In Settings → Bandwidth, set upload and download limits, the maximum number of simultaneous downloads and a schedule. Use Actions → Transfer Limits for the selected transfers."),
                 ("Adjust upload slots", "In Settings → Network → Connections → Peers, Automatic adjusts the number of recipients for each torrent. Choose Fixed to set a limit. This controls uploads only."),
-                ("Control discovery and incoming peers", "Review discovery defaults in Settings → BitTorrent. Network contains connection settings. NAT controls port mapping and incoming TCP connections. Turning off automatic mapping alone doesn’t block directly reachable IPv6 connections."),
+                ("Control discovery and incoming peers", "Review discovery defaults in Settings → BitTorrent. Network contains connection settings. NAT controls port mapping, incoming TCP connections and incoming WebRTC offers. Turning off automatic mapping alone doesn’t block directly reachable IPv6 connections."),
                 ("Import automatically", "In Settings → General, open Feeds and Watch Folders. Review the source, filters and destination. New imports start paused by default."),
                 ("Use the local Web UI", "In Settings → General, turn on remote control. Open the displayed address on this Mac and paste the session key. Keep the key private. Turning off remote control or quitting the app ends access.")
             ]

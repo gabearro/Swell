@@ -294,8 +294,7 @@ struct PeerTable: NSViewRepresentable {
             else { show(f.contains("u") ? "arrow.up.circle" : "", "Waiting for an upload slot") }
             show(f.contains("S") ? "checkmark.seal.fill" : "circle.dashed",
                  f.contains("S") ? "Seed" : "Incomplete peer")
-            show(f.contains("E") ? "lock.fill" : "lock.open",
-                 f.contains("E") ? "Encrypted" : "Unencrypted")
+            show(peer.isEncrypted ? "lock.fill" : "lock.open", peer.encryptionDescription)
             for (i, badge) in Self.badges.enumerated() where f.contains(badge.0) {
                 show(badge.1, badge.2)
                 marks[marks.count - 1].frame.size.width = Self.widths[i]

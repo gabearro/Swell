@@ -292,6 +292,7 @@ struct PeerInspection {
     func list(_ key: String) -> [String] { data[key] as? [String] ?? [] }
     func flag(_ key: String) -> Bool { data[key] as? Bool ?? false }
     func isHolepunched(_ peer: PeerTarget) -> Bool {
+        if text("transport") == "WebRTC" { return false }
         if let current = data["holepunched"] as? Bool { return current }
         return peer.holepunched || !text("via").isEmpty
     }
@@ -300,7 +301,7 @@ struct PeerInspection {
         if isHolepunched(peer) {
             return text("via").isEmpty ? "Matched relay introduction" : text("via")
         }
-        if text("transport") == "TCP" { return "Available over uTP only" }
+        if text("transport") == "TCP" || text("transport") == "WebRTC" { return "Available over uTP only" }
         return text("transport") == "uTP" ? "No matching introduction" : "—"
     }
 
@@ -570,8 +571,13 @@ struct PeerInspector: View {
                     } else {
                         let incoming = peer.address.first == "[" ? "Incoming IPv6" : "Incoming IPv4"
                         metric("Direction", direction == "Incoming" ? incoming : direction)
-                        metric("Hole punching", sample.introduction(peer),
-                               help: "A hole punch requires a matching introduction. An incoming connection can arrive with Auto-NAT off.")
+                        if sample.text("transport") == "WebRTC" {
+                            metric("Peer setup", "WebTorrent · ICE",
+                                   help: "A WebSocket tracker introduced these peers. WebRTC uses ICE to select a route and DTLS to encrypt data, independently of BitTorrent MSE.")
+                        } else {
+                            metric("Hole punching", sample.introduction(peer),
+                                   help: "A hole punch requires a matching introduction. An incoming connection can arrive with Auto-NAT off.")
+                        }
                     }
                     if sample.number("introductions") > 0 {
                         metric("Successful introductions", String(sample.number("introductions")))

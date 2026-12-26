@@ -21,7 +21,7 @@ app Swell {
     // and services keep the complete published state.
     scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
-    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
 
     color.accent = "#0A84FF"
@@ -83,12 +83,14 @@ app Swell {
     protocolPexEnabled: Bool,
     protocolLsdEnabled: Bool,
     protocolUtpEnabled: Bool,
+    protocolWebTorrentEnabled: Bool,
     protocolWebSeedEnabled: Bool,
     protocolScrapeEnabled: Bool,
     protocolHolepunchEnabled: Bool,
     protocolEncryptionMode: String,
     protocolUtpPeers: Int,
     protocolTcpPeers: Int,
+    protocolWebTorrentPeers: Int,
     protocolLsdAnnounces: Int,
     protocolLsdPeers: Int,
     protocolLsdLastError: String,
@@ -287,6 +289,8 @@ app Swell {
     incomingPeersEnabled: Bool = true
     routerMappings: String = ""
     removalTargetId: Int = -1
+    webTorrentEnabled: Bool = true
+    webTorrentAvailable: Bool = false
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }

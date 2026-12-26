@@ -1,4 +1,4 @@
-version = "1.0.0"
+version = "1.1.0"
 author = "Gabriel Arrouye"
 description = "Swell is a native macOS app built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"
@@ -6,10 +6,10 @@ srcDir = "."
 skipDirs = @["tests", "benchmarks", ".github", "scripts"]
 
 requires "nim >= 2.0.0"
-requires "https://github.com/gabearro/cps-runtime == 2.0.2"
-requires "https://github.com/gabearro/cps-tls == 2.0.2"
-requires "https://github.com/gabearro/cps-bittorrent#604b301a359d489ee0de04844101a576979fe2c8"
-requires "https://github.com/gabearro/cps-native-gui#d0e9189ad6e2d67f5b32ff285bf909c44f17630d"
+requires "https://github.com/gabearro/cps-runtime == 2.1.0"
+requires "https://github.com/gabearro/cps-tls == 2.1.0"
+requires "https://github.com/gabearro/cps-bittorrent == 1.1.0"
+requires "https://github.com/gabearro/cps-native-gui == 1.1.0"
 
 task test, "Run the project test suite":
   exec "nim c -r tests/gui/test_torrent_bridge_binary_codec.nim"
@@ -33,6 +33,7 @@ task test, "Run the project test suite":
   exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_port_mapping.nim"
   exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_bridge_shutdown.nim"
   exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_magnet_cache.nim"
+  exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_magnet_cache_sources.nim"
   exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_incoming.nim"
   exec "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_cli_listeners.nim"
   exec "bash tests/gui/run_cli_tests.sh"

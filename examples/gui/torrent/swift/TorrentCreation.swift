@@ -72,20 +72,31 @@ enum TorrentCreation {
     // Same limit as the client's magnet metadata exchange.
     private static let maxMetadata = 64 * 1024 * 1024
 
-    static func trackers(_ text: String, isPrivate: Bool) throws -> [String] {
+    static func trackers(_ text: String, isPrivate: Bool, format: Format = .v1) throws -> [String] {
         var seen = Set<String>()
         var result: [String] = []
         for line in text.split(whereSeparator: \.isNewline) {
-            let item = line.trimmingCharacters(in: .whitespaces)
+            let item = TrackerTiers.canonicalScheme(line.trimmingCharacters(in: .whitespaces))
             guard !item.isEmpty else { continue }
             guard !item.contains(where: \.isWhitespace),
                   let components = URLComponents(string: item),
                   let scheme = components.scheme?.lowercased(),
-                  ["http", "https", "udp"].contains(scheme),
+                  ["http", "https", "udp", "ws", "wss"].contains(scheme),
                   let host = components.host, !host.isEmpty,
                   components.fragment == nil, components.url != nil,
                   components.port.map({ 1...65535 ~= $0 }) ?? (scheme != "udp") else {
-                throw Problem("Enter one HTTP, HTTPS or UDP tracker URL per line. UDP trackers need a port.")
+                throw Problem("Enter one HTTP, HTTPS, UDP, WS or WSS tracker URL per line. UDP trackers need a port.")
+            }
+            if scheme == "ws" || scheme == "wss" {
+                guard !isPrivate else {
+                    throw Problem("Private torrents cannot use WebTorrent. Use HTTP, HTTPS or UDP trackers.")
+                }
+                guard format.hasV1 else {
+                    throw Problem("Choose v1 or Hybrid to use WebSocket trackers.")
+                }
+                guard components.user == nil, components.password == nil else {
+                    throw Problem("Remove the username and password from the WebSocket tracker URL.")
+                }
             }
             if seen.insert(item).inserted { result.append(item) }
         }
@@ -198,7 +209,7 @@ enum TorrentCreation {
                        trackers: String, isPrivate: Bool, format: Format = .v1,
                        progress: @Sendable (Double) -> Void) throws {
         try Task.checkCancellation()
-        let urls = try self.trackers(trackers, isPrivate: isPrivate)
+        let urls = try self.trackers(trackers, isPrivate: isPrivate, format: format)
         guard pieceSizes.contains(pieceSize) else { throw Problem("Choose a supported piece size.") }
         let count = source.count(for: pieceSize, format: format)
         guard count <= Int64(maxMetadata / (format.hasV2 ? 32 : 20)) else {
@@ -623,7 +634,7 @@ final class TorrentCreator: ObservableObject {
 
     var trackerError: String? {
         do {
-            _ = try TorrentCreation.trackers(trackers, isPrivate: isPrivate)
+            _ = try TorrentCreation.trackers(trackers, isPrivate: isPrivate, format: format)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -828,8 +839,8 @@ struct TorrentCreationForm: View {
                 .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: .separatorColor)))
                 .accessibilityLabel("Tracker URLs, one per line")
             Text(creator.isPrivate
-                 ? "Enter one URL per line. Private torrents discover peers only through their trackers."
-                 : "Enter one URL per line, or leave this blank to use peer discovery.")
+                 ? "Enter one HTTP, HTTPS or UDP tracker per line. Private torrents require a tracker."
+                 : "Enter one tracker per line, or leave this blank to use peer discovery. WebTorrent uses WS or WSS trackers with v1 and hybrid torrents.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -18,7 +18,7 @@ proc trackerOrigin*(url: string): string =
     let parsed = parseUri(url)
     let scheme = parsed.scheme.toLowerAscii
     let host = trackerHost(parsed)
-    if scheme notin ["https", "http", "udp"] or host.len == 0: return
+    if scheme notin ["https", "http", "udp", "ws", "wss"] or host.len == 0: return
     result = scheme & "://" & (if ':' in host: "[" & host & "]" else: host)
     if parsed.port.len in 1..5 and parsed.port.allCharsInSet(Digits) and
         parseInt(parsed.port) in 1..65535:
@@ -49,8 +49,16 @@ proc trackerProblem*(tr: TrackerRuntime): string =
       if result.len > 0: result.add " · "
       result.add "Scrape failed — " & tr.scrapeError
 
-proc waitingTrackerStatus*(url: string, privateTorrent, urlDataEnabled: bool): string =
+func isWebTracker(url: string): bool =
+  if url.len < 6 or url[0] notin {'w', 'W'}: return false
+  let prefix = url[0 ..< 6].toLowerAscii
+  prefix.startsWith("ws://") or prefix == "wss://"
+
+proc waitingTrackerStatus*(url: string, privateTorrent, urlDataEnabled: bool,
+                           webTorrentEnabled = false): string =
   ## A tracker without an active route has no announce in progress.
+  if isWebTracker(url):
+    return if privateTorrent or not webTorrentEnabled: "disabled" else: "pending"
   when declared(requiresTrackerUrlData):
     if not urlDataEnabled:
       try:
@@ -61,6 +69,14 @@ proc waitingTrackerStatus*(url: string, privateTorrent, urlDataEnabled: bool): s
 
 proc trackerStatus*(client: TorrentClient, url, current: string, stopped: bool): string =
   if stopped: return "disabled"
+  if isWebTracker(url):
+    # A cached success must not appear active after a privacy/route change.
+    when compiles(client.webTorrentEnabled()):
+      if client.webTorrentEnabled():
+        when compiles(client.webTrackerStandby(url)):
+          if client.webTrackerStandby(url): return "standby"
+        return if current.len > 0: current else: "pending"
+    return "disabled"
   if current.len > 0: return current
   let urlDataEnabled = when compiles(client.config.disableTrackerUrlData):
                          not client.config.disableTrackerUrlData

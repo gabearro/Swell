@@ -1,4 +1,4 @@
-import std/os
+import std/[os, strutils]
 
 # begin Nimble config (version 2)
 --noNimblePath
@@ -8,6 +8,7 @@ when withDir(thisDir(), system.fileExists("nimble.paths")):
 
 # Prefer matching source checkouts when working on these packages together.
 for (project, module) in [("cps-runtime", "mt/mtruntime.nim"),
+                          ("cps-http", "http/client/ws.nim"),
                           ("cps-tls", "tls/client.nim"),
                           ("cps-bittorrent", "bittorrent/client.nim"),
                           ("cps-native-gui", "gui/cli.nim")]:
@@ -16,6 +17,20 @@ for (project, module) in [("cps-runtime", "mt/mtruntime.nim"),
     switch("path", source)
 
 switch("define", "sslVersion:3")
+# Use the same marketing version as the bundle and the update feed. The
+# engine keeps its own identity when built outside this application.
+let manifest = readFile(thisDir() / "cps_torrent_app.nimble")
+let versionPrefix = "version = \""
+var swellVersion = ""
+for line in manifest.splitLines:
+  if line.startsWith(versionPrefix) and line.endsWith("\""):
+    swellVersion = line[versionPrefix.len ..< line.high]
+doAssert swellVersion.len > 0, "Missing Swell version in cps_torrent_app.nimble"
+switch("define", "cpsBtProduct:Swell")
+switch("define", "cpsBtVersion:" & swellVersion)
+if getEnv("CPS_WEBTORRENT", "1") == "1":
+  switch("define", "cpsWebTorrent")
+  switch("define", "cpsWebRtc")
 when defined(macosx):
   switch("define", "cpsDnsSystemFallback")
 

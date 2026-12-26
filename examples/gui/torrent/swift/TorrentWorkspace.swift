@@ -673,6 +673,7 @@ struct TransferNetworkButton: View {
                 if row.protocolDhtEnabled { features.append("DHT") }
                 if row.protocolPexEnabled { features.append("Peer exchange") }
                 if row.protocolUtpEnabled { features.append("uTP") }
+                if row.protocolWebTorrentEnabled { features.append("WebTorrent") }
                 if row.protocolHolepunchEnabled { features.append("Hole punching") }
                 protocols = features.joined(separator: " · ")
                 discovery = row.showsLsdFlag ? row.lsdDetails : ""

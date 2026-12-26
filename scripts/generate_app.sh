@@ -18,9 +18,15 @@ fi
 # The generator derives the bundle ID from the app name. Keep Xcode builds
 # in the same defaults domain as existing installations and packaged builds.
 project="$out/Swell/Swell.xcodeproj/project.pbxproj"
-sed 's/PRODUCT_BUNDLE_IDENTIFIER = "dev\.cps\.swell";/PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";/' \
+version=$(bash scripts/swell_version.sh)
+sed -e 's/PRODUCT_BUNDLE_IDENTIFIER = "dev\.cps\.swell";/PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";/' \
+  -e "s/MARKETING_VERSION = [0-9.]*;/MARKETING_VERSION = $version;/" \
   "$project" > "$project.tmp"
 mv "$project.tmp" "$project"
+if [[ $(grep -Fc "MARKETING_VERSION = $version;" "$project") -ne 2 ]]; then
+  echo "Expected the Swell release version in Debug and Release." >&2
+  exit 1
+fi
 if [[ $(grep -Fc 'PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";' "$project") -ne 2 ]]; then
   echo "Expected the original bundle identifier in Debug and Release." >&2
   exit 1

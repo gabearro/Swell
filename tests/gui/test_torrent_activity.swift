@@ -76,6 +76,7 @@ extension TorrentLibraryTests {
         testActivityGraph()
         testPieceExplorer()
         testSwarmAvailability()
+        testAvailabilityFrames()
         testScheduleDraft()
     }
 
@@ -252,6 +253,45 @@ extension TorrentLibraryTests {
         map.totalSize = .infinity
         precondition(map.byteRange(0, in: index) == nil)
         print("PASS: request snapshots, heatmap tiles, zoom hit testing and padded file ranges")
+    }
+
+    @MainActor private static func testAvailabilityFrames() {
+        let cache = SwarmAvailability.Cache()
+        let quick = SwarmAvailability.Source("IJKL", count: 4, owner: 1)!
+        precondition(!quick.needsWorker)
+        // The first render of an ordinary torrent must have complete colors
+        // even before SwiftUI runs onChange or a background task.
+        precondition(cache.frame(for: quick)?.scale?.bands[1].lower == 8)
+        precondition(cache.frame(for: nil) == nil)
+        func large(_ value: String, _ owner: Int = 1) -> SwarmAvailability.Source {
+            SwarmAvailability.Source(String(repeating: value, count: 65_536), count: 65_536, owner: owner)!
+        }
+        func waitFor(_ source: SwarmAvailability.Source) {
+            let deadline = Date().addingTimeInterval(10)
+            while cache.frame(for: source)?.source != source && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+            precondition(cache.frame(for: source)?.scale?.source == source)
+        }
+        let first = large("B"), second = large("I"), newest = large("Z")
+        precondition(first.needsWorker)
+        cache.update(first, visible: false)
+        waitFor(first)
+        cache.update(second, visible: true)
+        // Updates arrive before the first completion can run on the main actor.
+        for i in 0..<20 { cache.update(i.isMultiple(of: 2) ? first : newest, visible: true) }
+        precondition(cache.frame(for: newest)?.source == first)
+        waitFor(newest)
+        precondition(cache.frame(for: newest)?.scale?.bands.last?.upper == 25)
+        let next = large("L", 2)
+        cache.update(second, visible: true)
+        precondition(cache.frame(for: next) == nil)
+        cache.update(next, visible: true)
+        waitFor(next)
+        precondition(cache.frame(for: first) == nil)
+        cache.update(nil, visible: true)
+        precondition(cache.frame(for: next) == nil)
+        print("PASS: immediate, prewarmed and latest availability frames respect transfer ownership")
     }
 
     @MainActor private static func testSwarmAvailability() {

@@ -847,7 +847,7 @@ struct TorrentComposer: View {
             if review.pending {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text(path.isEmpty ? "Fetching metadata from peers…" : "Reading torrent file…")
+                    Text(path.isEmpty ? "Fetching torrent metadata…" : "Reading torrent file…")
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer()
                     Button("Stop") { review.stop(in: store) }
@@ -855,7 +855,7 @@ struct TorrentComposer: View {
             } else if path.isEmpty && review.files == nil && !source.isEmpty {
                 HStack(spacing: 12) {
                     Button("Fetch File List") { review.request(in: store) }
-                    Text("Uses cached metadata or contacts peers. You can also add the magnet now.")
+                    Text("Checks the cache, then tries public HTTPS sources and peers. You can also add the magnet now.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

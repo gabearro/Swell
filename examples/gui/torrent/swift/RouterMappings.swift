@@ -11,7 +11,7 @@ struct PortMappingSettings: View {
             Section {
                 Toggle(isOn: $store.state.incomingPeersEnabled) {
                     Text("Accept incoming connections")
-                    Text("Turning this off closes the IPv4 and IPv6 TCP listener. Existing peers stay connected. New incoming uTP connections require a confirmed hole punch.")
+                    Text("Turning this off closes the IPv4 and IPv6 TCP listener and declines incoming WebRTC offers. Existing peers stay connected. New incoming uTP connections require a confirmed hole punch.")
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Toggle(isOn: $store.state.portMappingEnabled) {

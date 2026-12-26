@@ -56,7 +56,7 @@ proc previewJSON(info: TorrentInfo, selected: seq[int]): string =
 
 when declared(cekMetadataReady):
   proc waitForMetadata(tc: TorrentClient): CpsVoidFuture {.cps.} =
-    var failure = "Could not obtain metadata from peers. Try again or add the magnet directly."
+    var failure = "Could not obtain torrent metadata. Try again or add the magnet directly."
     while true:
       let event = await tc.events.recv()
       if event.kind == cekMetadataReady: return
@@ -81,7 +81,8 @@ when declared(cekMetadataReady):
     new(source.meta)
     source.meta[] = client.metainfo
     let key = source.magnet.sourceKey
-    await storeMagnet(key, client.metainfo.rawInfoDict, client.metainfo.rawPieceLayers)
+    await storeMagnet(key, client.metainfo.rawInfoDict, client.metainfo.rawPieceLayers,
+                      client.metainfo.magnetHints)
 
 else:
   proc previewMagnet(service: MetadataPreview, cmd: BridgeCommand,

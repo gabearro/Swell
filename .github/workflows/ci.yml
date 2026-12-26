@@ -50,6 +50,8 @@ jobs:
           bash tests/gui/run_swell_update_tests.sh
           echo "SWELL_SPARKLE_DIR=$SWELL_SPARKLE_DIR" >> "$GITHUB_ENV"
       - name: Build and verify the archived app with a disposable library
+        env:
+          CPS_WEBTORRENT: "1"
         run: |
           bash scripts/build_macos.sh
           bash scripts/package_macos.sh

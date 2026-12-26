@@ -390,7 +390,7 @@ private struct ConnectionEditor: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if draft.binding != .automatic {
-                        Text("Transfers require this interface or address. Binding turns off local peer discovery and automatic port mapping.")
+                        Text("Transfers require this interface or address. Binding turns off WebTorrent, local peer discovery and automatic port mapping.")
                     }
                     Text("RSS and search use the system route.")
                 }
@@ -418,7 +418,7 @@ private struct ConnectionEditor: View {
                 if draft.proxy.kind != 0 {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("The username is saved. The password stays in memory until you quit. Leave it blank to keep the current password for this server and username.")
-                        Text("A proxy allows outgoing TCP only. It disables incoming connections, UDP trackers, uTP, DHT, hole punching, local discovery, port mapping and peer history.")
+                        Text("A proxy allows outgoing TCP only. It disables incoming connections, WebTorrent, UDP trackers, uTP, DHT, hole punching, local discovery, port mapping and peer history.")
                     }
                 }
             }
@@ -475,6 +475,9 @@ private struct ConnectionEditor: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("List one IP, CIDR or range per line. A missing or invalid blocklist prevents the profile from starting.")
+                    if !draft.blocklistPath.isEmpty {
+                        Text("Using a blocklist turns off WebTorrent so WebRTC cannot bypass the list.")
+                    }
                     Text("The locations CSV uses network, country and provider columns. Both files stay on this Mac and reload on reconnect.")
                 }
             }

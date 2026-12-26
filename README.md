@@ -123,13 +123,13 @@ nimble install -d -y
 nimble setup -y
 ```
 
-The [lock file](nimble.lock) selects the runtime, TLS library, engine
-and GUI generator by Git revision. Setup writes their paths to
+The [lock file](nimble.lock) pins the runtime, TLS, QUIC, HTTP, BitTorrent
+and native GUI libraries by Git revision. Setup writes their paths to
 `nimble.paths` on this machine. Repeat both commands after the lock
 file changes.
 
 For joint development, [config.nims](config.nims) prefers any source
-trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-bittorrent`
+trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent`
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
@@ -149,6 +149,9 @@ copy keeps its existing code until you quit and reopen it.
 
 - Set `CPS_TORRENT_OUTPUT_DIR` to choose another output directory. Pass
   the resulting app path to `tests/gui/check_bundle.sh`.
+- Set `CPS_WEBTORRENT=0` to build without WebTorrent. Normal builds include
+  the Nim WebRTC data channel implementation from CPS HTTP. This uses the
+  existing OpenSSL 3 dependency for DTLS. No browser or Node runtime is needed.
 - Set `CPS_SIGN_IDENTITY` to sign both the bridge and app with a configured
   code signing identity. By default, signing is ad hoc. A network monitor
   may treat a new ad hoc build as a different app.
@@ -300,14 +303,22 @@ to Paused as soon as its own connections close.
 
 In **Add Torrent**, select a file to review its contents and estimated
 space needs. Use **Start paused** to save those choices without starting a
-download. For an uncached magnet, **Fetch File List** contacts peers for
-metadata only. You can also add a magnet directly and choose files later.
+download. For an uncached magnet, **Fetch File List** requests metadata
+only. You can also add a magnet directly and choose files later.
 The Overview shows peer discovery and received metadata blocks separately
 from file progress. The app caches verified information in its `Metadata`
 directory so you can inspect files while paused and skip the metadata
 exchange on resume.
 The cache is verified against the magnet hash on every read. Removing a
 magnet from the library also removes its cached metadata.
+
+Magnet links can supply trackers (`tr`), web seeds (`ws`) or an exact
+metadata source (`xs`). For a public HTTPS source, Swell requests the
+`.torrent` when you start the transfer or fetch the file list. The source
+server can see the request. Swell verifies the magnet hashes before using
+the metadata and keeps only eligible tracker and web seed suggestions.
+Manual tracker edits take precedence. If the source fails, Swell tries
+peer discovery. Proxied sessions and known private torrents skip this lookup.
 
 Use **Files** to search paths and choose **Download Only This File** from
 a priority menu. The **All Files** menu changes every entry, including
@@ -371,8 +382,10 @@ survive a pause. Resuming or restarting begins a new run.
 
 Switching rows in **Pieces** keeps the zoom and display mode. For most
 running transfers, the grid opens with the last exact sample while the
-client refreshes block requests and availability. Very large maps load on
-demand. For transfers with more than 128 files, the inspector fetches the
+client refreshes block requests and availability. On the first visit,
+Swell preserves the grid while it prepares the availability colors and
+combines incoming updates so the first frame can finish. Very large maps
+load on demand. For transfers with more than 128 files, the inspector fetches the
 file layout when you inspect a piece. You can jump to a piece before its
 file names arrive.
 
@@ -584,7 +597,7 @@ only, starts off every launch and issues a new key each time it starts.
 ## Connections and resource use
 
 **Settings → BitTorrent** groups protocol switches by purpose. Peers and
-transport covers PEX, local discovery, magnet peer hints, uTP and hole
+transport covers WebTorrent, PEX, local discovery, magnet peer hints, uTP and hole
 punching. The DHT group controls peer discovery, scrapes, data items and
 replies to sample requests. Starting the local search index is a separate
 choice in Search Torrents. Other groups control tracker requests, web
@@ -643,6 +656,20 @@ network,country,provider
 ```
 
 ### Peer and tracker controls
+
+**WebTorrent** is on by default for public v1 and hybrid torrents with
+`ws://` or `wss://` trackers. The tracker introduces peers, including
+browsers. Metadata and file data travel over a direct WebRTC connection.
+Look for **WebRTC** and **DTLS** in the peer inspector. The tracker and
+peers can see your public address, as can Google's STUN service. Prefer
+`wss://` to authenticate the tracker. Up to eight WebSocket trackers are
+active per transfer. Additional entries wait in standby.
+
+Turn WebTorrent off in **Settings → BitTorrent → Peers and transport**.
+A proxy, a bound interface, an IP blocklist or Force RC4 also disables it.
+With incoming peers disabled, Swell can still initiate outgoing offers.
+The current implementation uses UDP directly and has no TURN relay fallback.
+Web seeds work independently of WebTorrent.
 
 - **Peers → Add Peer** accepts `192.0.2.1:6881` or `[2001:db8::1]:6881`
   for an active public transfer. **History** shows recent introductions,
@@ -778,6 +805,11 @@ client's name, negotiated features, listen port and introduction history
 when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
+
+Swell sends its name and app version (for example, `Swell/1.1.0`) in the
+extension handshake and as the HTTP and WebSocket tracker User-Agent.
+The peer ID keeps the shared `NC` family, the release digits and a random
+suffix. Clients that only inspect the ID may show NimCPS or Unknown.
 
 | Label | Meaning |
 | --- | --- |

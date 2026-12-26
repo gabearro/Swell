@@ -1,11 +1,10 @@
 ## Compact monitoring. Collect bounded scalar history for each running
-## transfer, rendering JSON only for the selected Overview. Detailed piece
-## maps and request records are produced only while Pieces is visible.
+## transfer, rendering JSON only for the selected Overview. Request records
+## and maps beyond the background budget require a visible Pieces tab.
 const
   ActivityLimit = 120
   ActivityGapSeconds = 2.5 # Match the chart's break between independent samples.
   EventLimit = 64
-  AvailabilityAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 type
   RequestRecord = object
@@ -83,34 +82,14 @@ proc captureMetrics(tc: TorrentClient): ActivityMetrics =
       when compiles(scan.fallbackReason):
         result.resumeReason = scan.fallbackReason
 
-proc encodeAvailability(copies: openArray[int]): string =
-  # One ASCII digit per piece for small swarms, with '/' reserved for
-  # older senders' saturated 63+ values. Use the same fixed-width encoding
-  # across a large swarm so the inspector can seek to any piece in O(1).
-  if copies.len == 0: return
-  var largest = 0
-  for count in copies: largest = max(largest, count)
-  if largest <= 62:
-    result = newString(copies.len)
-    for i, count in copies:
-      result[i] = AvailabilityAlphabet[max(0, count)]
-    return
-  var width = 2
-  while width < 6 and (largest shr (6 * width)) > 0: inc width
-  result = newString(1 + copies.len * width)
-  result[0] = ':'
-  var pos = 1
-  for count in copies:
-    let value = clamp(count, 0, high(int32).int)
-    for digit in countdown(width - 1, 0):
-      result[pos] = AvailabilityAlphabet[(value shr (6 * digit)) and 63]
-      inc pos
+proc snapshotAvailability(tc: TorrentClient, count: int, budget = high(int)): string =
+  when compiles(tc.availability):
+    if count > 0 and tc.availability.len == count:
+      return encodeAvailability(tc.availability, budget)
 
 proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
   if tc.pieceMgr == nil or states.len == 0: return
-  when compiles(tc.availability):
-    if tc.availability.len == states.len:
-      result.availability = encodeAvailability(tc.availability)
+  result.availability = snapshotAvailability(tc, states.len)
   when declared(pieceRequests):
     var positions: Table[int, int]
     var snapshot: seq[RequestRecord]
@@ -126,9 +105,10 @@ proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
         if positions.len >= 1024: break
         includePiece(active.pieceIdx)
     # A piece might be between requests or waiting for the storage worker.
-    for i, state in states:
-      if positions.len >= 1024: break
-      if state in {'1', '2', '5'}: includePiece(i)
+    if tc.pieceMgr.verifiedCount < states.len:
+      for i, state in states:
+        if positions.len >= 1024: break
+        if state in {'1', '2', '5'}: includePiece(i)
     when declared(recentVerifications):
       for check in tc.recentVerifications(128):
         let index = check.pieceIndex

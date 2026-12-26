@@ -126,6 +126,7 @@ private struct PeerSummary: View {
             GridRow { Text("PEX / TEX"); Text("Peer exchange and tracker exchange support") }
             Divider()
             GridRow { Text("Holepunch"); Text("A direct uTP connection established through an introduction.") }
+            GridRow { Text("WebRTC"); Text("A WebTorrent connection encrypted with DTLS.") }
         }
         .font(.callout)
         .padding(16).frame(width: 350)

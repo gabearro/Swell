@@ -60,7 +60,7 @@ struct TrackerExchangeReport: Decodable {
     // The tracker editor is the only control that needs the full URL.
     static func origin(_ text: String) -> String? {
         guard let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(),
-              ["http", "https", "udp"].contains(scheme), let host = parts.host, !host.isEmpty else { return nil }
+              ["http", "https", "udp", "ws", "wss"].contains(scheme), let host = parts.host, !host.isEmpty else { return nil }
         var result = URLComponents()
         result.scheme = scheme
         result.host = host
@@ -284,7 +284,9 @@ private struct TrackerColumns: View {
     private func identity(_ row: TrackerInfo) -> some View {
         let origin = TrackerExchangeReport.origin(row.url) ?? "Tracker address unavailable"
         return VStack(alignment: .leading, spacing: 3) {
-            Text(origin).font(.body).lineLimit(1).truncationMode(.middle).help(origin)
+            Text(origin).font(.body).lineLimit(1).truncationMode(.middle)
+                .help(row.webTorrentHint.map { origin + "\n" + $0 } ?? origin)
+                .accessibilityHint(row.webTorrentHint ?? "")
             if compact && hasSwarm {
                 let swarm = "Seeds \(number(row.seeders)) · Downloaders \(number(row.leechers))"
                 let completed = "Completed \(number(row.completed))"

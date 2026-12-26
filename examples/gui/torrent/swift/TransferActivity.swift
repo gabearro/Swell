@@ -112,8 +112,12 @@ struct TransferInformation: View {
             if torrent.hasProtocolDetails {
                 if !torrent.hasTransferTotals { row("Connected peers", torrent.peerCount.formatted()) }
                 row("Enabled", torrent.enabledProtocolsLabel)
-                row("Transport", "uTP \(torrent.protocolUtpPeers) / TCP \(torrent.protocolTcpPeers)")
-                row("Encryption", torrent.encryptionLabel)
+                row("Transport", torrent.transportLabel)
+                if torrent.protocolWebTorrentEnabled || torrent.protocolWebTorrentPeers > 0 {
+                    row("Encryption", "MSE · \(torrent.encryptionLabel) / WebRTC · DTLS")
+                } else {
+                    row("Encryption", torrent.encryptionLabel)
+                }
                 if !torrent.protocolPrivate {
                     row("Local discovery", torrent.lsdStatusLabel).help(torrent.lsdHelp)
                     if torrent.protocolLsdEnabled && !torrent.protocolLsdLastError.isEmpty {
@@ -141,7 +145,7 @@ struct TransferInformation: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if torrent.protocolPrivate {
-                row("Private torrent", "DHT, PEX, LSD and hole punching disabled")
+                row("Private torrent", "DHT, PEX, LSD, WebTorrent and hole punching disabled")
             }
         }
     }

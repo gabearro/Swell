@@ -325,9 +325,40 @@ block openingPieceMap:
   let requests = gCommandQueue.drainAll()
   doAssert requests.len == 1 and requests[0].kind == cmdReadPieceMap
   doAssert requests[0].intParam == id and gPieceMapData == ""
+  tc.availability[^1] = 4
   runCps(readVisiblePieces(id, tc))
-  discard sendAction(tagPoll)
+  let firstMap = sendAction(tagPoll)
   doAssert gPieceMapData == states and gPieceMapData[^1] == '2'
+  let live = repeat('A', count - 1) & "E"
+  doAssert firstMap.stringValue(fldPieceAvailability) == live
+  # A queued progress event can arrive after the direct read. Its older
+  # count and state snapshots must not replace the first frame.
+  doAssert row.mapCapturedAt > 1
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
+    totalPieces: count, floatParam6: count, pieceStrip: strip, snapshotMask: dmPieceMap,
+    mapCapturedAt: row.mapCapturedAt - 1, pieceMapData: repeat('0', count),
+    availability: repeat('B', count)))
+  discard sendAction(tagPoll)
+  doAssert row.availability == live and gPieceMapData == states
+  # A late discovery heartbeat has no verified layout to publish.
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
+    snapshotMask: dmPieceMap))
+  discard sendAction(tagPoll)
+  doAssert row.availability == live and gPieceMapData == states
+  show(0)
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
+    totalPieces: count, floatParam6: count, pieceStrip: strip, pieceMapData: states))
+  discard sendAction(tagPoll)
+  doAssert row.availability == live
+  let reopened = sendAction(tagSetDetailTab, [intField(fldDetailTab, 4)])
+  doAssert reopened.stringValue(fldPieceAvailability) == live
+  doAssert gCommandQueue.drainAll()[0].kind == cmdReadPieceMap
+  # The local piece revision did not change. The swarm still can.
+  tc.availability[^1] = 2
+  runCps(readVisiblePieces(id, tc))
+  let refreshed = sendAction(tagPoll)
+  doAssert refreshed.stringValue(fldPieceAvailability) == repeat('A', count - 1) & "C"
+  doAssert refreshed.stringValue(fldPieceMapData) == ""
   show(0)
   runCps(readVisiblePieces(id, tc))
   doAssert gEventQueue.drainAll().len == 0
@@ -377,12 +408,13 @@ when declared(pieceRevision) and declared(restoreVerifiedPiece):
     var samples = gEventQueue.drainAll()
     doAssert samples.len == 2 and samples[0].snapshotMask == 0
     doAssert samples[0].pieceMapData == snapshotPieces(pm)
-    doAssert samples[0].requests == "" and samples[0].availability == ""
+    doAssert samples[0].requests == "" and samples[0].availability == repeat('A', count)
     doAssert injectEvent(gRuntime, move samples[0])
     discard processUiEvents()
     gDirtyMask = 0
     let selection = issue(tagSelectTorrent, [input(fldSelectedTorrentId, id), input(fldDetailTab, 4)], 7)
     doAssert selection.stringValue(fldPieceMapData) == snapshotPieces(pm)
+    doAssert selection.stringValue(fldPieceAvailability) == repeat('A', count)
     doAssert gCommandQueue.drainAll()[0].kind == cmdReadPieceMap
     proc publishMap(cells, availability, requests: string): BridgeDispatchTestResult =
       doAssert injectEvent(gRuntime, UiEvent(kind: uiPieceMap, torrentId: id,
@@ -404,6 +436,7 @@ when declared(pieceRevision) and declared(restoreVerifiedPiece):
     echo "PASS: bounded exact maps, fresh first frames, independent deltas and late reply isolation"
 
 block availabilityEncoding:
+  const AvailabilityAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   doAssert encodeAvailability([]) == ""
   doAssert encodeAvailability([-1, 0, 1, 62]) == "AAB+"
   doAssert encodeAvailability([0, 63, 64, 65, 4095]) == ":AAA/BABB//"

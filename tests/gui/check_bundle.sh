@@ -8,6 +8,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 codesign --verify --deep --strict "$app"
 plutil -lint "$contents/Info.plist"
+version=$(bash scripts/swell_version.sh)
+test "$(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist")" = "$version"
 test -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$contents/Info.plist")"
 test -n "$(plutil -extract NSRemovableVolumesUsageDescription raw "$contents/Info.plist")"
 test -n "$(plutil -extract NSDownloadsFolderUsageDescription raw "$contents/Info.plist")"
@@ -17,6 +19,12 @@ for key in CFBundleDisplayName CFBundleName CFBundleExecutable; do
 done
 test -x "$contents/MacOS/Swell"
 test -f "$contents/Frameworks/libgui_bridge_latest.dylib"
+# Test the shipped bridge too. A build that skips the app's Nim configuration
+# would otherwise silently fall back to the library's handshake identity.
+LC_ALL=C grep -aFq "Swell/$version" "$contents/Frameworks/libgui_bridge_latest.dylib" || {
+  echo "Missing Swell/$version in the BitTorrent bridge" >&2
+  exit 1
+}
 test "$(plutil -extract CFBundleIconFile raw "$contents/Info.plist")" = AppIcon.icns
 test "$(plutil -extract CFBundleDocumentTypes.0.LSHandlerRank raw "$contents/Info.plist")" = Alternate
 test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLName raw "$contents/Info.plist")" = dev.cps.cpstorrent.magnet

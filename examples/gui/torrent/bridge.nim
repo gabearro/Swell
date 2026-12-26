@@ -434,6 +434,9 @@ const
   fldBlockRacingEnabled = 102'u16
   fldIncomingPeersEnabled = 103'u16
   fldRouterMappings = 104'u16
+  # 105 is the native form's removal target.
+  fldWebTorrentEnabled = 106'u16
+  fldWebTorrentAvailable = 107'u16
 
 const
   dmTorrents = 1'u32 shl 0
@@ -555,6 +558,7 @@ type
     uiPeerDisconnected, uiCompleted, uiError, uiInfo, uiStopped, uiTrackerResponse,
     # Lock-free state mutation events (event loop → main thread)
     uiClientReady,      # Client created + started; carries metadata copies
+    uiMagnetTrackers,   # A verified xs response supplied the baseline tracker tiers
     uiClientError,      # Error creating/starting client
     uiAutoPausing,      # The last requested piece arrived and teardown started
     uiTorrentPaused,    # Client stopped for pause
@@ -632,6 +636,8 @@ type
     metrics: ActivityMetrics
     allocationMask: seq[bool]  # specific to uiAllocation, empty selects all
     availability, requests: string
+    mapCapturedAt: int64  # monotonic under client.mtx, independent of progress timing
+    mapWarmBudget: int
     trackerChanges: seq[tuple[host, status: string]]
     filePads: seq[int64]
     torrentFormat, hashV2, hashV1: string
@@ -664,12 +670,14 @@ type
     pexEnabled: bool
     lsdEnabled: bool
     utpEnabled: bool
+    webTorrentEnabled: bool
     webSeedEnabled: bool
     scrapeEnabled: bool
     holepunchEnabled: bool
     encryptionMode: string
     utpPeers: int
     tcpPeers: int
+    webTorrentPeers: int
     metadataPieces, metadataReceived: int
     lsdAnnounces: int
     lsdPeers: int
@@ -716,6 +724,7 @@ type
     history: ActivityHistory
     trackerHosts: string
     availability, requests, torrentFormat, hashV2, hashV1: string
+    mapCapturedAt: int64
     filePads: seq[int64]
     allocatedBytes: int64
     lastActivity, lastSeedTick: float
@@ -1130,6 +1139,7 @@ var
   # not the reactor thread, so threadvar would give each thread a separate (nil) copy.
   gClients: Table[int, TorrentClient]
   gClientRates: Table[int, PeerRates]  # Same owner and lifetime as gClients.
+  gClientMaps: Table[int, PieceMapCache]  # Direct reads share the heartbeat's revision.
   # Owned by the same executor as gClients. All swarms share one redraw
   # deadline. User actions and transitions continue to notify immediately.
   gNextProgressWake: int64
@@ -2184,7 +2194,9 @@ proc buildTrackerInfo(ts: TorrentState) =
   # an individual URL before its own announce or scrape has completed.
   for url in ts.announceUrls:
     let status = if isActive:
-                   waitingTrackerStatus(url, ts.protocol.isPrivate, gRuntime.protocols.trackerUrlDataEnabled)
+                   waitingTrackerStatus(url, ts.protocol.isPrivate, gRuntime.protocols.trackerUrlDataEnabled,
+                     gRuntime.protocols.webTorrentEnabled and gRuntime.networkProfile.allowsWebTorrent and
+                     gEncryptionMode != "force_rc4" and ts.torrentFormat != "v2")
                  else: "disabled"
     gTrackers.add(TrackerState(url: url, source: source, status: status,
       seeders: -1, leechers: -1, completed: -1))
@@ -2342,7 +2354,9 @@ proc buildPeerSnapshotFromRaw(raw: RawPeerData, totalPieces: int): PeerSnapshotE
     flags.add("X")
     tips.add(if raw.negotiatedTex: "X - Tracker exchange negotiated (lt_tex)"
              else: "X - Peer advertises tracker exchange (lt_tex)")
-  if raw.source == srcHolepunch:
+  if raw.transport == ptWebRtc:
+    tips.add("WebTorrent peer. The WebRTC data channel is encrypted with DTLS.")
+  elif raw.source == srcHolepunch:
     tips.add("Connected through a hole punch. The relay introduced this peer and the data flows directly.")
   elif raw.source == srcIncoming:
     if raw.transport == ptUtp:
@@ -2393,7 +2407,7 @@ proc buildPeerSnapshotFromRaw(raw: RawPeerData, totalPieces: int): PeerSnapshotE
     downState: downState, upState: upState,
     flagsTooltip: if tips.len > 0: tips.join("\n") else: "No advertised capabilities",
     source: sourceStr,
-    transport: if raw.transport == ptUtp: "uTP" else: "TCP"
+    transport: peerTransportLabel(raw.transport)
   )
 
 proc buildPeerSnapshotEntry(peer: PeerConn, totalPieces: int): PeerSnapshotEntry =
@@ -2441,9 +2455,9 @@ proc snapshotTrackers(client: TorrentClient, stopped: bool): seq[RawTrackerData]
       for url in client.trackerRuntime.keys: appendTracker(url)
   move rows
 
-proc storeMagnet(hash, raw, layers: string): CpsVoidFuture {.cps.} =
+proc storeMagnet(hash, raw, layers: string, hints: MagnetSourceHints): CpsVoidFuture {.cps.} =
   let cached = await spawnBlocking(proc(): bool {.gcsafe.} =
-    cacheMagnetInfo(sessionDir.expandTilde, hash, raw, layers)
+    cacheMagnetInfo(sessionDir.expandTilde, hash, raw, layers, hints)
   )
   if not cached: logBridge "[CACHE] Could not store magnet metadata"
 
@@ -2469,7 +2483,7 @@ proc peerSampleTime(): float {.inline.} =
 
 type PeerRead = object
   at, down, up: float
-  tcp, utp, holepunched: int
+  tcp, utp, webTorrent, holepunched: int
   rows: seq[RawPeerData]
 
 proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: int,
@@ -2488,6 +2502,8 @@ proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: 
     if peer.transport == ptUtp:
       inc result.utp
       if peer.livePeerSource == srcHolepunch: inc result.holepunched
+    elif peer.transport == ptWebRtc:
+      inc result.webTorrent
     else:
       inc result.tcp
     var traffic: PeerTraffic
@@ -2501,7 +2517,7 @@ proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: 
     if details:
       result.rows.add(copyRawPeerData(peer, client, totalPieces))
       result.rows[^1].traffic = traffic
-  if refresh: rates.finishSample(result.tcp + result.utp, client.webSeedBytes)
+  if refresh: rates.finishSample(result.tcp + result.utp + result.webTorrent, client.webSeedBytes)
   result.down += rates.webRate
 
 proc setPeerRead(update: var UiEvent, read: PeerRead, totalPieces: int) =
@@ -2509,8 +2525,9 @@ proc setPeerRead(update: var UiEvent, read: PeerRead, totalPieces: int) =
   update.peerSnapshotTime = read.at
   update.liveDown = read.down
   update.liveUp = read.up
-  update.intParam2 = read.tcp + read.utp
+  update.intParam2 = read.tcp + read.utp + read.webTorrent
   update.protocol.tcpPeers = read.tcp
+  update.protocol.webTorrentPeers = read.webTorrent
   update.protocol.utpPeers = read.utp
   update.protocol.holepunchActive = read.holepunched
   update.peerSnapshot = formatPeerSnapshot(read.rows, totalPieces)
@@ -2544,17 +2561,23 @@ proc readVisiblePieces(id: int, client: TorrentClient): CpsVoidFuture {.cps.} =
   await lock(client.mtx)
   var states = ""
   var snapshot: RequestSnapshot
+  var capturedAt = 0'i64
   try:
     if gClients.getOrDefault(id) == client and client.hasVerifiedLayout and
         gSelectedTorrentIdAtomic.load(moAcquire) == id and
         gVisibleDetails.load(moAcquire) == dmPieceMap:
-      states = snapshotPieces(client.pieceMgr)
+      capturedAt = getMonoTime().ticks
+      states = gClientMaps.mgetOrPut(id, PieceMapCache()).sampleMap(
+        client.pieceMgr, gClients.len, true)
       snapshot = captureRequests(client, states)
   finally:
     unlock(client.mtx)
-  if states.len > 0:
+  if states.len > 0 and gClients.getOrDefault(id) == client and
+      gSelectedTorrentIdAtomic.load(moAcquire) == id and
+      gVisibleDetails.load(moAcquire) == dmPieceMap:
     let records = encodeRequests(snapshot)
     pushEvent(UiEvent(kind: uiPieceMap, torrentId: id, pieceMapData: move states,
+                      mapCapturedAt: capturedAt,
                       availability: move snapshot.availability, requests: records))
 
 proc releaseStoppedClient(torrentId: int, client: TorrentClient) =
@@ -2562,10 +2585,11 @@ proc releaseStoppedClient(torrentId: int, client: TorrentClient) =
   if client.state != csStopped or gClients.getOrDefault(torrentId) != client: return
   gClients.del(torrentId)
   gClientRates.del(torrentId)
+  gClientMaps.del(torrentId)
   gClientRuns.del(torrentId)
   gPeerBudget.releaseTransfer(client)
 
-proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.cps.} =
+proc drainClientEvents(torrentId: int, client: TorrentClient, unresolved = false): CpsVoidFuture {.cps.} =
   ## CPS task to drain events from a TorrentClient and push to UI event queue.
   ##
   ## KEY DESIGN: The lock critical section copies ONLY raw scalar/seq data.
@@ -2574,11 +2598,12 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
   ## minimizes lock hold time so eventLoop/unchokeLoop/connectLoop aren't
   ## starved of the mutex while we build GUI snapshots.
   logBridge "[DRAIN] Started draining events for torrent " & $torrentId
-  var sentFileInfo = client.pieceMgr != nil
-  var awaitingMetadata = client.metadataExchange != nil
+  var sentFileInfo = client.pieceMgr != nil and not unresolved
+  var awaitingMetadata = unresolved or client.metadataExchange != nil
+  var publishedSource = false
   var autoPausing = false
   var stripCache = PieceStripCache()
-  var mapCache = PieceMapCache()
+  var nextWarmMap = 0'i64
   var fileCache = FileProgressCache()
   var checks = RecentChecks()
   var trackerHistory: Table[string, string]
@@ -2596,9 +2621,11 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       logBridge "[DRAIN] Event: " & $evt.kind & " for torrent " & $torrentId
     # A small magnet may finish before the first progress tick. Save the
     # verified file list before publishing its final paused snapshot.
-    if awaitingMetadata and evt.kind in {cekProgress, cekStopped} and
+    if (awaitingMetadata or (client.exactSourceResolved and not publishedSource)) and
+        evt.kind in {cekStarted, cekProgress, cekStopped} and
         client.metadataExchange == nil and client.pieceMgr != nil and client.rawInfoDict.len > 0:
       awaitingMetadata = false
+      publishedSource = true
       gRuntime.indexExclusions.excludeMetadata(client.metainfo.info)
       var identity = UiEvent()
       identity.setLayout(client.metainfo.info)
@@ -2613,7 +2640,12 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
           break
         continue
       let layers = when declared(MagnetLink): client.metainfo.rawPieceLayers else: ""
-      let write = storeMagnet(key, client.rawInfoDict, layers)
+      if client.exactSourceResolved:
+        # Send once outside coalesced progress updates. The baseline must
+        # survive manual edits, tab switches and a fast seeding transition.
+        pushEvent(UiEvent(kind: uiMagnetTrackers, torrentId: torrentId,
+          text3: key, trackerTiers: client.originalTrackerTiers()))
+      let write = storeMagnet(key, client.rawInfoDict, layers, client.metainfo.magnetHints)
       gMagnetWrites[torrentId] = write
       await write
       if gMagnetWrites.getOrDefault(torrentId) == write: gMagnetWrites.del(torrentId)
@@ -2674,16 +2706,12 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       var snapEnablePex = false
       var snapEnableLsd = false
       var snapEnableUtp = false
+      var snapEnableWebTorrent = false
       var snapEnableWebSeed = false
       var snapEnableTrackerScrape = false
       var snapEnableHolepunch = false
       var snapEncryptionMode = emPreferEncrypted
       var snapClientStopped = false
-
-      # Only the foreground transfer needs the peer and request details.
-      let visible = if gSelectedTorrentIdAtomic.load(moAcquire) == torrentId:
-                      gVisibleDetails.load(moAcquire)
-                    else: 0'u32
 
       # Read DHT node count outside client.mtx — dhtNodeCount() has its own lock
       dhtNodes = client.dhtNodeCount
@@ -2694,6 +2722,7 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       snapEnablePex = client.config.enablePex
       snapEnableLsd = client.config.enableLsd
       snapEnableUtp = client.config.enableUtp
+      snapEnableWebTorrent = client.webTorrentEnabled()
       snapEnableWebSeed = client.config.enableWebSeed
       snapEnableTrackerScrape = client.config.enableTrackerScrape
       snapEnableHolepunch = client.config.enableHolepunch
@@ -2714,6 +2743,12 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       if gClients.getOrDefault(torrentId) != client:
         unlock(client.mtx)
         break
+      # Selection can change while waiting for the client. Sample the tab
+      # and map timestamp here, after the last suspension before capture.
+      let visible = if gSelectedTorrentIdAtomic.load(moAcquire) == torrentId:
+                      gVisibleDetails.load(moAcquire)
+                    else: 0'u32
+      let capturedAt = getMonoTime().ticks
       try:
         # Keep counters, progress, transport totals and the visible map
         # on one sample, including after a recheck or a priority change.
@@ -2753,12 +2788,20 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
         peerRead = readPeerCounters(gClientRates.mgetOrPut(torrentId, PeerRates()), client,
           totalPieces, visible == dmPeers, true, metrics, peerSampleTime())
         if totalPieces > 0 and not stripData.isExactStrip(totalPieces):
-          pmData = mapCache.sampleMap(client.pieceMgr, gClients.len, visible == dmPieceMap)
+          pmData = gClientMaps.mgetOrPut(torrentId, PieceMapCache()).sampleMap(
+            client.pieceMgr, gClients.len, visible == dmPieceMap)
         if visible == dmPieceMap and totalPieces > 0:
           if stripData.isExactStrip(totalPieces): pmData = stripData
           snapshot = captureRequests(client, pmData)
-        elif visible == dmFiles and totalPieces > 0 and client.metainfo.info.files.len > 1:
-          fileCache.captureFiles(client.pieceMgr)
+        else:
+          # Send the first frame with the selection patch when possible.
+          # Never scan the peer/request lists or unbounded maps off-tab.
+          if totalPieces > 0 and capturedAt >= nextWarmMap:
+            snapshot.availability = snapshotAvailability(client, totalPieces,
+              mapBudgetPerTransfer(gClients.len))
+            nextWarmMap = capturedAt + 1_000_000_000'i64
+          if visible == dmFiles and totalPieces > 0 and client.metainfo.info.files.len > 1:
+            fileCache.captureFiles(client.pieceMgr)
       finally:
         unlock(client.mtx)
 
@@ -2836,6 +2879,7 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
                           pexEnabled: snapEnablePex and not snapIsPrivate,
                           lsdEnabled: snapEnableLsd and not snapIsPrivate,
                           utpEnabled: snapEnableUtp,
+                          webTorrentEnabled: snapEnableWebTorrent,
                           webSeedEnabled: snapEnableWebSeed,
                           scrapeEnabled: snapEnableTrackerScrape,
                           holepunchEnabled: snapEnableUtp and snapEnableHolepunch and not snapIsPrivate,
@@ -2859,6 +2903,9 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
         update.trackerExchangeReport = liveExchangeReport(torrentId, client, rawTrackers)
       update.requests = encodeRequests(snapshot)
       update.availability = move snapshot.availability
+      if totalPieces > 0:
+        update.mapCapturedAt = capturedAt
+        update.mapWarmBudget = mapBudgetPerTransfer(gClients.len)
       update.trackerChanges = captureTrackers(client, trackerHistory)
       if update.fileInfo.len > 0: update.setLayout(client.metainfo.info)
       update.sampledAt = sampledAt
@@ -2885,7 +2932,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
           if completed.pieceStrip.isExactStrip(client.pieceMgr.totalPieces):
             if selected: completed.pieceMapData = completed.pieceStrip
           else:
-            completed.pieceMapData = mapCache.sampleMap(client.pieceMgr, gClients.len, selected)
+            completed.pieceMapData = gClientMaps.mgetOrPut(torrentId, PieceMapCache()).sampleMap(
+              client.pieceMgr, gClients.len, selected)
       finally:
         unlock(client.mtx)
       if gClients.getOrDefault(torrentId) != client: break
@@ -3403,6 +3451,7 @@ proc activateClient(id: int, tc: TorrentClient, ready: sink UiEvent, policy = Tr
   let requested = if policy.connectionLimit > 0: policy.connectionLimit else: tc.config.maxPeers
   gPeerBudget.registerTransfer(tc, policy.connectionLimit)
   gClients[id] = tc
+  gClientMaps.del(id)
   gClientRates[id] = PeerRates()
   gClientRates[id].beginSample(peerSampleTime())
   ready.downloadDir = tc.config.downloadDir
@@ -3415,8 +3464,9 @@ proc activateClient(id: int, tc: TorrentClient, ready: sink UiEvent, policy = Tr
                   else:
                     "Using up to " & $tc.config.maxPeers & " peers for this transfer to stay within the open file limit."
     pushEvent(UiEvent(kind: uiInfo, torrentId: id, text: message))
+  let unresolved = tc.metadataExchange != nil
   gClientRuns[id] = tc.start()
-  trackNetwork(drainClientEvents(id, tc))
+  trackNetwork(drainClientEvents(id, tc, unresolved))
 
 proc startWithMetadata(cmd: BridgeCommand, meta: TorrentMetainfo,
                        magnet: SourceMagnet = default(SourceMagnet)) =
@@ -3431,6 +3481,7 @@ proc startWithMetadata(cmd: BridgeCommand, meta: TorrentMetainfo,
     let config = buildConfig(cmd.config, meta.info.isPrivate)
     let tc = newTorrentClient(meta, config)
     when declared(setMagnetPeers): tc.setMagnetPeers(magnet.peerHints)
+    if cmd.kind == cmdAddTorrentMagnet: tc.setMagnetSources(magnet)
     if cmd.priorities.len > 0:
       tc.restorePriorities(cmd.priorities)
     else:
@@ -3502,6 +3553,8 @@ proc discoveryClient(cmd: BridgeCommand, magnet: SourceMagnet, preview = false):
     config.enablePex = false
     config.enableHolepunch = false
     config.enableWebSeed = false
+    config.enableWebTorrent = false
+    config.disableMagnetSources = true
     when compiles(config.enableTrackerExchange): config.enableTrackerExchange = false
     when compiles(config.disableMagnetPeers): config.disableMagnetPeers = true
     when compiles(config.peerCacheDir): config.peerCacheDir = ""
@@ -3820,6 +3873,7 @@ proc stopTransfer(queue: TransferCommands, id: int, priorStop: CpsVoidFuture, re
   let writing = gMagnetWrites.getOrDefault(id)
   gClients.del(id)
   gClientRates.del(id)
+  gClientMaps.del(id)
   gClientRuns.del(id)
   if tc != nil:
     queue.stoppingClients[id] = tc
@@ -4190,6 +4244,7 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
           endingClients.add((id, c, gClientRuns.getOrDefault(id)))
         gClients.clear()
         gClientRates.clear()
+        gClientMaps.clear()
         gClientRuns.clear()
         for ending in endingClients:
           ending.client.requestFinalStop()
@@ -4231,6 +4286,8 @@ type ProcessResult = object
 
 proc clearActivity(ts: var TorrentState) =
   ts.clientActive = false
+  # A resumed transfer may reuse this library ID and piece count.
+  ts.mapCapturedAt = getMonoTime().ticks
   ts.trackerExchangeReport = ""
   if ts.completion != nil: ts.completion.pendingSelections = 0
   ts.requests = ""
@@ -4513,11 +4570,13 @@ proc applyPeerRead(ts: var TorrentState, evt: var UiEvent): uint32 =
              else: ""
     result = dmTorrents or dmStatus
   if ts.peerCount != count or ts.protocol.utpPeers != evt.protocol.utpPeers or
+      ts.protocol.webTorrentPeers != evt.protocol.webTorrentPeers or
       ts.protocol.tcpPeers != evt.protocol.tcpPeers or
       ts.protocol.holepunchActive != evt.protocol.holepunchActive:
     ts.peerCount = count
     ts.protocol.utpPeers = evt.protocol.utpPeers
     ts.protocol.tcpPeers = evt.protocol.tcpPeers
+    ts.protocol.webTorrentPeers = evt.protocol.webTorrentPeers
     ts.protocol.holepunchActive = evt.protocol.holepunchActive
     result = result or dmTorrents
   if details:
@@ -4528,9 +4587,15 @@ proc applyPeerRead(ts: var TorrentState, evt: var UiEvent): uint32 =
     gPeerSnapshots.del(ts.id)
     result = result or dmPeers
 
+proc currentMapSample(ts: TorrentState, evt: UiEvent): bool {.inline.} =
+  evt.mapCapturedAt == 0 or evt.mapCapturedAt >= ts.mapCapturedAt
+
 proc applyMapSample(ts: var TorrentState, evt: var UiEvent): uint32 =
   # Selection always publishes all three fields. Between selections a
   # block request should not retransmit every piece or every peer count.
+  if evt.kind == uiProgress and evt.totalPieces == 0: return
+  if not currentMapSample(ts, evt): return
+  if evt.mapCapturedAt != 0: ts.mapCapturedAt = evt.mapCapturedAt
   if evt.pieceMapData.len > 0:
     if evt.kind == uiPieceMap and evt.pieceMapData.isExactStrip(ts.pieceCount) and
         ts.pieceStrip != evt.pieceMapData:
@@ -4545,7 +4610,13 @@ proc applyMapSample(ts: var TorrentState, evt: var UiEvent): uint32 =
     # No exact map in this sample. Discard any older full copy instead of
     # guessing the positions from an aggregate strip.
     ts.pieceMapData = ""
-  if ts.availability != evt.availability:
+  # A hidden progress sample often has no overlay. It must not erase the
+  # last swarm snapshot or a fresher direct read. Release oversized off-tab
+  # copies when the working set shrinks as more transfers become active.
+  let hasCounts = evt.kind == uiPieceMap or evt.snapshotMask == dmPieceMap or
+                  evt.availability.len > 0
+  if (hasCounts or (evt.mapWarmBudget > 0 and ts.availability.len > evt.mapWarmBudget)) and
+      ts.availability != evt.availability:
     ts.availability = move evt.availability
     result = result or dmPieceAvailability
   if ts.requests != evt.requests:
@@ -4728,6 +4799,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
       var dirtyForEvent = case evt.kind
         of uiConnection, uiNetworkReady: dmConnectionReply
         of uiClientReady, uiPausedMetadata: dmTorrents or dmFiles or dmTrackers or dmPieceMap
+        of uiMagnetTrackers: dmTorrents or dmTrackers
         of uiVolumeChecked, uiClientError, uiAutoPausing, uiTorrentPaused, uiRechecking, uiRechecked,
            uiTorrentStarted, uiCompleted,
            uiError, uiStopped: dmTorrents or dmStatus
@@ -4836,6 +4908,13 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
           if evt.torrentId == gSelectedTorrentId: selectedAffected = true
 
       # --- Lock-free mutation events (state changes from event loop) ---
+      of uiMagnetTrackers:
+        let row = findTorrentById(evt.torrentId)
+        if row == nil or row.removalPending or row.infoHash != evt.text3: continue
+        row.trackerTiers = move evt.trackerTiers
+        row[].refreshTrackerList()
+        if gSelectedTorrentId == evt.torrentId and gDetailTab == 3:
+          buildTrackerInfo(row[])
       of uiClientReady, uiPausedMetadata:
         let idx = findTorrentIdx(evt.torrentId)
         if idx >= 0:
@@ -5037,6 +5116,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
       of uiPieceMap:
         let ts = findTorrentById(evt.torrentId)
         if ts != nil and ts.clientActive and not ts.paused and not ts.metadataPending and
+            not ts.pausePending and not ts.removalPending and
             evt.torrentId == gSelectedTorrentId and detailMask(gDetailTab) == dmPieceMap and
             evt.pieceMapData.len == ts.pieceCount:
           dirtyForEvent = applyMapSample(ts[], evt[])
@@ -5056,6 +5136,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
           # A delayed progress event can still update unrelated protocol
           # settings, but must not roll back a newer peer sample.
           evt.protocol.tcpPeers = ts.protocol.tcpPeers
+          evt.protocol.webTorrentPeers = ts.protocol.webTorrentPeers
           evt.protocol.utpPeers = ts.protocol.utpPeers
           evt.protocol.holepunchActive = ts.protocol.holepunchActive
           let previousDownloaded = ts.downloaded
@@ -5064,7 +5145,8 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
             if ts.downloaded != previousDownloaded or ts.uploaded != previousUploaded:
               gRuntime.checkpointPending = true
             dirtyForEvent = dirtyForEvent or dmTorrents
-          if evt.totalPieces > 0 and (ts.pieceStrip != evt.pieceStrip or
+          if evt.totalPieces > 0 and currentMapSample(ts[], evt[]) and
+              (ts.pieceStrip != evt.pieceStrip or
               ts.recentChecks != evt.recentChecks):
             if evt.pieceStrip.isExactStrip(evt.totalPieces) and evt.pieceStrip != ts.pieceStrip:
               dirtyForEvent = dirtyForEvent or dmPieceCells
@@ -5135,10 +5217,13 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
                 ts.scan = (0, 0)
               dirtyForEvent = dirtyForEvent or dmTorrents or dmFiles or dmPieceMap
               sessionChanged = true
-          if evt.totalPieces > 0 and ts.pieceCount != evt.totalPieces:
+          if evt.totalPieces > 0 and ts.pieceCount != evt.totalPieces and
+              currentMapSample(ts[], evt[]):
+            ts.availability = ""
+            ts.requests = ""
             ts.pieceCount = evt.totalPieces
             gRuntime.checkpointPending = true
-            dirtyForEvent = dirtyForEvent or dmTorrents
+            dirtyForEvent = dirtyForEvent or dmTorrents or dmPieceMap
           if evt.floatParam6 > 0 and ts.totalSize != evt.floatParam6:
             ts.totalSize = evt.floatParam6
             gRuntime.checkpointPending = true
@@ -5584,7 +5669,7 @@ proc syncFromRequestFields(payload: ptr uint8, payloadLen: uint32, tag: uint32,
     if (field.fieldId in fldDownloadDir..fldEncryptionMode or
         field.fieldId in fldSuperSeedingDefault..fldIncomingPeersEnabled or
         field.fieldId in [fldPortMappingEnabled, fldPauseAfterDownload, fldMaxConcurrent, fldScheduleRules,
-                          fldIncompleteDir, fldCompletedDir]) and tag != tagSaveSettings and
+                          fldIncompleteDir, fldCompletedDir, fldWebTorrentEnabled]) and tag != tagSaveSettings and
        not (tag == tagSetDownloadDir and field.fieldId == fldDownloadDir):
       continue
     case field.fieldId
@@ -5700,6 +5785,9 @@ proc syncFromRequestFields(payload: ptr uint8, payloadLen: uint32, tag: uint32,
     of fldOptimisticVerificationEnabled:
       if field.valueType == bridgeTypeBool and field.payload.len > 0:
         gRuntime.protocols.optimisticVerificationEnabled = field.payload[0] != 0
+    of fldWebTorrentEnabled:
+      if field.valueType == bridgeTypeBool and field.payload.len == 1:
+        gRuntime.protocols.webTorrentEnabled = field.payload[0] != 0 and webTorrentSupported()
     of fldBlockRacingEnabled:
       if field.valueType == bridgeTypeBool and field.payload.len > 0:
         gRuntime.protocols.blockRacingEnabled = field.payload[0] != 0
@@ -5963,12 +6051,14 @@ proc buildPatchBinary(includeEditableFields: bool, dirtyMask: uint32,
       w.key("protocolPexEnabled"); w.writeBool(ts.protocol.pexEnabled)
       w.key("protocolLsdEnabled"); w.writeBool(ts.protocol.lsdEnabled)
       w.key("protocolUtpEnabled"); w.writeBool(ts.protocol.utpEnabled)
+      w.key("protocolWebTorrentEnabled"); w.writeBool(ts.protocol.webTorrentEnabled)
       w.key("protocolWebSeedEnabled"); w.writeBool(ts.protocol.webSeedEnabled)
       w.key("protocolScrapeEnabled"); w.writeBool(ts.protocol.scrapeEnabled)
       w.key("protocolHolepunchEnabled"); w.writeBool(ts.protocol.holepunchEnabled)
       w.key("protocolEncryptionMode"); w.writeString(ts.protocol.encryptionMode)
       w.key("protocolUtpPeers"); w.writeInt(ts.protocol.utpPeers)
       w.key("protocolTcpPeers"); w.writeInt(ts.protocol.tcpPeers)
+      w.key("protocolWebTorrentPeers"); w.writeInt(ts.protocol.webTorrentPeers)
       w.key("protocolLsdAnnounces"); w.writeInt(ts.protocol.lsdAnnounces)
       w.key("protocolLsdPeers"); w.writeInt(ts.protocol.lsdPeers)
       w.key("protocolLsdLastError"); w.writeString(ts.protocol.lsdLastError)
@@ -6191,6 +6281,8 @@ proc buildPatchBinary(includeEditableFields: bool, dirtyMask: uint32,
     addPatchBoolField(fields, fldDhtSampleRepliesEnabled, gRuntime.protocols.dhtSampleRepliesEnabled)
     addPatchBoolField(fields, fldOptimisticVerificationEnabled, gRuntime.protocols.optimisticVerificationEnabled)
     addPatchBoolField(fields, fldBlockRacingEnabled, gRuntime.protocols.blockRacingEnabled)
+    addPatchBoolField(fields, fldWebTorrentEnabled, gRuntime.protocols.webTorrentEnabled)
+    addPatchBoolField(fields, fldWebTorrentAvailable, webTorrentSupported())
     addPatchBoolField(fields, fldDhtEnabled, gDhtEnabled)
     addPatchBoolField(fields, fldPexEnabled, gPexEnabled)
     addPatchBoolField(fields, fldLsdEnabled, gLsdEnabled)
@@ -6999,7 +7091,8 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
     # Return the latest progress sample in the selection patch. Refresh
     # live overlays independently, even if we already have the exact cells.
     if currentDetail == dmPieceMap and
-        (previousDetail != dmPieceMap or actionTag == tagSelectTorrent):
+        (previousDetail != dmPieceMap or previousSelection != gSelectedTorrentId or
+         actionTag == tagSelectTorrent):
       let ts = findTorrentById(gSelectedTorrentId)
       if ts != nil and ts.clientActive and ts.pieceCount > 0 and
           not ts.metadataPending and not ts.pausePending and not ts.removalPending:

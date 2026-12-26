@@ -7,6 +7,12 @@ trap 'rm -rf "$work"' EXIT
 
 app="$work/Swell.app"
 bridge="$app/Contents/Frameworks/libgui_bridge_latest.dylib"
+bridge_flags=(-d:release)
+case ${CPS_WEBTORRENT:-1} in
+  1) bridge_flags+=(-d:cpsWebRtc -d:cpsWebTorrent) ;;
+  0) ;;
+  *) echo "CPS_WEBTORRENT must be 0 or 1" >&2; exit 1 ;;
+esac
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp examples/gui/torrent/assets/AppIcon.icns "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
@@ -31,7 +37,7 @@ if [[ -n ${SWELL_SPARKLE_DIR:-} ]]; then
 fi
 xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
   "${flags[@]}" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
-nim c -d:release --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
+nim c "${bridge_flags[@]}" --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
   --passL:-Wl,-install_name,@rpath/libgui_bridge_latest.dylib \
   --nimcache:"$work/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim
 
@@ -46,7 +52,6 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
   <key>CFBundleName</key><string>Swell</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -54,6 +59,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+plutil -insert CFBundleShortVersionString -string "$(bash scripts/swell_version.sh)" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Merge examples/gui/torrent/assets/OpenHandlers.plist' "$app/Contents/Info.plist"
 if [[ -n ${GITHUB_RUN_NUMBER:-} ]]; then
   plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Contents/Info.plist"

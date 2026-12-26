@@ -1,5 +1,6 @@
 ## Exercise preview, file choices, persisted priorities and verified playback
 ## through the real command thread. No public trackers or router discovery.
+## -d:testPublicMagnet opts into fetching Sintel's HTTPS metadata only.
 import std/tempfiles
 import cps/bittorrent/sha1 as digests
 include ../../examples/gui/torrent/bridge
@@ -142,6 +143,24 @@ proc previewChecks() =
       result = issue(tagPoll, capabilities = flags).stringValue(id,
         if binary: bridgeTypeMessage else: bridgeTypeString)
       doAssert gRuntime.addPreviewError.len == 0, gRuntime.addPreviewError
+
+  when defined(testPublicMagnet):
+    const sintelHash = "08ada5a7a6183aae1e09d831df6748d566095a10"
+    const sintel = "magnet:?xt=urn:btih:" & sintelHash &
+      "&dn=Sintel&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F" &
+      "&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent"
+    issue(tagPreviewTorrent, [input(fldAddTorrentPath, ""), input(fldAddMagnetLink, sintel)])
+    let response = parseJson(awaitField(fldAddPreviewJSON))
+    doAssert response["infoHash"].getStr == sintelHash and response["files"].len > 0
+    let checked = loadMagnetInfo(root, parseMagnet(sintel))
+    doAssert checked != nil and checked.announceList.len == 8 and checked.urlList.len == 1
+    var secure = 0
+    for tier in checked.announceList:
+      for url in tier:
+        if url.startsWith("wss://"): inc secure
+    doAssert secure == 3 and gTorrents.len == 0 and not dirExists(folder / "Sintel")
+    issue(tagCancelPreview)
+    echo "PASS: Sintel preview cached all eight tracker tiers including three WSS trackers"
 
   issue(tagPreviewTorrent, [input(fldAddTorrentPath, source)])
   issue(tagCancelPreview)

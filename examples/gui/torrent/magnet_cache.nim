@@ -4,6 +4,8 @@
 import std/[os, strutils]
 import cps/bittorrent/[metainfo, metadata, sha1, utils]
 import ./atomic_save
+when declared(MagnetSourceHints):
+  import cps/bittorrent/[bencode, magnet_sources]
 
 const MaxCachedBytes = 64 * 1024 * 1024
 const LayerHeader = "CPS52\x01"
@@ -50,22 +52,103 @@ proc decodeEntry(hash: string, data: sink string): ref TorrentMetainfo {.gcsafe.
     if result.info.metaVersion == 2: return nil
   result.rawInfoDict = move data
 
-proc cacheMagnetInfo*(root, hash, raw, layers: string): bool {.gcsafe.} =
+proc saveEntry(path, hash, raw, layers: string): ref TorrentMetainfo {.gcsafe.} =
   ## Called once on the blocking pool after metadata exchange. Publish an
   ## atomic, owner-only file and retain any previous copy on write failure.
-  let path = cachePath(root, hash)
   if path.len == 0 or raw.len notin 1..MaxCachedBytes or layers.len > MaxCachedBytes - raw.len:
-    return false
-  try:
-    let data = if layers.len > 0: LayerHeader & "d4:info" & raw & "12:piece layers" & layers & "e"
-               else: raw
-    if data.len > MaxCachedBytes: return false
-    let parsed = decodeEntry(hash, data)
-    if parsed == nil or parsed.rawInfoDict != raw: return false
-    savePrivateFile(path, data)
-    result = true
-  except CatchableError:
-    result = false
+    return
+  let data = if layers.len > 0: LayerHeader & "d4:info" & raw & "12:piece layers" & layers & "e"
+             else: raw
+  if data.len > MaxCachedBytes: return
+  let parsed = decodeEntry(hash, data)
+  if parsed == nil or parsed.rawInfoDict != raw: return
+  savePrivateFile(path, data)
+  result = parsed
+
+when declared(MagnetSourceHints):
+  const MaxSourceBytes = 160 * 1024
+
+  proc encodedHints(hash: string, hints: MagnetSourceHints): string =
+    # Never save the exact source URL, direct magnet parameters, manual
+    # overrides or peer suggestions. Only the engine's public hints qualify.
+    let clean = sanitizeMagnetHints(hints)
+    if clean.sourceKey.len == 0 or (clean.trackerTiers.len == 0 and clean.webSeeds.len == 0):
+      return
+    let entry = bDict()
+    entry["hash"] = bStr(hash.toLowerAscii)
+    entry["source"] = bStr(clean.sourceKey)
+    let tiers = bList()
+    for tier in clean.trackerTiers:
+      let row = bList()
+      for url in tier: row.listVal.add(bStr(url))
+      tiers.listVal.add(row)
+    entry["trackers"] = tiers
+    let seeds = bList()
+    for url in clean.webSeeds: seeds.listVal.add(bStr(url))
+    entry["seeds"] = seeds
+    result = encode(entry)
+
+  proc loadHints(path, key: string): MagnetSourceHints =
+    # This file is optional. Bind it to the verified topic here and let
+    # applyMagnetHints validate the source digest and each URL on every use.
+    try:
+      if not fileExists(path): return
+      let file = open(path, fmRead)
+      defer: file.close()
+      let size = file.getFileSize()
+      if size notin 1..MaxSourceBytes: return
+      var data = newString(int(size))
+      if file.readBuffer(addr data[0], data.len) != data.len: return
+      let entry = decode(data)
+      if entry.requireStr("hash") != key.toLowerAscii: return
+      let tiers = entry.getOrDefault("trackers")
+      let seeds = entry.getOrDefault("seeds")
+      if tiers == nil or tiers.kind != bkList or tiers.listVal.len > 128 or
+          seeds == nil or seeds.kind != bkList or seeds.listVal.len > 16: return
+      var hints = MagnetSourceHints(sourceKey: entry.requireStr("source"))
+      var remaining = 128
+      for tier in tiers.listVal:
+        if tier.kind != bkList or tier.listVal.len notin 1..remaining: return
+        remaining -= tier.listVal.len
+        var row: seq[string]
+        for item in tier.listVal:
+          if item.kind != bkStr or item.strVal.len notin 1..480: return
+          row.add(item.strVal)
+        hints.trackerTiers.add(move row)
+      for item in seeds.listVal:
+        if item.kind != bkStr or item.strVal.len notin 1..2048: return
+        hints.webSeeds.add(item.strVal)
+      result = move hints
+    except CatchableError:
+      discard
+
+  proc cacheMagnetInfo*(root, hash, raw, layers: string, hints: MagnetSourceHints): bool {.gcsafe.} =
+    ## Publish the authenticated metadata first. A failed supplemental
+    ## write must not make the file list unavailable.
+    try:
+      let path = cachePath(root, hash)
+      let parsed = saveEntry(path, hash, raw, layers)
+      if parsed == nil: return false
+      let sidecar = path.changeFileExt("sources")
+      let data = if parsed.info.isPrivate: "" else: encodedHints(hash, hints)
+      if data.len == 0:
+        removeFile(sidecar)
+      elif data.len <= MaxSourceBytes:
+        savePrivateFile(sidecar, data)
+      else:
+        return false
+      result = true
+    except CatchableError:
+      result = false
+
+proc cacheMagnetInfo*(root, hash, raw, layers: string): bool {.gcsafe.} =
+  when declared(MagnetSourceHints):
+    cacheMagnetInfo(root, hash, raw, layers, MagnetSourceHints())
+  else:
+    try:
+      result = saveEntry(cachePath(root, hash), hash, raw, layers) != nil
+    except CatchableError:
+      result = false
 
 proc cacheMagnetInfo*(root, hash, raw: string): bool {.gcsafe.} =
   ## Store a v1 magnet's exact info dictionary without piece layers.
@@ -105,10 +188,17 @@ when declared(MagnetLink):
     if not magnet.hasV1:
       if result.info.metaVersion != 2 or magnet.infoHashV2.truncated != magnet.infoHash: return nil
       result.info.infoHash = magnet.infoHash
+    when declared(MagnetSourceHints):
+      var hints: MagnetSourceHints
+      if not result.info.isPrivate and magnet.exactSources.len > 0:
+        let key = magnet.magnetCacheKey
+        hints = loadHints(cachePath(root, key).changeFileExt("sources"), key)
+      result[].applyMagnetHints(magnet, hints)
 
 proc removeMagnetInfo*(root, hash: string) {.gcsafe.} =
   ## Only remove this application's derived cache entry, never the payload.
   let path = cachePath(root, hash)
   if path.len == 0: return
-  try: removeFile(path)
-  except OSError: discard
+  for file in [path, path.changeFileExt("sources")]:
+    try: removeFile(file)
+    except OSError: discard

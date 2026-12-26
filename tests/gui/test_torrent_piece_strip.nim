@@ -7,6 +7,37 @@ proc manager(count: int): PieceManager =
   newPieceManager(TorrentInfo(name: "strip", pieceLength: 1,
     pieces: repeat('x', 20 * count), totalLength: count.int64))
 
+block boundedAvailability:
+  let budget = mapBudgetPerTransfer(16)
+  doAssert budget * 16 <= 1024 * 1024
+  doAssert mapBudgetPerTransfer(1) == 256 * 1024
+  var copies = newSeq[int](budget)
+  copies[^1] = 62
+  doAssert encodeAvailability(copies, budget) == repeat('A', budget - 1) & "+"
+  doAssert encodeAvailability(copies, budget - 1) == ""
+  copies[^1] = 63
+  doAssert encodeAvailability(copies, budget) == ""
+  doAssert encodeAvailability(copies) == ":" & repeat('A', budget * 2 - 1) & "/"
+  doAssert encodeAvailability([0, 62, 4096], 9) == ""
+  doAssert encodeAvailability([0, 62, 4096], 10) == ":AAAAA+BAA"
+  doAssert encodeAvailability([63, 1, 0], 7) == ":A/ABAA"
+  echo "PASS: bounded first-frame heatmaps and exact wide count fallback"
+
+when declared(restoreVerifiedPiece):
+  block completeMap:
+    let pm = manager(2048)
+    for i in 0..<pm.totalPieces: pm.restoreVerifiedPiece(i)
+    var maps: PieceMapCache
+    doAssert maps.sampleMap(pm, 1, true) == repeat('3', pm.totalPieces)
+    doAssert snapshotPieces(pm) == repeat('3', pm.totalPieces)
+    pm.resetPiece(123)
+    doAssert pm.receiveBlock(123, 0, "x")
+    pm.markOptimistic(123)
+    pm.applyOptimisticVerification(123, true)
+    when compiles(pm.pieces[123].optimisticVerified):
+      doAssert snapshotPieces(pm)[123] == '6'
+      doAssert maps.sampleMap(pm, 1, true)[123] == '6'
+
 block exactPositions:
   doAssert isExactStrip("0123456", 7)
   doAssert not isExactStrip("", 0)

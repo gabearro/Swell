@@ -169,11 +169,11 @@ proc sampleConnection(client: TorrentClient, p: PeerConn): ConnectionSample =
   result.address = p.cachedAddr
   result.ip = p.ip
   result.direction = if p.inbound: "Incoming" else: "Outgoing"
-  result.transport = if p.transport == ptUtp: "uTP" else: "TCP"
+  result.transport = peerTransportLabel(p.transport)
   # A late CONNECT can change the route while the inspector stays open.
   # The direction records who accepted the socket and never changes.
   result.holepunched = p.transport == ptUtp and p.livePeerSource == srcHolepunch
-  result.encryption = if p.mseEncrypted: "MSE · RC4" else: "Plaintext"
+  result.encryption = peerEncryptionLabel(p.transport, p.mseEncrypted)
   result.remotePort = int(p.remoteListenPort)
   result.choking = p.amChoking
   result.choked = p.peerChoking

@@ -330,7 +330,7 @@ private struct TransferConnectionEditor: View {
     }
 
     @ViewBuilder private var trackerEditor: some View {
-        Text("Enter one HTTP, HTTPS or UDP tracker per line. Separate tiers with a blank line.")
+        Text("Enter one HTTP, HTTPS, UDP, WS or WSS tracker per line. Separate tiers with a blank line.")
             .font(.callout).foregroundStyle(.secondary)
         TextEditor(text: $editor)
             .font(.system(.body, design: .monospaced))

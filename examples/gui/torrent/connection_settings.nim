@@ -152,6 +152,10 @@ proc prepareNetwork*(p: ConnectionProfile): PreparedNetwork {.gcsafe.} =
 proc constrained*(p: ConnectionProfile): bool =
   p.error.len > 0 or p.bindInterface.len > 0 or p.bindAddress.len > 0 or p.proxyKind != 0
 
+func allowsWebTorrent*(p: ConnectionProfile): bool =
+  # ICE must not create a peer path outside the selected route or IP list.
+  not p.constrained and p.blocklistPath.len == 0
+
 proc applyNetwork*(network: PreparedNetwork, cfg: var ClientConfig, root: string) =
   if network == nil: return
   let p = network.profile
@@ -166,6 +170,8 @@ proc applyNetwork*(network: PreparedNetwork, cfg: var ClientConfig, root: string
   when compiles(cfg.peerCacheDir):
     if p.persistPeers and p.proxyKind == 0: cfg.peerCacheDir = root / "Peers"
     else: cfg.peerCacheDir = ""
+  when compiles(cfg.enableWebTorrent):
+    cfg.enableWebTorrent = cfg.enableWebTorrent and p.allowsWebTorrent
   if p.constrained:
     cfg.enableLsd = false
     cfg.sharedNatMgr = nil
@@ -192,7 +198,7 @@ proc decodeTiers*(node: JsonNode): seq[seq[string]] =
     result.add(move(urls))
   when declared(validateTrackerTiers):
     if not validateTrackerTiers(result):
-      invalid("Use valid HTTP, HTTPS or UDP tracker addresses, one per line.")
+      invalid("Use valid HTTP, HTTPS, UDP, WS or WSS tracker addresses, one per line.")
   else:
     if result.len > 0: invalid("Tracker editing requires an updated engine.")
 

@@ -45,7 +45,14 @@ extension PeerInfo {
         return usesIPv6 ? "Incoming IPv6" : "Incoming IPv4"
     }
 
-    var holepunched: Bool { source == "Holepunch" }
+    var holepunched: Bool { source == "Holepunch" && transport != "WebRTC" }
+    var isEncrypted: Bool { transport == "WebRTC" || flags.contains("E") }
+    var encryptionDescription: String {
+        if transport == "WebRTC" {
+            return flags.contains("E") ? "Encrypted with DTLS and MSE" : "Encrypted with DTLS"
+        }
+        return flags.contains("E") ? "Encrypted" : "Unencrypted"
+    }
 
     // A capabilities cell owns the flag description. Speeds have separate
     // accessible cells, so rate ticks need not redraw the icons.
@@ -74,7 +81,7 @@ extension PeerInfo {
         if flags.contains("T") { attributes.append("uTP supported") }
         if flags.contains("P") { attributes.append("Peer exchange supported") }
         if flags.contains("X") { attributes.append("Tracker exchange advertised") }
-        attributes.append(flags.contains("E") ? "Encrypted" : "Unencrypted")
+        attributes.append(encryptionDescription)
         return attributes.joined(separator: ", ")
     }
 }
@@ -431,10 +438,17 @@ extension Torrent {
         if protocolPexEnabled { names.append("PEX") }
         if protocolLsdEnabled { names.append("LSD") }
         if protocolUtpEnabled { names.append("uTP") }
+        if protocolWebTorrentEnabled { names.append("WebTorrent") }
         if protocolWebSeedEnabled { names.append("Web seeds") }
         if protocolScrapeEnabled { names.append("Scrape") }
         if protocolHolepunchEnabled { names.append("Hole punching") }
         return names.isEmpty ? "None" : names.joined(separator: " · ")
+    }
+
+    var transportLabel: String {
+        let native = "uTP \(protocolUtpPeers) / TCP \(protocolTcpPeers)"
+        guard protocolWebTorrentEnabled || protocolWebTorrentPeers > 0 else { return native }
+        return native + " / WebRTC \(protocolWebTorrentPeers)"
     }
 
     var showsLsdFlag: Bool {
@@ -538,7 +552,7 @@ extension Torrent {
 
     var showsProtocolFlags: Bool {
         (state == "downloading" || state == "seeding" || state == "selected") &&
-        (protocolPexEnabled || showsLsdFlag || protocolUtpEnabled || protocolHolepunchEnabled)
+        (protocolPexEnabled || showsLsdFlag || protocolUtpEnabled || protocolWebTorrentEnabled || protocolHolepunchEnabled)
     }
 
     var trackerSeedLabel: String {
@@ -548,6 +562,15 @@ extension Torrent {
 
 extension TrackerInfo {
     var hasProblem: Bool { status != "disabled" && !errorText.isEmpty }
+
+    var webTorrentHint: String? {
+        let prefix = url.prefix(6).lowercased()
+        guard prefix.hasPrefix("ws://") || prefix == "wss://" else { return nil }
+        if status == "disabled" {
+            return "Check Settings → BitTorrent → WebTorrent. Requires a public v1 or hybrid transfer with no proxy, network binding, IP blocklist or forced RC4 encryption."
+        }
+        return prefix == "wss://" ? "WebTorrent tracker using secure WebSockets." : "WebTorrent tracker using unencrypted WebSockets."
+    }
 
     var announceTiming: String {
         timing("announce", lastAnnounce, nextAnnounce)
