@@ -18,8 +18,19 @@ bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
 swift="$work/generated/Swell/App/Generated"
 # The standalone compiler doesn't have Xcode's SwiftUI preview plug-in.
 sed -i '' '/^#Preview {$/,/^}$/d' "$swift/GUI.generated.swift"
+flags=(-target "$(uname -m)-apple-macosx14.0")
+if [[ -n ${SWELL_SPARKLE_DIR:-} ]]; then
+  # A local source build must never silently replace itself with a preview.
+  [[ ${GITHUB_RUN_NUMBER:-} =~ ^[1-9][0-9]*$ && ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || {
+    echo "Sparkle requires a release build number and commit." >&2
+    exit 1
+  }
+  ditto "$SWELL_SPARKLE_DIR/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+  cp "$SWELL_SPARKLE_DIR/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
+  flags+=(-F "$SWELL_SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+fi
 xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
-  -target "$(uname -m)-apple-macosx14.0" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
+  "${flags[@]}" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
 nim c -d:release --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
   --passL:-Wl,-install_name,@rpath/libgui_bridge_latest.dylib \
   --nimcache:"$work/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim
@@ -47,6 +58,19 @@ PLIST
 if [[ -n ${GITHUB_RUN_NUMBER:-} ]]; then
   plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Contents/Info.plist"
   plutil -insert CPSBuildCommit -string "$GITHUB_SHA" "$app/Contents/Info.plist"
+fi
+if [[ -n ${SWELL_SPARKLE_DIR:-} ]]; then
+  plist="$app/Contents/Info.plist"
+  plutil -insert SUFeedURL -string https://github.com/gabearro/Swell/releases/download/preview/appcast.xml "$plist"
+  plutil -insert SUPublicEDKey -string "$(cat scripts/sparkle_public_key.txt)" "$plist"
+  for option in SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier \
+                SUEnableAutomaticChecks SUAutomaticallyUpdate; do
+    plutil -insert "$option" -bool YES "$plist"
+  done
+  plutil -insert SUEnableSystemProfiling -bool NO "$plist"
+  # Ad hoc app signatures do not establish developer identity. Do not fall
+  # back to unsigned feeds or a replacement update key after a timeout.
+  plutil -insert SUSignedFeedFailureExpirationInterval -integer 0 "$plist"
 fi
 # Use a persistent developer identity for both binaries when configured.
 # The default ad hoc build works with just Command Line Tools.

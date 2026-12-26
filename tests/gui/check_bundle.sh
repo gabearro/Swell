@@ -38,6 +38,30 @@ for size in 16 32 128 256 512; do
   done
 done
 echo "PASS: app signature, bridge, torrent and magnet handlers, and ten icon representations"
+framework="$contents/Frameworks/Sparkle.framework"
+sparkle_lib=@rpath/Sparkle.framework/Versions/B/Sparkle
+plist="$contents/Info.plist"
+if [[ -n ${SWELL_SPARKLE_DIR:-} || -d "$framework" ]]; then
+  test -s "$contents/Resources/Sparkle-LICENSE.txt"
+  codesign --verify --deep --strict "$framework"
+  lipo "$framework/Sparkle" -verify_arch "$(uname -m)"
+  otool -L "$contents/MacOS/Swell" | awk '{print $1}' | grep -Fx "$sparkle_lib" >/dev/null
+  otool -l "$contents/MacOS/Swell" | grep -F 'path @executable_path/../Frameworks (offset' >/dev/null
+  test "$(plutil -extract SUFeedURL raw "$plist")" = https://github.com/gabearro/Swell/releases/download/preview/appcast.xml
+  test "$(plutil -extract SUPublicEDKey raw "$plist")" = "$(cat scripts/sparkle_public_key.txt)"
+  test "$(plutil -extract SUSignedFeedFailureExpirationInterval raw "$plist")" = 0
+  test "$(plutil -extract SUEnableSystemProfiling raw "$plist")" = false
+  for option in SUVerifyUpdateBeforeExtraction SURequireSignedFeed SURequireFeedBundleIdentifier \
+                SUEnableAutomaticChecks SUAutomaticallyUpdate; do
+    test "$(plutil -extract "$option" raw "$plist")" = true
+  done
+  if [[ -n ${GITHUB_RUN_NUMBER:-} ]]; then
+    test "$(plutil -extract CFBundleVersion raw "$plist")" = "$GITHUB_RUN_NUMBER"
+  fi
+  echo "PASS: embedded Sparkle, signed feed and archive verification, automatic updates"
+else
+  ! plutil -extract SUFeedURL raw "$plist" >/dev/null 2>&1 || exit 1
+fi
 if [[ ${2:-} == --portable ]]; then
   cmp LICENSE "$contents/Resources/LICENSE.txt"
   test -s "$contents/Resources/OpenSSL-LICENSE.txt"
@@ -50,6 +74,7 @@ if [[ ${2:-} == --portable ]]; then
     while IFS= read -r library; do
       case "$library" in
         /usr/lib/*|/System/Library/*|@rpath/libgui_bridge_latest.dylib) ;;
+        "$sparkle_lib") test -d "$framework" && test "$file" = "$contents/MacOS/Swell" || exit 1 ;;
         *) echo "Unexpected dependency $library in $file" >&2; exit 1 ;;
       esac
     done < "$work/libraries"

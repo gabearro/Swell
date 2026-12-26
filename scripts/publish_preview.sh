@@ -5,23 +5,28 @@ if [[ $GITHUB_EVENT_NAME != push || $GITHUB_REF != refs/heads/master ]]; then
   echo "Only a master push can update the preview." >&2
   exit 1
 fi
+scripts=$(cd "$(dirname "$0")" && pwd)
 cd "${1:?pass the directory containing the tested artifact}"
 tag=preview
 title="Swell for macOS · Rolling Preview"
 archive=Swell-macOS-arm64.zip
 legacy_title="CpsTorrent for macOS · Rolling Preview"
 legacy_archive=CpsTorrent-macOS-arm64.zip
-sha=$(sha256sum "$archive" | cut -d' ' -f1)
+sha=$(shasum -a 256 "$archive" | cut -d' ' -f1)
 if [[ $(cat "$archive.sha256") != "$sha  $archive" ]]; then
   echo "Checksum does not match the tested archive." >&2
   exit 1
 fi
+xcrun swift "$scripts/verify_preview.swift" "$PWD" "$scripts/sparkle_public_key.txt" "$GITHUB_RUN_NUMBER"
 url="$GITHUB_SERVER_URL/$GH_REPO"
 cat > notes.md <<EOF
 **Apple silicon · macOS 14 or later**
 
 Download **$archive**, unzip it and move **Swell.app** to Applications.
 If you’re upgrading from CpsTorrent, quit it before launching Swell. Swell uses your existing library and settings.
+
+After this installation, use **Swell → Check for Updates…** or **Settings → General → Software Update**.
+Automatic updates check daily and install on quit. Swell verifies the signed update feed and ZIP before extraction.
 
 This preview is ad hoc signed. It has no Developer ID signature or Apple notarization.
 macOS may block it on first launch.
@@ -66,6 +71,11 @@ fi
 gh release download "$tag" --pattern "$archive" --pattern "$archive.sha256" --dir check
 cmp "$archive.sha256" "check/$archive.sha256"
 cmp "$archive" "check/$archive"
+# Publish the signed feed last so it never advertises an unverified upload.
+gh release upload "$tag" appcast.xml --clobber
+gh release download "$tag" --pattern appcast.xml --dir check
+cmp appcast.xml check/appcast.xml
+xcrun swift "$scripts/verify_preview.swift" "$PWD/check" "$scripts/sparkle_public_key.txt" "$GITHUB_RUN_NUMBER"
 if [[ -n $current ]]; then
   if [[ $current != "$GITHUB_SHA" ]]; then
     gh api --method PATCH "$ref" -f sha="$GITHUB_SHA" -F force=false --silent

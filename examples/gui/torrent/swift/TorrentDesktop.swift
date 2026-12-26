@@ -115,6 +115,9 @@ final class TorrentDesktop: NSObject, ObservableObject {
         showWindow = openWindow
         guard self.store !== store else { return }
         self.store = store
+        #if canImport(Sparkle)
+        SwellUpdates.shared.start()
+        #endif
         subscriptions.removeAll()
         alerts = TransferAlerts()
         updateMenuBar()

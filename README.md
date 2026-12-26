@@ -32,6 +32,26 @@ The preview includes OpenSSL and needs no separate compiler or Homebrew
 installation. It is **ad hoc signed** and has no Apple Developer ID
 signature or notarization. macOS may block it on first launch.
 
+### Keeping Swell up to date
+
+Choose **Swell → Check for Updates…** to check the rolling preview now.
+In **Settings → General → Software Update**, you can see the build and
+commit, disable automatic checks or keep checks on and download manually.
+By default, Swell checks GitHub daily, downloads new previews in the
+background and installs them when you quit. You can also install and
+relaunch from the update dialog. Closing the window may leave Swell running.
+
+Install this preview manually once if your current copy lacks the update
+command. Local development builds show **View GitHub Releases…** instead
+and leave your locally built app in place.
+
+Swell uses [Sparkle](https://sparkle-project.org/) to verify the signed
+[update feed](https://github.com/gabearro/Swell/releases/download/preview/appcast.xml)
+and the ZIP with a public key embedded in the installed app. It requires a
+matching bundle ID and checks the archive signature before extraction.
+The initial download still needs the checks above. Updates contact GitHub
+separately from torrent traffic. Sparkle system profiling is off.
+
 ### Upgrading from CpsTorrent
 
 **Quit CpsTorrent with ⌘Q before opening Swell.** Closing the window can
@@ -162,10 +182,23 @@ in `out/preview/`. The [CI workflow](.github/workflows/ci.yml) updates
 the GitHub prerelease after a successful push build on `master`.
 Pull requests produce a downloadable Actions artifact.
 
+The official workflow also downloads a [pinned Sparkle build](scripts/fetch_sparkle.sh)
+and links it into the app. It uses the CI run number for `CFBundleVersion`.
+Only the release job receives the `SWELL_SPARKLE_PRIVATE_KEY` Actions secret.
+It signs the tested ZIP and generates `appcast.xml`. Before announcing a
+build, it downloads the uploaded files again and [checks both signatures](scripts/verify_preview.swift)
+against the [public key](scripts/sparkle_public_key.txt). A missing or
+mismatched key stops publication. Losing the signing key would require
+users to install a new trusted build manually.
+
 ## Navigate the Mac app
 
 The default **Torrent Sidebar** shows a transfer’s name, progress strip,
 status and speed together. Filter the list by name, hash, status or tag.
+Live speeds and peer counts use the same sample as **Peers**. The totals
+include peers hidden by a filter and any HTTP seed traffic, which has no
+peer row. Rates use unrounded values, so adding rounded labels can give
+a slightly different total.
 Open **Actions** (the ellipsis beside Pause or Resume) for the current
 selection. Drag the divider to resize the sidebar or hide it to give the
 selected torrent the full window. Click the gear to reopen Settings, or
@@ -354,6 +387,13 @@ queued, then useful replies earn the next group.
   between samples leaves a gap. Choose **Sampling** in the event list to
   check for late network timers, missing samples or delayed updates.
 - **Pieces** switches between state, availability and outstanding requests.
+  **Availability** counts copies reported by currently connected peers.
+  Gray means no peer reports a copy, including when you have the piece
+  yourself. The strongest blue marks the rarest available pieces. Lighter
+  contrast marks more common pieces. If every available piece has the same
+  count, they share one shade. Hover over a tile for the exact count.
+  The scale changes with the swarm. Normal downloads favor partial work and
+  rare pieces, so a group of scarce pieces can fill in together.
   Auto zoom enlarges small grids. Use **Next active**, jump to a one-based
   piece number or select a tile and press the arrow keys to inspect its files,
   contributors and recent verification time when available.
@@ -650,7 +690,8 @@ network,country,provider
   persists for this torrent. Use **Peers → Options** to unban it or set a
   connection maximum. A blank limit inherits the global setting.
 - **Options** also controls initial seeding, share mode and tracker exchange.
-  Initial seeding waits for evidence that individual pieces are spreading
+  Initial seeding offers pieces with the fewest reported copies first.
+  It waits for evidence that individual pieces are spreading
   and can stall with one downloader. Share mode downloads a demanded piece
   at a time to target an upload ratio. It can leave the transfer incomplete.
   Changing these modes reconnects an active transfer.

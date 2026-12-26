@@ -304,6 +304,9 @@ struct TorrentMenuCommands: Commands {
     @FocusedValue(\.torrentLibrary) private var library
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            SwellUpdateButton()
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") { TorrentSettingsWindow.open(store) }
                 .keyboardShortcut(",", modifiers: .command)

@@ -3,6 +3,41 @@
 Swell was previously called CpsTorrent. Historical results retain the
 bundle name used in each test. Current builds produce `out/Swell.app`.
 
+## December 26, 2026 — Updates, peer rates and piece selection
+
+The [update controls test](tests/gui/run_swell_update_tests.sh) runs Sparkle
+inside a disposable macOS app with a separate bundle ID and preferences.
+The [signing test](tests/gui/run_swell_feed_tests.sh) signs a copy of the
+app with a temporary key. It checks the feed, build number, hardware,
+target OS and archive, then rejects changed metadata and an altered ZIP
+of the same size. Neither test needs the release key.
+
+A separate loopback test used Sparkle 2.11.1 with two ad hoc signed builds
+of a disposable app. Build 1 downloaded build 2 and scheduled installation
+on quit. After normal termination, the new bundle passed code signature
+verification and opened as build 2. Separate tests with an edited feed,
+altered ZIP, wrong bundle ID and unchanged version all left build 1 intact.
+
+For the [transport test](tests/gui/loopback_transport_store.swift), the
+same transfer remained selected in Peers while a libtorrent 2.0.15 seed
+served 96 MiB over TCP and again over uTP. Before the sidebar and peer rows
+shared a rate sample, 8 of 9 TCP readings and 12 of 13 uTP readings differed
+by more than 1 B/s. The largest difference was 0.66 MiB/s. With the new
+bridge, all 9 TCP and 10 uTP readings matched. Both files passed a byte
+comparison. Four [relay tests](tests/gui/loopback_peer_store.swift) also
+checked that the table and sidebar agreed during nonzero uploads, including
+IPv4 and IPv6 with TCP listening disabled.
+
+An [engine replay](https://github.com/gabearro/cps-bittorrent/blob/85566dcf630335498c7c2bb172b483f9432d0d94/benchmarks/piece_distribution.nim)
+exercised 640 refills on 18,741 pieces of 256 KiB. With uniform availability
+and a peer suggesting consecutive low indices, the old picker selected all
+640 pieces in the first tenth. The updated picker selected 103 there in one
+run and used all ten regions. Exact counts vary with randomized ties. When
+only the last 30% had a single copy, the updated picker chose all 640 from
+that region, even with repeated suggestions for more common pieces.
+The [heatmap tests](tests/gui/test_torrent_activity.swift) cover missing
+copies, ties, different swarm sizes and exact counts above 62.
+
 ## December 26, 2026 — One-second chart sampling
 
 A peer change used to restart the one-second progress timer. If the

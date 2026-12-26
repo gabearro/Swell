@@ -72,6 +72,7 @@ struct TorrentHelp: View {
             case .pieces: [
                 ("Read progress", "The percentage in the transfer table follows the selected files. The strip represents pieces across the whole torrent, including files you skipped."),
                 ("Choose a layer", "In Pieces, choose State for local progress, Availability for how many peers have each piece, or Requests for outstanding blocks. In a short pane, open Piece Summary for counts and the color key."),
+                ("Find rare pieces", "Availability counts connected peers. Gray means none reports a copy. The strongest blue marks the rarest pieces. One shade means all available pieces have the same count. Hover for an exact count. Normal downloads favor rare pieces and work already in progress."),
                 ("Inspect a piece", "Click the grid to pin a piece. Use the arrow keys to move the selection or enter a piece number. Open Details to see file ranges, blocks and sources."),
                 ("Understand amber checks", "Optimistic checks can begin when independent peers agree on sampled blocks. Amber marks a pending check. The client still verifies the full piece before counting it as complete.")
             ]
@@ -83,6 +84,9 @@ struct TorrentHelp: View {
                 ("Troubleshoot a quiet transfer", "Check the queue, selected files and destination drive first. Review Overview for network events, then inspect the trackers and peer history. A trackerless public torrent can use the DHT. Private torrents have stricter discovery rules.")
             ]
             case .settings: [
+                ("Update Swell", SwellBuild.current.supportsUpdates
+                    ? "Choose Swell → Check for Updates. In Settings → General, turn on automatic downloads to install updates when you quit."
+                    : "Choose Swell → View GitHub Releases to download a new build. Find your version in Settings → General."),
                 ("Limit speed or concurrency", "In Settings → Bandwidth, set upload and download limits, the maximum number of simultaneous downloads and a schedule. Use Actions → Transfer Limits for the selected transfers."),
                 ("Adjust upload slots", "In Settings → Network → Connections → Peers, Automatic adjusts the number of recipients for each torrent. Choose Fixed to set a limit. This controls uploads only."),
                 ("Control discovery and incoming peers", "Review discovery defaults in Settings → BitTorrent. Network contains connection settings. NAT controls port mapping and incoming TCP connections. Turning off automatic mapping alone doesn’t block directly reachable IPv6 connections."),

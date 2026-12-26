@@ -42,10 +42,20 @@ jobs:
         run: bash tests/gui/run_swift_tests.sh
       - name: Run remote control and WebKit tests on loopback
         run: bash tests/gui/run_remote_tests.sh --web
+      - name: Verify Sparkle and test update controls in an isolated app
+        if: github.repository == 'gabearro/Swell'
+        run: |
+          export SWELL_SPARKLE_DIR="$RUNNER_TEMP/sparkle"
+          bash scripts/fetch_sparkle.sh "$SWELL_SPARKLE_DIR"
+          bash tests/gui/run_swell_update_tests.sh
+          echo "SWELL_SPARKLE_DIR=$SWELL_SPARKLE_DIR" >> "$GITHUB_ENV"
       - name: Build and verify the archived app with a disposable library
         run: |
           bash scripts/build_macos.sh
           bash scripts/package_macos.sh
+      - name: Test release signing and rejection of altered downloads
+        if: github.repository == 'gabearro/Swell'
+        run: bash tests/gui/run_swell_feed_tests.sh out/Swell.app
       - uses: actions/upload-artifact@v7
         with:
           name: Swell-macOS-arm64
@@ -57,8 +67,8 @@ jobs:
 
   release:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    if: github.repository == 'gabearro/Swell' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: macos-latest
     permissions:
       actions: read
       contents: write
@@ -75,6 +85,14 @@ jobs:
         with:
           name: Swell-macOS-arm64
           path: release
+      - name: Fetch the pinned update signing tools
+        run: |
+          bash scripts/fetch_sparkle.sh "$RUNNER_TEMP/sparkle"
+          echo "SWELL_SPARKLE_DIR=$RUNNER_TEMP/sparkle" >> "$GITHUB_ENV"
+      - name: Sign and independently verify the tested archive and feed
+        env:
+          SWELL_SPARKLE_PRIVATE_KEY: ${{ secrets.SWELL_SPARKLE_PRIVATE_KEY }}
+        run: bash scripts/sign_preview.sh release
       - name: Update the rolling macOS prerelease
         env:
           GH_TOKEN: ${{ github.token }}

@@ -3,7 +3,50 @@ import Observation
 import SwiftUI
 
 extension TorrentLibraryTests {
+    @MainActor static func testUpdateMenu() {
+        let bundle = URL(fileURLWithPath: "/Applications/Swell.app")
+        let info: [String: Any] = [
+            "CFBundleShortVersionString": "1.0", "CFBundleVersion": "91",
+            "CPSBuildCommit": "80fbb716afa0af8c64677eb44b28cc663ec2b1fe",
+            "SUFeedURL": "https://example.invalid/appcast.xml", "SUPublicEDKey": "fixture",
+            "SUVerifyUpdateBeforeExtraction": true,
+            "SURequireSignedFeed": true, "SURequireFeedBundleIdentifier": true
+        ]
+        let release = SwellBuild(bundleURL: bundle, info: info)
+        precondition(release.hasReleaseFeed && release.title == "Swell 1.0")
+        precondition(release.detail == "Build 91 · 80fbb716")
+        for key in ["CPSBuildCommit", "SUFeedURL", "SUPublicEDKey", "SURequireSignedFeed",
+                    "SUVerifyUpdateBeforeExtraction", "SURequireFeedBundleIdentifier"] {
+            var local = info
+            local.removeValue(forKey: key)
+            precondition(!SwellBuild(bundleURL: bundle, info: local).hasReleaseFeed)
+        }
+        var insecure = info
+        insecure["SUFeedURL"] = "http://example.invalid/appcast.xml"
+        precondition(!SwellBuild(bundleURL: bundle, info: insecure).hasReleaseFeed)
+        precondition(!SwellBuild(bundleURL: bundle.deletingLastPathComponent(), info: info).hasReleaseFeed)
+        precondition(SwellBuild.releases.absoluteString == "https://github.com/gabearro/Swell/releases")
+        // Even a Sparkle-linked command-line fixture must stay offline.
+        precondition(!SwellBuild.current.supportsUpdates)
+        #if canImport(Sparkle)
+        precondition(release.supportsUpdates)
+        SwellUpdates.shared.start()
+        precondition(!SwellUpdates.shared.canCheck)
+        #else
+        precondition(!release.supportsUpdates)
+        #endif
+        if #available(macOS 14.4, *) {
+            let menu = NSHostingMenu(rootView: SwellUpdateButton())
+            menu.update()
+            menu.delegate?.menuNeedsUpdate?(menu)
+            precondition(menu.item(withTitle: "View GitHub Releases…")?.isEnabled == true)
+            precondition(menu.item(withTitle: "Check for Updates…") == nil)
+        }
+        print("PASS: self-updates require a configured release and development builds offer GitHub Releases")
+    }
+
     @MainActor static func testTransferMenus() {
+        testUpdateMenu()
         let store = GUIStore()
         let controls = TorrentLibraryControls()
         let location = TorrentLocationFlow()

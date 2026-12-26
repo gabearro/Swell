@@ -30,7 +30,7 @@ enum SettingsPane: Int, CaseIterable {
 
     var help: String {
         switch self {
-        case .general: "Background transfers, notifications, feeds and remote control"
+        case .general: "Background transfers, notifications, feeds, updates and remote control"
         case .downloads: "Download folders and completion behavior"
         case .bandwidth: "Speed limits, download queue and schedules"
         case .network: "Listen port, peer limits, encryption, proxy and disk settings"
@@ -43,7 +43,7 @@ enum SettingsPane: Int, CaseIterable {
 
     var height: CGFloat {
         switch self {
-        case .general: 504
+        case .general: 574
         case .downloads: 410
         case .bandwidth: 424
         case .network: 530
@@ -266,6 +266,7 @@ struct TorrentSettings: View {
                 case .general:
                     Form {
                         TorrentDesktopSettings(store: store)
+                        SwellUpdateSettings()
                         RemoteSettingsSection(store: store)
                     }
                 case .downloads: downloads
