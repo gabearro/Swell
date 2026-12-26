@@ -224,6 +224,15 @@ struct TransferPanes: NSViewRepresentable {
 
         func present(_ config: TransferPanes) {
             let tab = TransferTab(rawValue: config.tab) ?? .overview
+            // Hiding a focused table makes AppKit pick the next key view,
+            // often an unrelated toolbar button or search field. Resign
+            // before hiding or reusing its host for a different transfer.
+            if active != tab || selection != config.selectedID,
+               let active, let outgoing = hosts[active], let window,
+               let responder = window.firstResponder as? NSView,
+               responder.isDescendant(of: outgoing) {
+                window.makeFirstResponder(nil)
+            }
             if selection != config.selectedID {
                 for key in [TransferTab.files, .peers, .trackers] where key != tab {
                     hosts.removeValue(forKey: key)?.removeFromSuperview()
@@ -403,6 +412,21 @@ private struct LibraryFind: ViewModifier {
     }
 }
 
+extension GUIStore {
+    /// The native toolbar can retain its original binding across split-view
+    /// updates. Read live state on every click and observe the field so the
+    /// toolbar's Show/Hide label updates too.
+    var libraryColumnVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(get: {
+            let _ = self.fieldChanges.changed_sidebarVisible
+            return self.state.sidebarVisible ? .all : .detailOnly
+        }, set: { value in
+            let visible = value != .detailOnly
+            if self.state.sidebarVisible != visible { self.send(.toggleSidebar) }
+        })
+    }
+}
+
 private struct LibraryNavigation: View, Equatable {
     let store: GUIStore
     let isDark: Bool
@@ -414,13 +438,6 @@ private struct LibraryNavigation: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.isDark == rhs.isDark && lhs.sidebarVisible == rhs.sidebarVisible &&
             lhs.summary == rhs.summary
-    }
-
-    private var visibility: Binding<NavigationSplitViewVisibility> {
-        Binding(get: { sidebarVisible ? .all : .detailOnly }, set: { value in
-            let visible = value != .detailOnly
-            if store.state.sidebarVisible != visible { store.send(.toggleSidebar) }
-        })
     }
 
     @ViewBuilder private func editor(_ editor: LibraryEditor) -> some View {
@@ -453,7 +470,7 @@ private struct LibraryNavigation: View, Equatable {
     private func columns(sidebarLimit: CGFloat) -> some View {
         let context = TransferSnapshot(store: store, controls: controls, location: location).context
         let ideal = min(sidebarLimit, 328)
-        return NavigationSplitView(columnVisibility: visibility) {
+        return NavigationSplitView(columnVisibility: store.libraryColumnVisibility) {
             if controls.tableLayout {
                 TransferSidebar(controls: controls, total: summary.total, counts: summary.counts,
                                 labels: summary.labels, groups: summary.groups)
@@ -808,6 +825,8 @@ struct SidebarTransfers: View {
     @EnvironmentObject private var location: TorrentLocationFlow
 
     var body: some View {
+        // Let the table relinquish keyboard focus before the sidebar hides.
+        let _ = store.fieldChanges.changed_sidebarVisible
         let context = TransferSnapshot(store: store, controls: controls, location: location,
                                        torrents: torrents, selectedID: selectedID).context
         VStack(spacing: 0) {

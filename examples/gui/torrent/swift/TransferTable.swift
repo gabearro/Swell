@@ -525,6 +525,10 @@ struct TransferTable: NSViewRepresentable {
             let old = snapshot
             snapshot = next
             let before = old.library, after = next.library
+            if next.sidebar && before.sidebarVisible && !after.sidebarVisible,
+               let window = table.window, window.firstResponder === table {
+                window.makeFirstResponder(nil)
+            }
             let reordered = !LibraryIndex.sharesStorage(before.rows, after.rows)
             let dataChanged = !LibraryIndex.sharesStorage(old.torrents, next.torrents) || old.isDark != next.isDark
             updating = true

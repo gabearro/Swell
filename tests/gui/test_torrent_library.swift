@@ -994,7 +994,7 @@ struct TorrentLibraryTests {
         let store = GUIStore(initial: state)
         let controls = TorrentLibraryControls()
         let location = TorrentLocationFlow()
-        func browser() -> TransferTable {
+        func browser(sidebar: Bool = false) -> TransferTable {
             let transfers = store.state.torrents
             let rows = controls.index.rows(transfers, order: controls.order, query: controls.query,
                                            filter: controls.filter, group: controls.group,
@@ -1003,7 +1003,7 @@ struct TorrentLibraryTests {
                                              total: transfers.count, selected: controls.selected)
             let library = LibraryCommandContext(store: store, controls: controls, location: location,
                                                 rows: rows, ids: selection.visible, torrents: transfers)
-            return TransferTable(library: library, torrents: transfers, isDark: false)
+            return TransferTable(library: library, torrents: transfers, isDark: false, sidebar: sidebar)
         }
 
         let initial = browser()
@@ -1120,6 +1120,18 @@ struct TorrentLibraryTests {
         sub.performActionForItem(at: tag)
         precondition(controls.editor == nil)
         print("PASS: native transfer table sorting, selection, menu targets, drag guards and settings drafts")
+
+        let sidebar = browser(sidebar: true).makeCoordinator()
+        let sidebarScroll = sidebar.create()
+        let sidebarTable = sidebarScroll.documentView as! TransferTable.Table
+        window.contentView = sidebarScroll
+        precondition(window.makeFirstResponder(sidebarTable))
+        sidebar.update(browser(sidebar: true), table: sidebarTable)
+        precondition(window.firstResponder === sidebarTable)
+        store.send(.toggleSidebar)
+        sidebar.update(browser(sidebar: true), table: sidebarTable)
+        precondition(window.firstResponder === window)
+        print("PASS: the torrent sidebar releases keyboard focus only on collapse")
     }
 
 
@@ -1232,6 +1244,61 @@ struct TorrentLibraryTests {
             precondition(minimum.height <= 380, "Pieces cannot shrink at width \(width): \(minimum)")
         }
         print("PASS: optimistic summary fits the minimum window on tab changes")
+    }
+
+    // Exercise AppKit's key-view fallback without presenting or activating
+    // a real window. A non-key window skips this behavior when a view hides.
+    private final class PaneFocusWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor static func testPaneFocus() {
+        let store = GUIStore()
+        let rows = [Torrent(id: 5, name: "One", state: "downloading", totalSize: 64, pieceCount: 2),
+                    Torrent(id: 6, name: "Two", state: "downloading", totalSize: 64, pieceCount: 2)]
+        let files = [TorrentFile(index: 0, path: "A", size: 3), TorrentFile(index: 1, path: "B", size: 61)]
+        let frame = NSRect(x: 0, y: 0, width: 824, height: 420)
+        let window = PaneFocusWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = NSView(frame: frame)
+        window.contentView = content
+        defer { window.contentView = nil; window.close() }
+        let search = NSSearchField(frame: NSRect(x: 0, y: 375, width: 250, height: 24))
+        content.addSubview(search)
+        let panes = TransferPanes.Container(frame: NSRect(x: 0, y: 0, width: 824, height: 360))
+        content.addSubview(panes)
+        func present(_ tab: TransferTab, id: Int = 5) {
+            panes.present(TransferPanes(store: store, tab: tab.rawValue, isDark: false, selectedID: id,
+                                        torrents: rows, files: files, peers: [PeerInfo(address: "192.0.2.1:1234")],
+                                        trackers: [], exchange: ""))
+            panes.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+        }
+        func findTable(_ view: NSView) -> NSTableView? {
+            if let table = view as? NSTableView { return table }
+            for child in view.subviews where !child.isHidden {
+                if let table = findTable(child) { return table }
+            }
+            return nil
+        }
+        present(.files)
+        window.recalculateKeyViewLoop()
+        guard let table = findTable(panes) else { preconditionFailure("Missing Files table") }
+        precondition(window.makeFirstResponder(table))
+        present(.files)
+        precondition(window.firstResponder === table, "A refresh must preserve keyboard navigation")
+        present(.peers)
+        precondition(window.firstResponder === window, "Hiding Files must not focus another control")
+        precondition(window.makeFirstResponder(search))
+        let editor = window.firstResponder
+        precondition(editor === search || editor === search.currentEditor())
+        present(.files)
+        precondition(window.firstResponder === editor, "Changing tabs must preserve external editing")
+        precondition(window.makeFirstResponder(table))
+        present(.files, id: 6)
+        precondition(window.firstResponder === window, "A reused pane must not carry focus to another torrent")
+        print("PASS: pane focus stays local to the active tab and transfer")
     }
 
     @MainActor static func testMountedLibrary() {
@@ -1578,6 +1645,7 @@ struct TorrentLibraryTests {
         testMenuBarTracking()
         testToolbarTargets()
         testMountedLibrary()
+        testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
         testConnectionSettings()
         try! testPeerInspector()

@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 extension TorrentLibraryTests {
@@ -17,6 +18,30 @@ extension TorrentLibraryTests {
         func context() -> LibraryCommandContext {
             TransferSnapshot(store: store, controls: controls, location: location).context
         }
+        // SwiftUI keeps the toolbar's binding when it rebuilds the split
+        // view. Reuse it for each press, including after a View menu action.
+        let columns = store.libraryColumnVisibility
+        func clickSidebar() {
+            let labelChanged = DispatchSemaphore(value: 0)
+            let previous = withObservationTracking {
+                columns.wrappedValue
+            } onChange: {
+                labelChanged.signal()
+            }
+            let next: NavigationSplitViewVisibility = previous == .detailOnly ? .all : .detailOnly
+            columns.wrappedValue = next
+            columns.wrappedValue = next // AppKit can echo the same visibility.
+            precondition(labelChanged.wait(timeout: .now()) == .success)
+            precondition(columns.wrappedValue == next && context().sidebarVisible == (next == .all))
+        }
+        clickSidebar()
+        store.state.torrents[0].downloadRate += 4096
+        clickSidebar()
+        precondition(store.state.sidebarVisible)
+        store.send(.toggleSidebar)
+        clickSidebar()
+        precondition(store.state.sidebarVisible)
+        print("PASS: one sidebar button hides and reopens after live updates and View menu changes")
         let initial = context()
         for tab in TransferTab.allCases {
             context().show(tab)
