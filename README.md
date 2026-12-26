@@ -742,6 +742,13 @@ Web seeds work independently of WebTorrent.
   respects the tracker's minimum interval. Private torrents retain their
   original trackers and do not accept manual peers.
 
+When many transfers start together, Swell leaves room for each swarm’s
+first tracker and gives waiting swarms a turn. A slow connection can
+yield to an untried tracker and retry later. You may see a tracker wait
+briefly while macOS finishes closing sockets. The transfer worker can
+keep processing peer traffic and sampling rates during that wait.
+**Reannounce** uses the same queue.
+
 ## Check incoming connections
 
 Turn off **Settings → NAT → Accept incoming connections** and click
@@ -815,7 +822,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.1`) in the
+Swell sends its name and app version (for example, `Swell/1.1.2`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.
