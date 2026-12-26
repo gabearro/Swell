@@ -5,6 +5,10 @@ bundle name used in each test. Current builds produce `out/Swell.app`.
 
 ## December 26, 2026 — Updates, peer rates and piece selection
 
+The current Peers table keeps an introducer's original source throughout
+downloads and uploads. Only the introduced uTP connection can become
+**Holepunch**. Earlier tests below describe the source labels of older builds.
+
 The [update controls test](tests/gui/run_swell_update_tests.sh) runs Sparkle
 inside a disposable macOS app with a separate bundle ID and preferences.
 The [signing test](tests/gui/run_swell_feed_tests.sh) signs a copy of the

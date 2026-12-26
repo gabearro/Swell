@@ -469,10 +469,9 @@ struct PeerTable: NSViewRepresentable {
                 if old?.client != peer.client { cell.show([client], field: field) }
             case .source:
                 guard old?.source != peer.source || old?.transport != peer.transport else { return }
-                let hint = peer.holepunched ? "Direct uTP connection established through a peer introduction." :
-                    peer.relayed ? "This TCP peer introduced a direct uTP connection and is exchanging file data." : source
+                let hint = peer.holepunched ? "Direct uTP connection established through a peer introduction." : source
                 cell.show(mode == .wide ? [source] : [source, peer.transport], field: field,
-                          emphasis: peer.holepunched || peer.relayed, hint: hint)
+                          emphasis: peer.holepunched, hint: hint)
             case .transport:
                 if old?.transport != peer.transport { cell.show([peer.transport], field: field) }
             case .down where mode.combinedRates:

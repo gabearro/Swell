@@ -657,8 +657,8 @@ network,country,provider
   inspector shows the introducer and which end accepted the handshake.
   A late introduction can change **Incoming** to **Holepunch** while the
   connection is open. **Accepted** counts sockets this Mac accepted,
-  including introduced peers. An idle TCP introducer keeps its original source.
-  **Relayed** appears on its row only while that peer exchanges payload.
+  including introduced peers. A TCP introducer keeps its own source even
+  during payload transfers. Double-click it to see successful introductions.
   Auto-NAT controls router mappings. Turning it off leaves the client's
   listeners running and permits direct incoming connections.
   When hole punching is enabled, the client can ask a relay for an
@@ -778,7 +778,6 @@ If the peer omits it, the app tries to identify the client from its peer ID.
 | **PEX** | The peer supports peer exchange on this connection. |
 | **TEX** | The peer advertised tracker exchange. Check **Trackers** for messages, accepted URLs and announce results. |
 | **Holepunch** | The peers completed a direct uTP handshake after a relay introduction. An **Incoming** label can change when the relay message arrives late. |
-| **Relayed** | This TCP peer introduced a successful connection and exchanged file data with you during the most recent sample. When idle, it shows its original source. |
 
 The TCP peer arranges the introduction. The new uTP connection carries
 its own data. Only the direct connection counts toward **Holepunch · active**.

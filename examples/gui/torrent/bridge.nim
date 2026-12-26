@@ -687,9 +687,7 @@ type
   PeerSnapshotEntry = object
     address: string       # "ip:port"
     connectionID: string
-    generation: uint32    # reconnects at the same address start a new sample
     clientName: string    # extension handshake, with peer ID as a fallback
-    introducedPeer: bool
     inbound: bool
     traffic: PeerTraffic
     progress: float       # precomputed from bitfield
@@ -2090,7 +2088,6 @@ proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
     let sending = entry.traffic.sending
     # A grant, a queued request and payload appearing on the wire are
     # different observations. Never infer activity from smoothed rates.
-    let transferring = receiving or sending
     var flags = entry.flags
     if receiving: flags.add('D')
     elif entry.downState != '\0': flags.add(entry.downState)
@@ -2099,8 +2096,6 @@ proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
     var details = entry.flagsTooltip
     if receiving: details.add("\nReceived payload in the last sample.")
     if sending: details.add("\nSent payload in the last sample.")
-    if entry.introducedPeer and transferring and entry.source.len > 0:
-      details.add("\nOriginal source " & entry.source)
     let row = (
       address: entry.address,
       client: entry.clientName,
@@ -2109,7 +2104,9 @@ proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
       progress: entry.progress,
       flags: flags,
       flagsTooltip: details,
-      source: if entry.introducedPeer and transferring: "Relayed" else: entry.source,
+      # Introductions are history on the peer inspector. Payload activity
+      # changes the flags, never how this connection was established.
+      source: entry.source,
       transport: entry.transport,
       connectionID: entry.connectionID,
       inbound: entry.inbound
@@ -2219,7 +2216,6 @@ type
     traffic: PeerTraffic
     source: PeerSource
     transport: TransportKind
-    relayedConnections: int
     supportsMetadata, supportsPex, supportsDontHave, supportsHolepunch: bool
     advertisesTex, negotiatedTex: bool
 
@@ -2270,7 +2266,6 @@ proc copyRawPeerData(peer: PeerConn, client: TorrentClient = nil, totalPieces = 
     priority: peer.priority,
     source: peer.livePeerSource,
     transport: peer.transport,
-    relayedConnections: (when compiles(peer.relayedConnections): peer.relayedConnections else: 0),
     supportsMetadata: peer.extensions.supportsExtension("ut_metadata"),
     supportsPex: peer.extensions.supportsExtension("ut_pex"),
     advertisesTex: peer.extensions.supportsExtension("lt_tex"),
@@ -2387,17 +2382,9 @@ proc buildPeerSnapshotFromRaw(raw: RawPeerData, totalPieces: int): PeerSnapshotE
         elif raw.source == srcMagnet: "Magnet"
         else: ""
       else: ""
-  let introducedPeer = raw.transport == ptTcp and raw.relayedConnections > 0
-  if introducedPeer:
-    let noun = if raw.relayedConnections == 1: "connection" else: "connections"
-    tips.insert("Introduced " & $raw.relayedConnections & " direct uTP " & noun &
-      ". The peers exchange data directly.", 0)
-
   PeerSnapshotEntry(
     connectionID: connectionToken(raw.generation, raw.connectedAt),
     address: formatPeerAddr(raw.ip, raw.port),
-    generation: raw.generation,
-    introducedPeer: introducedPeer,
     inbound: raw.inbound or raw.source == srcIncoming,
     clientName: clientName,
     traffic: raw.traffic,

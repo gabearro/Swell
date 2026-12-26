@@ -5,7 +5,7 @@
 Use run_swift_tests.sh --peer-store /absolute/path/to/Swell.app to build it.
 --gui prepares an isolated session for a manually launched QA build (32 MiB,
 about 3 minutes). Keep the Peers view open. The direct uTP peer should say
-Holepunch. The TCP peer should change from Incoming to Relayed and back.
+Holepunch. The TCP peer should stay Incoming throughout the transfer.
 Add --ipv6 to either mode for an IPv6-only ::1 session. IPv4 is the default.
 Use --connect-delay 15 in GUI mode to observe Incoming becoming Holepunch.
 --sustained runs that same 32 MiB workload in an unattended CLI session.
@@ -282,8 +282,8 @@ def peer_store(executable, home, host, delay):
     if delay >= 2 and labels["uTP"] != [incoming, "Holepunch"]:
         raise AssertionError(f"Expected a late introduction on the same connection {labels}")
     tcp = labels["TCP"]
-    if not tcp or tcp[0] != incoming or "Relayed" not in tcp or tcp[-1] != incoming:
-        raise AssertionError(f"TCP introducer must return to its idle label {labels}")
+    if tcp != [incoming]:
+        raise AssertionError(f"TCP introducer must keep its original source throughout the transfer {labels}")
     for transport, changes in labels.items():
         print(f"PASS: Swift {transport} labels on one connection {' → '.join(changes)}")
 
@@ -430,7 +430,7 @@ def exercise(link, data, handle, sustained, idle_label="Incoming"):
         if not interested and elapsed >= idle:
             send(link, b"\x02")
             interested = True
-            print(f"Requesting TCP payload for {active}s (expect Relayed).", flush=True)
+            print(f"Requesting TCP payload for {active}s (expect {idle_label}).", flush=True)
         if interested and not finished:
             if elapsed >= idle + active:
                 if not pending:

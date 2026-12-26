@@ -50,11 +50,11 @@ struct TorrentLibraryTests {
         capable.flags = "T"
         precondition(capable.holepunched && capable.accessibilityStatus.contains("Connected through a hole punch"))
         capable.transport = "TCP"
-        capable.source = "Relayed"
-        capable.flags = "HP"
-        precondition(capable.relayed && !capable.holepunched)
-        precondition(capable.accessibilityTitle.hasSuffix("TCP, Relayed"))
-        precondition(capable.accessibilityStatus.contains("Introduced a direct uTP connection"))
+        capable.source = "Incoming"
+        capable.flags = "HPU"
+        precondition(!capable.holepunched)
+        precondition(capable.accessibilityTitle.hasSuffix("TCP, Incoming IPv4"))
+        precondition(capable.accessibilityStatus.contains("Uploading"))
         precondition(capable.accessibilityStatus.contains("Hole punching supported"))
         precondition(capable.accessibilityStatus.contains("Peer exchange supported"))
 
@@ -751,10 +751,10 @@ struct TorrentLibraryTests {
         state.files = files
         state.peers = [PeerInfo(address: "A"), PeerInfo(address: "B", source: "Incoming")]
         let updatedFile = try replaceRow(changed[0], at: 0, field: 3, count: state.files.count, state: &state)
-        let updatedPeer = try replaceRow(PeerInfo(address: "B", source: "Relayed"), at: 1, field: 4,
+        let updatedPeer = try replaceRow(PeerInfo(address: "B", source: "Holepunch", transport: "uTP"), at: 1, field: 4,
                                          count: state.peers.count, state: &state)
         precondition(updatedFile && state.files[0].priority == "skip" && state.files[1].size == 61)
-        precondition(updatedPeer && state.peers[0].address == "A" && state.peers[1].relayed)
+        precondition(updatedPeer && state.peers[0].address == "A" && state.peers[1].holepunched)
         let invalid = try replaceRow(PeerInfo(address: "C"), at: 2, field: 4, count: state.peers.count, state: &state)
         precondition(!invalid && state.peers[1].address == "B")
         let json = #"[[3,1,"A/\"item\""],[0,0,"empty"],[4,0,"B"]]"#

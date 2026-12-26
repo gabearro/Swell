@@ -900,30 +900,29 @@ block peerSourcePatch:
     peer.extensions.decodeExtHandshake("d1:md12:ut_holepunchi7e6:ut_pexi8ee1:v10:Relay teste")
     let idle = pollPeer(5)
     doAssert idle["source"].getStr == "Incoming"
-    doAssert "Introduced 1 direct uTP connection." in idle["flagsTooltip"].getStr
     doAssert "Request queue limit" notin idle["flagsTooltip"].getStr
     peer.extensions.decodeExtHandshake("d4:reqqi125ee")
     peer.bytesDownloaded += 4096
     let relay = pollPeer(6)
-    doAssert relay["transport"].getStr == "TCP" and relay["source"].getStr == "Relayed"
+    doAssert relay["transport"].getStr == "TCP" and relay["source"].getStr == "Incoming"
+    doAssert 'D' in relay["flags"].getStr and relay["downloadRate"].getFloat > 0
     doAssert relay["client"].getStr == "Relay test"
     doAssert 'H' in relay["flags"].getStr and 'P' in relay["flags"].getStr
     doAssert "Peer exchange (ut_pex)" in relay["flagsTooltip"].getStr
     doAssert "Hole punching (ut_holepunch)" in relay["flagsTooltip"].getStr
-    doAssert "Introduced 1 direct uTP connection." in relay["flagsTooltip"].getStr
-    doAssert "Original source Incoming" in relay["flagsTooltip"].getStr
+    doAssert "Received payload" in relay["flagsTooltip"].getStr
     when compiles(peer.extensions.reqqAdvertised):
       doAssert "Request queue limit 125" in relay["flagsTooltip"].getStr
     doAssert peer.source == srcIncoming
     buildPeerInfoFromSnapshot(id)
-    doAssert gPeers[0].source == "Relayed"  # repainting is not an idle interval
+    doAssert gPeers[0].source == "Incoming" and 'D' in gPeers[0].flags
     let stopped = pollPeer(7)
     doAssert stopped["source"].getStr == "Incoming" and stopped["downloadRate"].getFloat > 0
     peer.relayedConnections = 2
     peer.bytesUploaded += 8192
     let sender = pollPeer(8)
-    doAssert "Introduced 2 direct uTP connections." in sender["flagsTooltip"].getStr
-    doAssert sender["source"].getStr == "Relayed"
+    doAssert sender["source"].getStr == "Incoming"
+    doAssert 'U' in sender["flags"].getStr and sender["uploadRate"].getFloat > 0
     inc peer.connGeneration
     peer.reconnectedAt = epochTime()
     peer.bytesUploaded += 8192
@@ -931,6 +930,13 @@ block peerSourcePatch:
     peer.transport = ptUtp
     peer.bytesUploaded += 8192
     doAssert pollPeer(10)["source"].getStr == "Incoming"
+    peer.transport = ptTcp
+    peer.source = srcDht
+    peer.bytesUploaded += 8192
+    peer.bytesDownloaded += 4096
+    let outgoing = pollPeer(11)
+    doAssert outgoing["source"].getStr == "DHT"
+    doAssert 'D' in outgoing["flags"].getStr and 'U' in outgoing["flags"].getStr
   peer.remotePeerId = generatePeerId()
   for bad in ["", "\xFF", "one\ntwo", "    ", "a\u202eb", repeat("q", 257)]:
     peer.extensions.clientName = bad

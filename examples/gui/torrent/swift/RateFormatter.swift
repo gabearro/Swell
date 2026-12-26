@@ -46,7 +46,6 @@ extension PeerInfo {
     }
 
     var holepunched: Bool { source == "Holepunch" }
-    var relayed: Bool { source == "Relayed" }
 
     // A capabilities cell owns the flag description. Speeds have separate
     // accessible cells, so rate ticks need not redraw the icons.
@@ -71,7 +70,6 @@ extension PeerInfo {
         if flags.contains("u") { attributes.append("Upload choked") }
         if flags.contains("O") { attributes.append("Upload only") }
         if holepunched { attributes.append("Connected through a hole punch") }
-        else if relayed { attributes.append("Introduced a direct uTP connection") }
         if flags.contains("H") { attributes.append("Hole punching supported") }
         if flags.contains("T") { attributes.append("uTP supported") }
         if flags.contains("P") { attributes.append("Peer exchange supported") }

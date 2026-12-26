@@ -333,7 +333,7 @@ proc attachPeer(tc: TorrentClient, ip = Host): PeerConn =
   tc.peerKeysCached.add(address)
   tc.peerHistory.addLast(PeerRecord(timestamp: 12, endpoint: address, detail: "connected"))
   tc.peerHistory.addLast(PeerRecord(timestamp: 15, endpoint: "other", detail: "unrelated"))
-  tc.peerHistory.addLast(PeerRecord(timestamp: 18, endpoint: "another", via: address, detail: "relayed"))
+  tc.peerHistory.addLast(PeerRecord(timestamp: 18, endpoint: "another", via: address, detail: "Holepunch connected"))
 
 proc trackerControls(id: int, tc: TorrentClient) =
   privateAccess(TorrentClient)
@@ -436,8 +436,12 @@ proc liveConnections() =
   let latest = sampleConnection(tc, p)
   doAssert latest.holepunched and latest.direction == "Incoming" and latest.via == "[::1]:6882"
   p.transport = ptTcp
+  when compiles(p.relayedConnections):
+    p.relayedConnections = 2
   let tcpRoute = sampleConnection(tc, p)
   doAssert not tcpRoute.holepunched and tcpRoute.via == ""
+  when compiles(p.relayedConnections):
+    doAssert tcpRoute.introductions == 2 and tcpRoute.direction == "Incoming"
   p.transport = ptUtp
   p.source = srcIncoming
   p.introducedBy = ""
@@ -449,7 +453,7 @@ proc liveConnections() =
   doAssert detail["requests"].len == 1 and detail["requests"][0]["piece"].getInt == 0
   doAssert detail["advertised"].getBool and detail["roundTripMs"].getFloat == 0
   doAssert detail["uploads"].len == 0 and detail["requests"][0]["age"].getFloat == 0
-  doAssert detail["history"].len == 2 and detail["history"][0]["detail"].getStr == "relayed"
+  doAssert detail["history"].len == 2 and detail["history"][0]["detail"].getStr == "Holepunch connected"
   doAssert history["history"].len == 3 and history["history"][1]["detail"].getStr == "unrelated"
 
   block handshakeHistory:

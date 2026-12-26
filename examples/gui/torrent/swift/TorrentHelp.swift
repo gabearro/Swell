@@ -78,7 +78,7 @@ struct TorrentHelp: View {
             ]
             case .peers: [
                 ("Inspect a connection", "Double-click a peer to see connection details, requests, capabilities and history. Open Legend for the symbols. An advertised capability shows what a peer supports."),
-                ("Read connection origins", "Incoming IPv4 or IPv6 means this Mac accepted the connection. Holepunch identifies a direct uTP connection established through an introduction. Relayed identifies an introducer exchanging file data."),
+                ("Read connection origins", "Incoming IPv4 or IPv6 means this Mac accepted the connection. Holepunch identifies a direct uTP connection established through an introduction. Double-click a peer to see its introduction history."),
                 ("Understand a relay refusal", "NotConnected means the introducer had no connection to that peer. The client can still connect directly or use a different introducer. History shows whether the request came from peer exchange or a DHT lookup."),
                 ("Check tracker exchange", "TEX means a peer advertised tracker exchange. Check Trackers for actual messages, accepted URLs and successful announces. History explains rejected suggestions."),
                 ("Troubleshoot a quiet transfer", "Check the queue, selected files and destination drive first. Review Overview for network events, then inspect the trackers and peer history. A trackerless public torrent can use the DHT. Private torrents have stricter discovery rules.")
