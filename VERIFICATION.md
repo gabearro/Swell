@@ -3,6 +3,30 @@
 Swell was previously called CpsTorrent. Historical results retain the
 bundle name used in each test. Current builds produce `out/Swell.app`.
 
+## December 26, 2026 — TCP teardown and transfer timers
+
+An 18-minute profile of build 11 on macOS 27.3.1 found nine periods when
+the reactor accumulated no measurable CPU time for at least 300 ms. The
+longest lasted 958 ms. Eight periods had stack samples. In all eight, at
+least two samples showed the worker in `closeCarrier → tcpStreamClose →
+close`. The profile does not identify why the kernel delayed the close.
+
+The [engine benchmark](https://github.com/gabearro/cps-bittorrent/blob/604b301a359d489ee0de04844101a576979fe2c8/benchmarks/tcp_close.nim)
+runs 22 progress timers on one worker. It fills a loopback socket and
+forces a one-second linger just before the second reading. The blocking
+socket configuration is specific to the benchmark.
+
+| Optimized build | Longest interval on plain TCP | With a prefix and MSE | Within 50 ms of target |
+| --- | ---: | ---: | ---: |
+| Ordinary stream close | 1,972 ms | 1,968 ms | 0 of 44 |
+| Peer close using the blocking pool | 1,002 ms | 1,002 ms | 88 of 88 |
+
+The ordinary close delayed the second reading, so the fixed-duration test
+recorded fewer intervals. Swell still closes the stream, wakes pending
+readers and unregisters the original handle on the reactor. The blocking
+pool releases the last descriptor and joins before library unload. If all
+eight slots are in use or duplication fails, the peer closes inline.
+
 ## December 26, 2026 — Finder and Dock icon
 
 The original Swell preview passed the image size checks, but macOS 27
