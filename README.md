@@ -660,7 +660,10 @@ network,country,provider
 **WebTorrent** is on by default for public v1 and hybrid torrents with
 `ws://` or `wss://` trackers. The tracker introduces peers, including
 browsers. Metadata and file data travel over a direct WebRTC connection.
-Look for **WebRTC** and **DTLS** in the peer inspector. The tracker and
+Check the **Protocol** column in **Peers** for active WebRTC connections.
+The **Client** column identifies the software. A peer running WebTorrent
+can also connect by TCP or uTP. The peer inspector shows WebRTC and DTLS.
+ICE checks work independently of automatic port mapping. The tracker and
 peers can see your public address, as can Google's STUN service. Prefer
 `wss://` to authenticate the tracker. Up to eight WebSocket trackers are
 active per transfer. Additional entries wait in standby.
@@ -668,6 +671,9 @@ active per transfer. Additional entries wait in standby.
 Turn WebTorrent off in **Settings → BitTorrent → Peers and transport**.
 A proxy, a bound interface, an IP blocklist or Force RC4 also disables it.
 With incoming peers disabled, Swell can still initiate outgoing offers.
+At least one side must accept offers. When a WebRTC peer leaves, Swell
+can send a fresh batch after the tracker's minimum interval, even while
+seeding to TCP and uTP peers.
 The current implementation uses UDP directly and has no TURN relay fallback.
 Web seeds work independently of WebTorrent.
 
@@ -774,11 +780,14 @@ starting a torrent or loading the library.
 nim c -r examples/gui/torrent/cli_debug.nim --check-router
 ```
 
-If discovery times out, check macOS Local Network access, any pending
-app-specific network alerts and the router's port mapping settings.
-When automatic mapping is on,
-the app retries failed discovery with gradually longer waits, up to five
-minutes.
+If discovery times out, check Swell's Local Network permission in macOS
+and any rules for this build in your network filter. A working command
+line check and a failed in-app check can indicate different permissions.
+Router discovery uses UDP 5351 for PCP and NAT-PMP, UDP 1900 for UPnP
+discovery and the router's advertised HTTP endpoint for UPnP control.
+**Check Router** tests access without opening ports. With automatic
+mapping enabled, Swell retries failed discovery at increasing intervals
+up to five minutes. **Current Status** shows the result for the listeners.
 
 Change **Automatic port mapping** and click **Save** to apply it to the
 running listeners. Turning it off stops renewals and asks the router to
@@ -806,7 +815,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.0`) in the
+Swell sends its name and app version (for example, `Swell/1.1.1`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

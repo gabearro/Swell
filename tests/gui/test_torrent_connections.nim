@@ -7,7 +7,12 @@ include "bridge_actions.nim.inc"
 block advertisedIdentity:
   const manifestVersion = staticRead("../../cps_torrent_app.nimble").splitLines()[0].split('"')[1]
   doAssert ClientIdentification == "Swell/" & manifestVersion
-  doAssert peerIdToString(generatePeerId()).startsWith("-NC1100-")
+  let wireId = peerIdToString(generatePeerId())
+  doAssert wireId.startsWith("-NC") and wireId[6..7] == "0-"
+  let parts = manifestVersion.split('.')
+  doAssert parts.len == 3
+  for i, part in parts:
+    doAssert "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".find(wireId[i + 3]) == parseInt(part)
   echo "PASS: Swell identifies itself with the release version and NC peer ID family"
 
 const

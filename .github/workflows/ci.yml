@@ -26,8 +26,7 @@ jobs:
           test "$(uname -m)" = arm64
       - name: Install locked dependencies
         run: |
-          nimble install -d -y
-          nimble setup -y
+          bash .github/install-locked.sh
       - name: Build static OpenSSL for macOS 14
         run: |
           bash scripts/build_openssl.sh "$RUNNER_TEMP/openssl"
