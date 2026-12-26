@@ -8,7 +8,7 @@ skipDirs = @["tests", "benchmarks", ".github", "scripts"]
 requires "nim >= 2.0.0"
 requires "https://github.com/gabearro/cps-runtime == 2.0.2"
 requires "https://github.com/gabearro/cps-tls == 2.0.2"
-requires "https://github.com/gabearro/cps-bittorrent#4a29a16e15341cae25ff49b1c97cc803a4bf5e9a"
+requires "https://github.com/gabearro/cps-bittorrent#85566dcf630335498c7c2bb172b483f9432d0d94"
 requires "https://github.com/gabearro/cps-native-gui#d0e9189ad6e2d67f5b32ff285bf909c44f17630d"
 
 task test, "Run the project test suite":

@@ -75,6 +75,7 @@ extension TorrentLibraryTests {
         print("PASS: sampled graph windows, diagnostics, event filters and selection changes")
         testActivityGraph()
         testPieceExplorer()
+        testSwarmAvailability()
         testScheduleDraft()
     }
 
@@ -210,8 +211,10 @@ extension TorrentLibraryTests {
         precondition(map.selectionDescription(6, activity: activity).contains("63 or more peers"))
         let state = map.tile(0, columns: 4)
         precondition(state.activeOffsets == [0, 3] && state.recentOffsets == [6])
-        let heat = map.tile(0, columns: 4, recent: [6], activity: activity, layer: .availability)
-        precondition(heat.cells.elementsEqual("0123344".utf8))
+        let swarm = SwarmAvailability(map.availabilitySource!)!
+        let heat = map.tile(0, columns: 4, recent: [6], activity: activity, layer: .availability, swarm: swarm)
+        precondition(heat.cells.elementsEqual("0122344".utf8))
+        precondition(swarm.bands.map(\.label) == ["0", "1", "2–4", "7", "62+"])
         precondition(heat.activeOffsets.isEmpty && heat.recentOffsets.isEmpty)
         let load = map.tile(0, columns: 4, recent: [6], activity: activity, layer: .requests,
                             pitch: 16, selected: 3)
@@ -249,5 +252,72 @@ extension TorrentLibraryTests {
         map.totalSize = .infinity
         precondition(map.byteRange(0, in: index) == nil)
         print("PASS: request snapshots, heatmap tiles, zoom hit testing and padded file ranges")
+    }
+
+    @MainActor private static func testSwarmAvailability() {
+        func scale(_ text: String, _ count: Int) -> SwarmAvailability {
+            SwarmAvailability(.init(text, count: count, owner: 5)!)!
+        }
+        let none = scale("AAA", 3)
+        precondition(none.bands.count == 1 && none.cells(in: 0..<3).elementsEqual("000".utf8))
+        precondition(none.summary.contains("No connected peer"))
+        precondition(none.tooltip(0) == "Piece 1 · 0 peers")
+        for text in ["B", "BBB", "ABBB"] {
+            let uniform = scale(text, text.count)
+            precondition(uniform.bands.count == 2 && uniform.rarity(1) == nil)
+            precondition(uniform.cells(in: text.count - 1..<text.count) == [0x32])
+        }
+        // All four counts would previously have shown the same 8+ color.
+        // A cell's shade depends on the entire swarm, including offscreen tiles.
+        let activity = PieceActivity("", pieceCount: 4)
+        var map = PieceMapView(data: "3333", pieceCount: 4, isDark: false,
+                               availability: "IJKL", transferID: 5)
+        let before = SwarmAvailability(map.availabilitySource!)!
+        precondition(before.cells(in: 0..<4).elementsEqual("1234".utf8))
+        precondition(before.tooltip(0) == "Piece 1 · 8 peers · Rarest available")
+        let original = map.tile(0, columns: 2, recent: [], activity: activity, layer: .availability,
+                                rows: 1, swarm: before)
+        map.availability = "IJBC"
+        let after = SwarmAvailability(map.availabilitySource!)!
+        let live = map.tile(0, columns: 2, recent: [], activity: activity, layer: .availability,
+                            rows: 1, swarm: after)
+        precondition(original.cells.elementsEqual("12".utf8) && live.cells.elementsEqual("34".utf8))
+        precondition(map.selectionDescription(0, activity: activity, swarm: before).contains("8 peers, Rarest"))
+        precondition(!map.selectionDescription(0, activity: activity, swarm: after).contains("Rarest"))
+        let sparse = scale(String(repeating: "A", count: 99_990) + "IJKLLLMMM+", 100_000)
+        precondition(sparse.bands[0].pieces == 99_990 && sparse.bands[1].lower == 8)
+        precondition(sparse.bands.map(\.pieces).reduce(0, +) == 100_000)
+        let tail = sparse.cells(in: 99_990..<100_000)
+        precondition(tail == tail.sorted() && Set(tail).count == 4 && tail[0] == 0x31)
+        precondition(tail[3] == tail[5] && tail[6] == tail[8] && tail[9] == 0x34)
+
+        // One-digit legacy snapshots cap at 63+. New wider snapshots retain
+        // exact counts, including the boundary value itself.
+        for (text, copies) in [(":A/", 63), (":BA", 64), ("://", 4095), (":BAA", 4096),
+                                (":BAAA", 262_144), (":BAAAA", 16_777_216), (":B/////", Int(Int32.max))] {
+            let exact = scale(text, 1)
+            precondition(exact.source.copies(0) == copies && exact.source.copies(1) == nil)
+            precondition(exact.bands[1].label == String(copies) && !exact.source.saturated(copies))
+        }
+        map.availability = ":AAA/BABA"
+        let wide = SwarmAvailability(map.availabilitySource!)!
+        precondition(wide.bands.map(\.label) == ["0", "63", "64"])
+        precondition(wide.tooltip(1) == "Piece 2 · 63 peers · Rarest available")
+        precondition(map.selectionDescription(1, activity: activity, swarm: wide).contains("63 peers, Rarest"))
+        precondition(SwarmAvailability.Source(":", count: 0, owner: 5) == nil)
+        for text in ["A", ":AA", ":AAAAA", ":??????????????", "??", "://////B/////"] {
+            let invalid = SwarmAvailability.Source(text, count: 2, owner: 5)
+            precondition(invalid.flatMap(SwarmAvailability.init) == nil)
+        }
+        for dark in [false, true] {
+            let colors = PieceLayer.availability.palette(dark: dark)
+            let lightness = colors.dropFirst().map { $0.resolve(in: EnvironmentValues()).green }
+            precondition(colors[0] != colors[1] && Set(lightness).count == 4)
+            precondition(dark ? lightness == lightness.sorted(by: >) : lightness == lightness.sorted())
+            let legend = PieceMapView.AvailabilityLegend(swarm: sparse, dark: dark).font(.caption)
+            let size = NSHostingController(rootView: legend).sizeThatFits(in: CGSize(width: 308, height: 100))
+            precondition(size.width <= 308 && size.height > 0 && size.height < 60)
+        }
+        print("PASS: swarm-relative availability, uniform counts, sparse tiles, exact wide values and live changes")
     }
 }

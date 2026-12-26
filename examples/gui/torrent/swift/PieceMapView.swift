@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 enum PiecePalette {
@@ -75,18 +76,7 @@ struct PieceActivity {
 enum PieceLayer: String, CaseIterable {
     case state = "State", availability = "Availability", requests = "Requests"
 
-    static func availability(_ byte: UInt8) -> Int? {
-        switch byte {
-        case 65...90: return Int(byte) - 65
-        case 97...122: return Int(byte) - 97 + 26
-        case 48...57: return Int(byte) - 48 + 52
-        case 43: return 62
-        case 47: return 63
-        default: return nil
-        }
-    }
-
-    static func band(_ count: Int) -> UInt8 {
+    static func requestBand(_ count: Int) -> UInt8 {
         switch count {
         case 1: return 0x31
         case 2...3: return 0x32
@@ -97,11 +87,198 @@ enum PieceLayer: String, CaseIterable {
     }
 
     func palette(dark: Bool) -> [Color] {
-        let empty = dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
         if self == .availability {
-            return [empty, .orange, .yellow, .mint, .blue]
+            // Highest contrast for the rarest available pieces in either
+            // appearance. Gray is reserved for pieces with no reported copies.
+            if dark {
+                return [.white.opacity(0.13),
+                        Color(red: 0.69, green: 0.96, blue: 1.00),
+                        Color(red: 0.33, green: 0.77, blue: 0.97),
+                        Color(red: 0.17, green: 0.54, blue: 0.87),
+                        Color(red: 0.15, green: 0.34, blue: 0.63)]
+            }
+            return [.black.opacity(0.11),
+                    Color(red: 0.03, green: 0.24, blue: 0.65),
+                    Color(red: 0.08, green: 0.45, blue: 0.83),
+                    Color(red: 0.26, green: 0.65, blue: 0.91),
+                    Color(red: 0.61, green: 0.85, blue: 0.98)]
         }
+        let empty = dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
         return [empty, .cyan, .blue, .indigo, .purple]
+    }
+}
+
+/// One scale for the entire connected swarm. The legend, visible tiles and
+/// inspector all use the same snapshot, including during a live refresh.
+struct SwarmAvailability: Sendable {
+    struct Source: Equatable, Sendable {
+        let owner, count: Int
+        let encoded: String
+        fileprivate let width: Int
+        private static let digits: [Int] = {
+            var result = [Int](repeating: -1, count: 256)
+            let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            for (value, byte) in alphabet.utf8.enumerated() { result[Int(byte)] = value }
+            return result
+        }()
+
+        init?(_ encoded: String, count: Int, owner: Int) {
+            guard count > 0 else { return nil }
+            let length = encoded.utf8.count
+            if encoded.utf8.first == 58 { // ":" followed by fixed-width base64 digits.
+                guard (length - 1) % count == 0 else { return nil }
+                width = (length - 1) / count
+                guard (2...6).contains(width) else { return nil }
+            } else {
+                guard length == count else { return nil }
+                width = 1
+            }
+            self.encoded = encoded
+            self.owner = owner
+            self.count = count
+        }
+
+        fileprivate func withBytes<T>(_ read: (UnsafeBufferPointer<UInt8>) -> T) -> T {
+            encoded.utf8.withContiguousStorageIfAvailable(read) ??
+                Array(encoded.utf8).withUnsafeBufferPointer(read)
+        }
+
+        fileprivate func copies(_ piece: Int, in bytes: UnsafeBufferPointer<UInt8>) -> Int? {
+            guard piece >= 0, piece < count else { return nil }
+            let start = (width == 1 ? 0 : 1) + piece * width
+            var value = 0
+            for i in start..<(start + width) {
+                let digit = Self.digits[Int(bytes[i])]
+                guard digit >= 0 else { return nil }
+                value = (value << 6) | digit
+            }
+            return value <= Int32.max ? value : nil
+        }
+
+        func copies(_ piece: Int) -> Int? { withBytes { copies(piece, in: $0) } }
+
+        // Older one-digit snapshots saturated at 63. Wide counts are exact.
+        func saturated(_ count: Int) -> Bool { width == 1 && count == 63 }
+
+        func peers(_ copies: Int, spoken: Bool = false) -> String {
+            if saturated(copies) { return spoken ? "63 or more peers" : "63+ peers" }
+            return copies == 1 ? "1 peer" : "\(copies.formatted()) peers"
+        }
+    }
+
+    struct Band: Equatable, Sendable {
+        let lower, upper, pieces, tone: Int
+        let saturated: Bool
+
+        var label: String {
+            if saturated { return "\(lower)+" }
+            return lower == upper ? "\(lower)" : "\(lower)–\(upper)"
+        }
+
+        var description: String {
+            let peers: String
+            if saturated { peers = "\(lower) or more peers" }
+            else if lower != upper { peers = "\(lower) to \(upper) peers" }
+            else { peers = lower == 1 ? "1 peer" : "\(lower) peers" }
+            return "\(peers) · \(pieces.formatted()) \(pieces == 1 ? "piece" : "pieces")"
+        }
+    }
+
+    let source: Source
+    let bands: [Band]
+
+    init?(_ source: Source) {
+        // Dense counts cover the typical case. A large peer count must not
+        // allocate a table proportional to its value.
+        var small = [Int](repeating: 0, count: source.width == 1 ? 64 : 4096)
+        var high = [Int: Int]()
+        let valid = source.withBytes { bytes in
+            for i in 0..<source.count {
+                if i & 0x3fff == 0 && Task.isCancelled { return false }
+                guard let copies = source.copies(i, in: bytes) else { return false }
+                if copies < small.count { small[copies] += 1 }
+                else { high[copies, default: 0] += 1 }
+            }
+            return true
+        }
+        guard valid else { return nil }
+        var values = (1..<small.count).filter { small[$0] > 0 }
+        values.append(contentsOf: high.keys.sorted())
+        func frequency(_ count: Int) -> Int { count < small.count ? small[count] : high[count, default: 0] }
+
+        // Give the minimum positive count its own shade. Divide the rest
+        // into roughly equal numbers of pieces without splitting ties.
+        // A single heavily replicated piece cannot wash out the whole map.
+        var result = [Band(lower: 0, upper: 0, pieces: small[0], tone: 0, saturated: false)]
+        let groups = min(4, values.count)
+        var first = 0, remaining = source.count - small[0]
+        for group in 0..<groups {
+            let slots = groups - group
+            var last = first, pieces = frequency(values[first])
+            if group > 0 {
+                while last < values.count - slots {
+                    let next = pieces + frequency(values[last + 1])
+                    if abs(next * slots - remaining) >= abs(pieces * slots - remaining) { break }
+                    last += 1
+                    pieces = next
+                }
+            }
+            // A uniform swarm gets one midtone, with no implied ranking.
+            let tone = groups == 1 ? 2 : 1 + group * 3 / (groups - 1)
+            result.append(Band(lower: values[first], upper: values[last], pieces: pieces, tone: tone,
+                               saturated: source.saturated(values[last])))
+            remaining -= pieces
+            first = last + 1
+        }
+        self.source = source
+        bands = result
+    }
+
+    func rarity(_ copies: Int) -> String? {
+        guard copies > 0, bands.count > 2 else { return nil }
+        if copies == bands[1].lower { return "Rarest available" }
+        if copies == bands.last?.upper { return "Most available" }
+        return nil
+    }
+
+    var summary: String {
+        if bands.count == 1 { return "No connected peer reports having any pieces." }
+        let label = bands.count == 2 ? "All available pieces" : "Rarest available"
+        return "\(label) · \(bands[1].description)"
+    }
+
+    var explanation: String {
+        let base = "Counts include only connected peers. Gray means no peer reports a copy."
+        if bands.count <= 2 { return base + " " + summary }
+        return base + " The highest-contrast blue marks the rarest available pieces. Other shades group higher counts by how many pieces share them."
+    }
+
+    func tooltip(_ piece: Int?) -> String {
+        guard let piece, let copies = source.copies(piece) else { return explanation }
+        var text = "Piece \((piece + 1).formatted()) · \(source.peers(copies))"
+        if let rarity = rarity(copies) { text += " · \(rarity)" }
+        return text
+    }
+
+    func description(of band: Band) -> String {
+        if band.tone == 0 { return "No reported copies · \(band.description)" }
+        if band.lower == band.upper, let rarity = rarity(band.lower) {
+            return "\(rarity) · \(band.description)"
+        }
+        return band.description
+    }
+
+    func cells(in range: Range<Int>) -> [UInt8] {
+        source.withBytes { bytes in
+            var cells = [UInt8](repeating: 0x30, count: range.count)
+            for piece in range {
+                guard let copies = source.copies(piece, in: bytes), copies > 0 else { continue }
+                var band = 1
+                while bands[band].upper < copies { band += 1 }
+                cells[piece - range.lowerBound] += UInt8(bands[band].tone)
+            }
+            return cells
+        }
     }
 }
 
@@ -266,11 +443,11 @@ struct PieceMapView: View, Equatable {
             text.utf8.dropFirst(index).first
     }
 
-    func copies(_ piece: Int) -> Int? {
-        guard availability.utf8.count == pieceCount,
-              let byte = Self.byte(availability, at: piece) else { return nil }
-        return PieceLayer.availability(byte)
+    var availabilitySource: SwarmAvailability.Source? {
+        SwarmAvailability.Source(availability, count: pieceCount, owner: transferID)
     }
+
+    func copies(_ piece: Int) -> Int? { availabilitySource?.copies(piece) }
 
     func status(_ piece: Int) -> String {
         switch Self.byte(data, at: piece) {
@@ -287,13 +464,14 @@ struct PieceMapView: View, Equatable {
 
     // Keep a single accessible selection for the canvas, including for
     // very large torrents. Announce the same one-based number as Jump.
-    func selectionDescription(_ selected: Int?, activity: PieceActivity) -> String {
+    func selectionDescription(_ selected: Int?, activity: PieceActivity, swarm: SwarmAvailability? = nil) -> String {
         guard let piece = selected, (0..<pieceCount).contains(piece) else {
             return "No piece selected"
         }
         var details = ["Piece \(piece + 1) of \(pieceCount)", status(piece)]
-        if let n = copies(piece) {
-            details.append(n == 1 ? "1 peer" : (n == 63 ? "63 or more peers" : "\(n) peers"))
+        if let source = swarm?.source ?? availabilitySource, let n = source.copies(piece) {
+            details.append(source.peers(n, spoken: true))
+            if let rarity = swarm?.rarity(n) { details.append(rarity) }
         }
         if let item = activity.records[piece] {
             if let blocks = item.blocks { details.append(blocks) }
@@ -652,7 +830,7 @@ struct PieceMapView: View, Equatable {
 
     func tile(_ index: Int, columns: Int, recent: [Int], activity: PieceActivity,
               layer: PieceLayer = .state, pitch: CGFloat = 8, rows: Int = tileRows,
-              selected: Int? = nil) -> Tile {
+              selected: Int? = nil, swarm: SwarmAvailability? = nil) -> Tile {
         let capacity = columns * rows
         let start = index * capacity
         let count = min(capacity, max(0, pieceCount - start))
@@ -661,20 +839,16 @@ struct PieceMapView: View, Equatable {
         var cells: [UInt8]
         if layer == .requests {
             cells = [UInt8](repeating: 0x30, count: count)
+        } else if layer == .availability {
+            cells = swarm?.cells(in: start..<(start + count)) ?? []
         } else {
-            let source = layer == .availability ? availability : data
-            cells = source.utf8.withContiguousStorageIfAvailable { bytes in
+            cells = data.utf8.withContiguousStorageIfAvailable { bytes in
                 let lower = min(start, bytes.count)
                 let upper = min(start + count, bytes.count)
                 return Array(bytes[lower..<upper])
-            } ?? Array(source.utf8.dropFirst(start).prefix(count))
+            } ?? Array(data.utf8.dropFirst(start).prefix(count))
             if cells.count < count {
                 cells.append(contentsOf: repeatElement(0x30, count: count - cells.count))
-            }
-            if layer == .availability {
-                for i in cells.indices {
-                    cells[i] = PieceLayer.band(PieceLayer.availability(cells[i]) ?? 0)
-                }
             }
         }
 
@@ -692,7 +866,7 @@ struct PieceMapView: View, Equatable {
                 if layer == .state {
                     active.append(i - start)
                 } else {
-                    cells[i - start] = PieceLayer.band(activity.records[i]?.requests ?? 0)
+                    cells[i - start] = PieceLayer.requestBand(activity.records[i]?.requests ?? 0)
                 }
             }
         }
@@ -790,11 +964,51 @@ struct PieceMapView: View, Equatable {
         }
     }
 
-    // Hover invalidates the inspector alone, never the surrounding map.
-    private final class Pointer: ObservableObject {
-        @Published private(set) var preview: Target?
+    // Hover updates the inspector and availability tooltip independently of
+    // the canvas, selection and map controls.
+    @Observable fileprivate final class Pointer {
+        private(set) var preview: Target?
         func show(_ target: Target?) {
             if preview != target { preview = target }
+        }
+    }
+
+    private struct GridHelp: ViewModifier {
+        let swarm: SwarmAvailability?
+        let pointer: Pointer
+
+        private var tooltip: String {
+            guard let swarm else { return "Hover for piece information or click to pin it." }
+            return swarm.tooltip(pointer.preview?.index(on: swarm.source.owner, count: swarm.source.count))
+        }
+
+        func body(content: Content) -> some View { content.help(tooltip) }
+    }
+
+    struct AvailabilityLegend: View {
+        let swarm: SwarmAvailability
+        let dark: Bool
+
+        var body: some View {
+            let colors = PieceLayer.availability.palette(dark: dark)
+            LegendLayout {
+                Text("Peer copies")
+                    .foregroundStyle(.secondary)
+                    .help(swarm.explanation)
+                    .accessibilityHint(swarm.explanation)
+                ForEach(swarm.bands, id: \.tone) { band in
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(colors[band.tone]).frame(width: 8, height: 8)
+                        Text(band.label).monospacedDigit().minimumScaleFactor(0.65)
+                    }
+                    .help(swarm.description(of: band))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(swarm.description(of: band))
+                }
+            }
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -806,6 +1020,7 @@ struct PieceMapView: View, Equatable {
         @MapState private var showingCounts = false
         @MapState private var pointer = Pointer()
         @MapState private var navigation = Navigation()
+        @MapState private var cached: SwarmAvailability?
         @FocusState private var gridFocused: Bool
 
         private var layer: PieceLayer { navigation.layer }
@@ -814,9 +1029,15 @@ struct PieceMapView: View, Equatable {
             navigation.pin?.index(on: map.transferID, count: map.pieceCount)
         }
 
-        private var unavailable: Bool {
-            layer == .availability && map.availability.utf8.count != map.pieceCount
+        private var swarm: SwarmAvailability? {
+            // Keep the last complete frame while a newer histogram is running.
+            // A transfer switch or a missing snapshot must hide it immediately.
+            guard layer == .availability, let cached, cached.source.owner == map.transferID,
+                  cached.source.count == map.pieceCount, map.availabilitySource != nil else { return nil }
+            return cached
         }
+
+        private var unavailable: Bool { layer == .availability && swarm == nil }
 
         private func select(_ piece: Int?, reveal: Bool = false) {
             pointer.show(nil)
@@ -910,11 +1131,13 @@ struct PieceMapView: View, Equatable {
                     Spacer(minLength: 0)
                     Text("Arrow keys move the selection").foregroundStyle(.secondary)
                 }
+            } else if layer == .availability {
+                if let swarm { AvailabilityLegend(swarm: swarm, dark: map.isDark) }
             } else {
                 let colors = layer.palette(dark: map.isDark)
                 let labels = ["0", "1", "2–3", "4–7", "8+"]
                 HStack(spacing: 9) {
-                    Text(layer == .availability ? "Peer copies" : "In flight")
+                    Text("In flight")
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                     ForEach(labels.indices, id: \.self) { i in
@@ -925,16 +1148,14 @@ struct PieceMapView: View, Equatable {
                         }
                     }
                 }
-                .help(layer == .availability
-                    ? "How many connected peers report having each piece."
-                    : "Block requests in flight for each piece.")
+                .help("Block requests in flight for each piece.")
             }
         }
 
         private func canvas(_ index: Int, grid: Grid, recent: [Int]) -> some View {
             let height = CGFloat(min(grid.rowsPerTile, grid.rows - index * grid.rowsPerTile)) * grid.pitch
             return map.tile(index, columns: grid.columns, recent: recent, activity: activity,
-                            layer: layer, pitch: grid.pitch, rows: grid.rowsPerTile, selected: selected)
+                            layer: layer, pitch: grid.pitch, rows: grid.rowsPerTile, selected: selected, swarm: swarm)
                 .equatable()
                 .frame(height: height)
                 .contentShape(Rectangle())
@@ -942,7 +1163,7 @@ struct PieceMapView: View, Equatable {
                     select(grid.piece(in: index, at: point))
                 }
                 .onContinuousHover { phase in
-                    guard selected == nil else { return }
+                    guard selected == nil || layer == .availability else { return }
                     switch phase {
                     case .active(let point):
                         pointer.show(grid.piece(in: index, at: point).map {
@@ -964,8 +1185,9 @@ struct PieceMapView: View, Equatable {
                 }
                 .focusable()
                 .focused($gridFocused)
-                .accessibilityLabel("Piece grid")
-                .accessibilityValue(map.selectionDescription(selected, activity: activity))
+                .modifier(GridHelp(swarm: swarm, pointer: pointer))
+                .accessibilityLabel(layer == .availability ? "Piece availability grid" : "Piece grid")
+                .accessibilityValue(map.selectionDescription(selected, activity: activity, swarm: swarm))
                 .accessibilityAdjustableAction { direction in
                     guard grid.count > 0 else { return }
                     switch direction {
@@ -1005,6 +1227,7 @@ struct PieceMapView: View, Equatable {
 
         var body: some View {
             let recent = recentCheckIndices(map.recentChecks, pieceCount: map.pieceCount)
+            let source = layer == .availability ? map.availabilitySource : nil
             VStack(spacing: compact ? 4 : 8) {
                 controls
                 if unavailable {
@@ -1020,16 +1243,32 @@ struct PieceMapView: View, Equatable {
                     }
                 }
                 Divider()
-                Inspector(map: map, activity: activity, pointer: pointer, selected: selected, compact: compact) { select(nil) }
+                Inspector(map: map, activity: activity, pointer: pointer, selected: selected,
+                          swarm: swarm, compact: compact) { select(nil) }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, compact ? 5 : 9)
+            // Only a new availability snapshot warrants a scan. Selection,
+            // zoom and activity changes reuse it and touch visible cells only.
+            .task(id: source) {
+                guard let source else {
+                    if layer == .availability { cached = nil }
+                    return
+                }
+                guard cached?.source != source else { return }
+                let scan = Task.detached(priority: .userInitiated) { SwarmAvailability(source) }
+                let result = await withTaskCancellationHandler {
+                    await scan.value
+                } onCancel: { scan.cancel() }
+                if !Task.isCancelled { cached = result }
+            }
             .onChange(of: layer) { _, _ in
                 pointer.show(nil)
                 if selected != nil { navigation.jump += 1 }
             }
             .onChange(of: map.transferID) { _, _ in
                 if gridFocused { gridFocused = false }
+                if let cached, cached.source.owner != map.transferID { self.cached = nil }
                 pointer.show(nil)
                 if navigation.pin != nil { navigation.switchTransfer() }
             }
@@ -1089,8 +1328,9 @@ struct PieceMapView: View, Equatable {
     private struct Inspector: View {
         let map: PieceMapView
         let activity: PieceActivity
-        @ObservedObject var pointer: Pointer
+        let pointer: Pointer
         let selected: Int?
+        let swarm: SwarmAvailability?
         var compact = false
         let clear: () -> Void
         @StateObject private var cache = PieceFileIndex.Cache()
@@ -1104,18 +1344,17 @@ struct PieceMapView: View, Equatable {
             return cache.index(for: map.files, on: map.transferID)
         }
 
-        private func peers(_ count: Int) -> String {
-            switch count {
-            case 1: return "1 peer"
-            case 63: return "63+ peers"
-            default: return "\(count) peers"
-            }
+        private func availability(_ piece: Int) -> String? {
+            guard let source = swarm?.source ?? map.availabilitySource, let copies = source.copies(piece) else { return nil }
+            let count = source.peers(copies)
+            if let rarity = swarm?.rarity(copies) { return "\(count) · \(rarity)" }
+            return count
         }
 
         private func summary(_ piece: Int) -> String {
             let item = activity.records[piece]
             var summary = [String]()
-            if let copies = map.copies(piece) { summary.append(peers(copies)) }
+            if let copies = availability(piece) { summary.append(copies) }
             if let blocks = item?.blocks { summary.append(blocks) }
             if let n = item?.requests, n > 0 { summary.append(n == 1 ? "1 request" : "\(n) requests") }
             if let ms = item?.verificationMs { summary.append(String(format: "%.1f ms", ms)) }
@@ -1133,8 +1372,8 @@ struct PieceMapView: View, Equatable {
                     LabeledContent("Byte offsets", value: "\(range.lowerBound.formatted())–\((range.upperBound - 1).formatted())")
                         .help("Zero-based offsets in the torrent layout, including gaps between aligned files.")
                 }
-                if let copies = map.copies(piece) {
-                    LabeledContent("Availability", value: peers(copies))
+                if let copies = availability(piece) {
+                    LabeledContent("Availability", value: copies)
                 }
                 if let item {
                     Divider()
@@ -1199,6 +1438,7 @@ struct PieceMapView: View, Equatable {
                         Text("Piece \(piece + 1) · \(map.status(piece))")
                             .fontWeight(.medium)
                         Text(summary(piece)).foregroundStyle(.secondary)
+                            .help(map.selectionDescription(piece, activity: activity, swarm: swarm))
                         if !compact, let range = map.byteRange(piece, in: files),
                            let first = files.matches(range).first {
                             Text(first.path).truncationMode(.middle).foregroundStyle(.secondary)
@@ -1223,6 +1463,9 @@ struct PieceMapView: View, Equatable {
                             .help("Clear selection")
                             .accessibilityLabel("Clear selection")
                     }
+                } else if let swarm {
+                    Text(swarm.summary).foregroundStyle(.secondary).lineLimit(2)
+                        .help(swarm.explanation)
                 } else {
                     Text("Hover for piece information or click to pin it.")
                         .foregroundStyle(.secondary).lineLimit(2)

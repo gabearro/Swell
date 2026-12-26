@@ -46,6 +46,12 @@ struct TransportStoreProbe {
                 report("STORE READY")
             }
             guard ready else { continue }
+            // This session has a single torrent, no web seeds and no filters.
+            // Every visible peer patch must carry the matching sidebar values.
+            let peers = store.state.peers
+            precondition(transfer.peerCount == peers.count)
+            precondition(abs(transfer.downloadRate - peers.reduce(0.0) { $0 + $1.downloadRate }) < 1)
+            precondition(abs(transfer.uploadRate - peers.reduce(0.0) { $0 + $1.uploadRate }) < 1)
             for peer in store.state.peers where seen.insert(peer.transport).inserted {
                 report("STORE TRANSPORT " + peer.transport)
             }

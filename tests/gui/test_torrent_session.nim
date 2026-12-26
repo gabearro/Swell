@@ -1,4 +1,5 @@
 ## In-memory session and UI checks. Never start discovery or load a real session.
+import std/importutils
 include ../../examples/gui/torrent/bridge
 include "bridge_actions.nim.inc"
 
@@ -402,6 +403,20 @@ when declared(pieceRevision) and declared(restoreVerifiedPiece):
     doAssert gTorrents[0].pieceMapData == states and gTorrents[0].requests.len == 0
     echo "PASS: bounded exact maps, fresh first frames, independent deltas and late reply isolation"
 
+block availabilityEncoding:
+  doAssert encodeAvailability([]) == ""
+  doAssert encodeAvailability([-1, 0, 1, 62]) == "AAB+"
+  doAssert encodeAvailability([0, 63, 64, 65, 4095]) == ":AAA/BABB//"
+  doAssert encodeAvailability([4096, 62, 63]) == ":BAAAA+AA/"
+  for copies in [63, 64, 110, 4095, 4096, 262143, 262144, high(int32).int]:
+    let text = encodeAvailability([copies, 1, 0])
+    let width = (text.len - 1) div 3
+    doAssert text[0] == ':' and width in 2..6 and text.len == 3 * width + 1
+    var value = 0
+    for i in 1..width: value = value * 64 + AvailabilityAlphabet.find(text[i])
+    doAssert value == copies
+  echo "PASS: exact peer copy counts in small and large swarms"
+
 block pieceFileLayout:
   bridgeResetForTest()
   gEventLoopRunning = true
@@ -745,18 +760,30 @@ block magnetDiskCheck:
 
 echo "PASS: selected progress, ETA, recheck, and seeding transitions"
 
+proc sampledPeer(rates: var PeerRates, peer: PeerConn, stamp: float): PeerSnapshotEntry =
+  rates.beginSample(stamp)
+  result = buildPeerSnapshotEntry(peer, 1)
+  result.traffic = rates.samplePeer(peer.connGeneration, peer.bytesDownloaded,
+                                   peer.bytesUploaded, peer.reconnectedAt > 0)
+  rates.finishSample(1, 0)
+
 block peerSamples:
   bridgeResetForTest()
   let id = registerTorrent("rates", "", true, @[])
   gTorrents[0].paused = false
   gTorrents[0].status = tsDownloading
+  var rates: PeerRates
+  let peer = PeerConn(ip: "127.0.0.1", port: 6881, connGeneration: 3, transport: ptUtp)
   proc pollPeers(id: int, time: float, downloaded: int64) =
+    peer.bytesDownloaded = downloaded
+    let row = sampledPeer(rates, peer, time)
     doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
       snapshotMask: dmPeers, peerSnapshotTime: time, intParam2: 1,
-      protocol: ProtocolSnapshot(utpPeers: 1),
-      peerSnapshot: @[PeerSnapshotEntry(address: "peer", bytesDownloaded: downloaded)]))
+      protocol: ProtocolSnapshot(utpPeers: 1), liveDown: row.traffic.down,
+      peerSnapshot: @[row]))
     discard processUiEvents()
     buildPeerInfoFromSnapshot(id)
+    doAssert gTorrents[0].downloadRate == gPeers[0].downloadRate
   pollPeers(id, 1, 100)
   doAssert 'D' notin gPeers[0].flags
   pollPeers(id, 2, 400)
@@ -769,7 +796,7 @@ block peerSamples:
   doAssert injectEvent(gRuntime, UiEvent(kind: uiTorrentPaused, torrentId: id))
   discard processUiEvents()
   doAssert gTorrents[0].protocol.utpPeers == 0 and gPeerSnapshots.len == 0
-  doAssert gLastPeerPollTimes.len == 0 and gPeerSmoothedRates.len == 0
+  doAssert gTorrents[0].peerSnapshotTime == 0 and gTorrents[0].downloadRate == 0
 
 echo "PASS: idle peer decay, stable redraws and final transport counts"
 
@@ -779,8 +806,9 @@ block peerPayloadState:
   let peer = PeerConn(ip: "127.0.0.1", port: 6882, connGeneration: 1,
                       amInterested: true, peerInterested: true)
   let ts = findTorrentById(id)
+  var rates: PeerRates
   template sample(time: float) =
-    gPeerSnapshots[id] = @[buildPeerSnapshotEntry(peer, 1)]
+    gPeerSnapshots[id] = @[sampledPeer(rates, peer, time)]
     ts.peerSnapshotTime = time
     buildPeerInfoFromSnapshot(id)
   sample(1.0)
@@ -801,6 +829,7 @@ block peerPayloadState:
   doAssert 'd' in gPeers[0].flags and 'u' in gPeers[0].flags
   doAssert gPeers[0].downloadRate > 0 and 'D' notin gPeers[0].flags
   inc peer.connGeneration
+  peer.reconnectedAt = epochTime()
   peer.bytesUploaded += 16_384
   sample(5.0)
   doAssert gPeers[0].uploadRate == 0 and 'U' notin gPeers[0].flags
@@ -820,13 +849,18 @@ block peerSourcePatch:
   # The listener sets direction when it accepts the socket. Route
   # attribution may change later without changing that direction.
   when compiles(peer.inbound): peer.inbound = true
+  var rates: PeerRates
   proc pollPeer(sample: float): JsonNode =
+    let row = sampledPeer(rates, peer, sample)
+    let rateChanged = gTorrents[0].downloadRate != row.traffic.down or
+                      gTorrents[0].uploadRate != row.traffic.up
     doAssert injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
       snapshotMask: dmPeers, peerSnapshotTime: sample, intParam2: 1,
-      protocol: ProtocolSnapshot(utpPeers: 1), peerSnapshot: @[buildPeerSnapshotEntry(peer, 1)]))
+      liveDown: row.traffic.down, liveUp: row.traffic.up,
+      protocol: ProtocolSnapshot(utpPeers: 1), peerSnapshot: @[row]))
     var frame = newSeq[byte](4) & sendAction(tagPoll, capabilities = 3).statePatch
     for field in decodeRequestFields(addr frame[0], frame.len.uint32):
-      if sample > 1: doAssert field.fieldId != fldTorrents
+      if sample > 1 and not rateChanged: doAssert field.fieldId != fldTorrents
       if field.fieldId == fldPeers:
         doAssert field.fieldId == 4 and field.valueType == bridgeTypeJson
         let rows = parseJson(decodeStringBytes(field.payload))
@@ -891,6 +925,7 @@ block peerSourcePatch:
     doAssert "Introduced 2 direct uTP connections." in sender["flagsTooltip"].getStr
     doAssert sender["source"].getStr == "Relayed"
     inc peer.connGeneration
+    peer.reconnectedAt = epochTime()
     peer.bytesUploaded += 8192
     doAssert pollPeer(9)["source"].getStr == "Incoming"
     peer.transport = ptUtp
@@ -903,6 +938,93 @@ block peerSourcePatch:
   peer.extensions.clientName = "  Client β 4.5  "
   doAssert buildPeerSnapshotEntry(peer, 1).clientName == "Client β 4.5"
   echo "PASS: peer patches distinguish holepunch capability from connection source"
+
+block synchronizedTransferRows:
+  privateAccess(TorrentClient)
+  bridgeResetForTest()
+  gEventLoopRunning = true
+  defer: gEventLoopRunning = false
+  let id = registerTorrent("live", "", true, @[])
+  discard registerTorrent("unrelated", "", true, @[])
+  let tc = newTorrentClient(TorrentMetainfo(info: TorrentInfo(name: "demo",
+    pieceLength: 4, totalLength: 4, pieces: repeat('x', 20))))
+  let ts = addr gTorrents[0]
+  ts.paused = false
+  ts.clientActive = true
+  ts.status = tsDownloading
+  let tcp = newPeerConn("127.0.0.1", 6881, tc.metainfo.info.infoHash, tc.peerId, tc.peerEvents)
+  let utp = newPeerConn("127.0.0.1", 6882, tc.metainfo.info.infoHash, tc.peerId, tc.peerEvents)
+  for i, peer in [tcp, utp]:
+    peer.state = psActive
+    peer.connGeneration = uint32(i + 1)
+    peer.transport = if i == 0: ptTcp else: ptUtp
+    tc.peers[peer.cachedAddr] = peer
+    tc.peerKeysCached.add(peer.cachedAddr)
+  var rates: PeerRates
+  var metrics: ActivityMetrics
+  rates.beginSample(10)
+  proc read(stamp: float, immediate = false, details = true): UiEvent =
+    let rows = rates.readPeerCounters(tc, 1, details, not immediate, metrics, stamp)
+    result = UiEvent(kind: if immediate: uiPeers else: uiProgress, torrentId: id,
+      snapshotMask: if details: dmPeers else: 0'u32,
+      floatParam: 111, floatParam2: 222, sampledAt: stamp,
+      metrics: ActivityMetrics(available: not immediate))
+    result.setPeerRead(rows, 1)
+  proc publish(event: sink UiEvent): BridgeDispatchTestResult =
+    doAssert injectEvent(gRuntime, move event)
+    issue(tagPoll, [], 7)
+  proc checkLive(count: int, web = 0.0) =
+    var down = 0.0
+    var up = 0.0
+    for row in gPeers:
+      down += row.downloadRate
+      up += row.uploadRate
+    doAssert gPeers.len == count and ts.peerCount == count
+    doAssert ts.protocol.tcpPeers + ts.protocol.utpPeers == count
+    doAssert ts.downloadRate == down + web and ts.uploadRate == up
+    doAssert gStatusDownRate == ts.downloadRate and gStatusUpRate == ts.uploadRate
+  # The first visible read must already include previous background traffic.
+  tcp.bytesUploaded = 32768
+  utp.bytesDownloaded = 16384
+  discard publish(read(11, details = false))
+  issue(tagSelectTorrent, [input(fldSelectedTorrentId, id), input(fldDetailTab, 2)], 7)
+  discard gCommandQueue.drainAll()
+  let first = publish(read(11.02, immediate = true))
+  doAssert parseJson(first.stringValue(fldPeers)).len == 2
+  checkLive(2)
+  doAssert ts.uploadRate > 0 and ts.downloadRate > 0
+  # Batch several samples and update only the selected library row. The
+  # source counters for the chart intentionally have different values.
+  tcp.bytesUploaded += 16384
+  doAssert injectEvent(gRuntime, read(12))
+  utp.bytesDownloaded += 65536
+  let both = publish(read(13))
+  let delta = parseJson(both.stringValue(fldTorrents, bridgeTypeIndexedUpdate))
+  doAssert delta["indices"] == %*[0]
+  doAssert delta["items"][0]["peerCount"].getInt == 2
+  doAssert both.stringValue(fldPeers).len > 0
+  checkLive(2)
+  doAssert ts.history.samples[^1].down == 111 and ts.history.samples[^1].up == 222
+  var late = read(14)
+  tcp.state = psDisconnected
+  let left = publish(read(14.1, immediate = true))
+  doAssert parseJson(left.stringValue(fldPeers)).len == 1
+  doAssert parseJson(left.stringValue(fldTorrents, bridgeTypeIndexedUpdate))["items"][0]["peerCount"].getInt == 1
+  checkLive(1)
+  doAssert ts.uploadRate == 0 and ts.protocol.tcpPeers == 0
+  discard publish(move late)
+  checkLive(1)
+  doAssert ts.uploadRate == 0 and ts.protocol.tcpPeers == 0
+  tc.webSeedBytes = 8192
+  discard publish(read(15))
+  doAssert rates.webRate > 0
+  checkLive(1, rates.webRate)
+  utp.state = psDisconnected
+  let gone = publish(read(16))
+  doAssert gone.stringValue(fldPeers) == "[]"
+  checkLive(0, rates.webRate)
+  doAssert rates.currentPeer(1) == PeerTraffic() and rates.currentPeer(2) == PeerTraffic()
+  echo "PASS: same-sample sidebar and peer rates through tab reads, batches, churn and HTTP seeds"
 
 block peerReadOnDemand:
   bridgeResetForTest()

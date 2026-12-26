@@ -23,7 +23,7 @@ struct PeerStoreProbe {
         store.send(.startPoll)
         var selected = false, started = false, complete = false, disabled = false
         var labels = [String: String]()
-        var checked = false
+        var checked = false, synchronizedUpload = false
         let deadline = ContinuousClock.now.advanced(by: .seconds(300))
         while !files.fileExists(atPath: "shutdown") && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
@@ -53,7 +53,18 @@ struct PeerStoreProbe {
                 checked = true
                 report("STORE sockets " + store.state.routerCheck.replacingOccurrences(of: "\n", with: " "))
             }
-            for peer in store.state.peers {
+            let peers = store.state.peers
+            if started {
+                let upload = peers.reduce(0.0) { $0 + $1.uploadRate }
+                precondition(transfer.peerCount == peers.count)
+                precondition(abs(transfer.downloadRate - peers.reduce(0.0) { $0 + $1.downloadRate }) < 1)
+                precondition(abs(transfer.uploadRate - upload) < 1)
+                if upload > 0 && !synchronizedUpload {
+                    synchronizedUpload = true
+                    report("STORE synchronized upload")
+                }
+            }
+            for peer in peers {
                 guard labels[peer.transport] != peer.connectionID + peer.sourceLabel else { continue }
                 precondition(peer.inbound && !peer.connectionID.isEmpty)
                 labels[peer.transport] = peer.connectionID + peer.sourceLabel

@@ -711,6 +711,20 @@ struct TorrentLibraryTests {
         print("PASS: piece map preferences survive switches while pins and file metadata stay local")
     }
 
+    private struct IndexedRows<Item: Encodable>: Encodable {
+        let previousCount: Int
+        let indices: [Int]
+        let items: [Item]
+    }
+
+    private static func replaceRow<Item: Encodable>(_ item: Item, at index: Int, field: UInt16,
+                                                    count: Int, state: inout GUIState) throws -> Bool {
+        let patch = IndexedRows(previousCount: count, indices: [index], items: [item])
+        let data = try JSONEncoder().encode(patch)
+        return guiBridgeApplyPatchField(state: &state, fieldId: field,
+            valueType: guiBridgeValueTypeIndexedArrayUpdate, payload: data)
+    }
+
     @MainActor static func testPaneInputs() throws {
         let rows = [Torrent(id: 5, name: "One", state: "downloading", totalSize: 64, pieceCount: 2)]
         let files = [TorrentFile(path: "One/1", size: 3), TorrentFile(path: "One/2", size: 61)]
@@ -736,18 +750,12 @@ struct TorrentLibraryTests {
         var state = GUIState()
         state.files = files
         state.peers = [PeerInfo(address: "A"), PeerInfo(address: "B", source: "Incoming")]
-        func replace<T: Encodable>(_ item: T, at index: Int, field: UInt16) throws -> Bool {
-            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(item))
-            let data = try JSONSerialization.data(withJSONObject: [
-                "previousCount": 2, "indices": [index], "items": [object]] as [String: Any])
-            return guiBridgeApplyPatchField(state: &state, fieldId: field,
-                valueType: guiBridgeValueTypeIndexedArrayUpdate, payload: data)
-        }
-        let updatedFile = try replace(changed[0], at: 0, field: 3)
-        let updatedPeer = try replace(PeerInfo(address: "B", source: "Relayed"), at: 1, field: 4)
+        let updatedFile = try replaceRow(changed[0], at: 0, field: 3, count: state.files.count, state: &state)
+        let updatedPeer = try replaceRow(PeerInfo(address: "B", source: "Relayed"), at: 1, field: 4,
+                                         count: state.peers.count, state: &state)
         precondition(updatedFile && state.files[0].priority == "skip" && state.files[1].size == 61)
         precondition(updatedPeer && state.peers[0].address == "A" && state.peers[1].relayed)
-        let invalid = try replace(PeerInfo(address: "C"), at: 2, field: 4)
+        let invalid = try replaceRow(PeerInfo(address: "C"), at: 2, field: 4, count: state.peers.count, state: &state)
         precondition(!invalid && state.peers[1].address == "B")
         let json = #"[[3,1,"A/\"item\""],[0,0,"empty"],[4,0,"B"]]"#
         let index = try JSONDecoder().decode(PieceFileIndex.self, from: Data(json.utf8))
@@ -1301,6 +1309,120 @@ struct TorrentLibraryTests {
         print("PASS: pane focus stays local to the active tab and transfer")
     }
 
+    @MainActor static func testMountedPeerUpdates() throws {
+        // Keep both panes mounted on one transfer. No click, sort, resize or
+        // change of selection should be needed to make a bridge tick visible.
+        let store = GUIStore()
+        var live = Torrent(id: 4, name: "Linux.iso", state: "downloading", progress: 0.5,
+                           downloadRate: 1_048_576, totalSize: 1_073_741_824, peerCount: 2,
+                           pieceCount: 1024, verifiedPieces: 512, queuePosition: 1)
+        var peers = [
+            PeerInfo(address: "192.0.2.1:6881", downloadRate: live.downloadRate, progress: 0.9,
+                     flags: "D", transport: "uTP", connectionID: "one"),
+            PeerInfo(address: "192.0.2.2:6881", progress: 0.1, transport: "TCP", connectionID: "two")
+        ]
+        store.state.torrents = [Torrent(id: 3, name: "Other", state: "paused", queuePosition: 0), live]
+        store.state.selectedTorrentId = live.id
+        store.state.detailTab = TransferTab.peers.rawValue
+        store.state.peers = peers
+        let browser = Component_TorrentBrowser(store: store, isDark: false)
+            .environmentObject(TorrentLibraryControls())
+            .environmentObject(TorrentLocationFlow())
+        let host = NSHostingView(rootView: browser)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.contentView = nil; window.close() }
+
+        func layout() {
+            host.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+        }
+        func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+            if let match = view as? T { return match }
+            for child in view.subviews where !child.isHidden {
+                if let match = find(type, in: child) { return match }
+            }
+            return nil
+        }
+        layout()
+        guard let sidebar = find(TransferTable.Table.self, in: host),
+              let row = sidebar.view(atColumn: 0, row: 1, makeIfNecessary: true) as? TransferTable.SidebarCell,
+              let content = find(NSHostingView<TransferTable.SidebarRow>.self, in: row),
+              let table = find(PeerTable.Table.self, in: host) else { preconditionFailure("Missing live tables") }
+        precondition(table.numberOfRows == 2 && sidebar.selectedRow == 1)
+        precondition(row.accessibilityLabel()?.contains(formatRate(live.downloadRate)) == true)
+
+        // Publish the indexed library row and any peer changes in one state
+        // assignment, as the bridge does. A size change sends all peer rows.
+        func tick() throws {
+            var next = store.state
+            live.peerCount = peers.count
+            let changed = try replaceRow(live, at: 1, field: 1, count: next.torrents.count, state: &next)
+            precondition(changed)
+            if peers.count != next.peers.count {
+                let payload = try JSONEncoder().encode(peers)
+                precondition(guiBridgeApplyPatchField(state: &next, fieldId: 4,
+                    valueType: guiBridgeValueTypeJSON, payload: payload))
+            } else if !peers.isEmpty {
+                let updated = try replaceRow(peers[0], at: 0, field: 4, count: next.peers.count, state: &next)
+                precondition(updated)
+            }
+            store.state = next
+            layout()
+            precondition(store.state.selectedTorrentId == live.id && store.state.detailTab == TransferTab.peers.rawValue)
+            precondition(find(TransferTable.Table.self, in: host) === sidebar && sidebar.selectedRow == 1)
+            precondition(sidebar.view(atColumn: 0, row: 1, makeIfNecessary: false) === row)
+            let label = content.rootView.status
+            precondition(row.accessibilityLabel() == content.rootView.description)
+            let seeding = live.state == "seeding"
+            let rate = seeding ? live.uploadRate : live.downloadRate
+            if rate > 0 { precondition(label.contains(formatRate(rate)), label) }
+            if peers.isEmpty {
+                precondition(find(PeerTable.Table.self, in: host) == nil)
+                precondition(!label.contains("peer") && !label.contains("B/s"), label)
+                return
+            }
+            if seeding { precondition(label.contains(peers.count == 1 ? "1 peer" : "\(peers.count) peers"), label) }
+            precondition(find(PeerTable.Table.self, in: host) === table && table.numberOfRows == peers.count)
+            let field: PeerTable.Column = seeding && !table.mode.combinedRates ? .up : .down
+            let column = table.column(withIdentifier: field.identifier)
+            let cell = table.view(atColumn: column, row: 0, makeIfNecessary: true) as! PeerTable.TextCell
+            let peerRate = seeding ? peers[0].uploadRate : peers[0].downloadRate
+            precondition(cell.lines.contains { $0.text.contains(formatRate(peerRate)) })
+        }
+
+        // Per-peer rates use their own smoothing. Display each supplied
+        // rate even if the transfer aggregate differs from the peer total.
+        live.downloadRate = 3_145_728
+        peers[0].downloadRate = 2_621_440
+        try tick()
+        live.state = "seeding"
+        live.progress = 1
+        live.verifiedPieces = live.pieceCount
+        live.downloadRate = 0
+        live.uploadRate = 524_288
+        peers[0].downloadRate = 0
+        peers[0].uploadRate = 458_752
+        peers[0].flags = "U"
+        try tick()
+        live.uploadRate = 786_432
+        peers[0].uploadRate = 720_896
+        try tick()
+        peers.removeLast()
+        try tick()
+        peers.append(PeerInfo(address: "192.0.2.3:6881", transport: "uTP", connectionID: "three"))
+        live.uploadRate = 1_048_576
+        peers[0].uploadRate = 917_504
+        try tick()
+        peers.removeAll()
+        live.uploadRate = 0
+        try tick()
+        print("PASS: live sidebar and Peers refresh rates, counts and disconnects without reselection")
+    }
+
     @MainActor static func testMountedLibrary() {
         let store = GUIStore()
         let controls = TorrentLibraryControls()
@@ -1645,6 +1767,7 @@ struct TorrentLibraryTests {
         testMenuBarTracking()
         testToolbarTargets()
         testMountedLibrary()
+        try! testMountedPeerUpdates()
         testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
         testConnectionSettings()

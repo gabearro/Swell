@@ -266,7 +266,10 @@ def peer_store(executable, home, host, delay):
                 raise
     labels = {"uTP": [], "TCP": []}
     tokens = {}
-    for row in output.read_text(errors="replace").splitlines():
+    events = output.read_text(errors="replace")
+    if "STORE synchronized upload" not in events:
+        raise AssertionError("Expected live matching peer and sidebar upload rates")
+    for row in events.splitlines():
         if not row.startswith("ROW "):
             continue
         _, transport, identity, label = row.split(" ", 3)

@@ -117,7 +117,7 @@ proc detailUpdates(tab, count: int) =
       sample.fileProgress[active] = (i+1).float / 100.0
     else:
       sample.peerSnapshotTime = (i+1).float
-      sample.peerSnapshot[active].bytesDownloaded += int64((i+1) * 16384)
+      sample.peerSnapshot[active].traffic = PeerTraffic(receiving: true, down: (i+1).float * 16384)
     doAssert injectEvent(gRuntime, sample)
     let start = getMonoTime()
     let patch = issue(tagPoll, [], 7)

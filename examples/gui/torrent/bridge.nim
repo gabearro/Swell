@@ -51,6 +51,7 @@ import cps/bittorrent/metadata
 import cps/bittorrent/pieces
 import cps/bittorrent/peer
 import ./peer_diagnostics
+import ./peer_rates
 import cps/bittorrent/peerid
 import cps/bittorrent/extensions
 import cps/bittorrent/mse
@@ -650,6 +651,7 @@ type
     protocol: ProtocolSnapshot
     wantedProgress, wantedBytes, wantedRemaining: float
     peerSnapshotTime: float
+    liveDown, liveUp: float   # Sum of the sampled peer rates plus any HTTP seeds.
     sampledAt, queuedAt: float  # Monotonic capture and handoff, independent of the visible tab.
     sampleDue: float           # Planned chart sample time. Zero for legacy producers.
     interimProgress: bool      # Peer/rate or metadata refresh between chart samples.
@@ -689,8 +691,7 @@ type
     clientName: string    # extension handshake, with peer ID as a fallback
     introducedPeer: bool
     inbound: bool
-    bytesDownloaded: int64
-    bytesUploaded: int64
+    traffic: PeerTraffic
     progress: float       # precomputed from bitfield
     flags: string         # capability flags, independent of sample timing
     downState, upState: char  # fallback when the sample carries no payload
@@ -856,13 +857,6 @@ type
 
     # Per-torrent peer snapshots (populated from event queue, read on main thread)
     peerSnapshots: Table[int, seq[PeerSnapshotEntry]]
-    # Per-peer rate tracking (smoothed via EMA, keyed by "torrentId:address")
-    peerSmoothedRates: Table[string, tuple[down: float, up: float]]
-    peerPrevBytes: Table[string, tuple[down: int64, up: int64, generation: uint32, receiving, sending: bool]]
-    lastPeerPollTimes: Table[int, float]  # per-torrent last peer rate computation time
-    # Per-torrent rate tracking (smoothed via EMA, keyed by torrentId)
-    torrentPrevBytes: Table[int, tuple[down: int64, up: int64, time: float]]
-    torrentSmoothedRates: Table[int, tuple[down: float, up: float]]
 
     # Add torrent form state
     showAddTorrent: bool
@@ -986,7 +980,6 @@ proc initRuntimeDefaults*(runtime: var BridgeRuntime) =
   runtime.pauseAfterDownload = false
   runtime.detailTab = 0
   runtime.pieceMapData = ""
-  # lastPeerPollTimes is a Table, initialized empty by default
   runtime.showAddTorrent = false
   runtime.addMagnetLink = ""
   runtime.addTorrentPath = ""
@@ -1089,11 +1082,6 @@ template gPeers: untyped = gRuntime.peers
 template gTrackers: untyped = gRuntime.trackers
 template gPieceMapData: untyped = gRuntime.pieceMapData
 template gPeerSnapshots: untyped = gRuntime.peerSnapshots
-template gPeerSmoothedRates: untyped = gRuntime.peerSmoothedRates
-template gPeerPrevBytes: untyped = gRuntime.peerPrevBytes
-template gLastPeerPollTimes: untyped = gRuntime.lastPeerPollTimes
-template gTorrentPrevBytes: untyped = gRuntime.torrentPrevBytes
-template gTorrentSmoothedRates: untyped = gRuntime.torrentSmoothedRates
 template gShowAddTorrent: untyped = gRuntime.showAddTorrent
 template gAddMagnetLink: untyped = gRuntime.addMagnetLink
 template gAddTorrentPath: untyped = gRuntime.addTorrentPath
@@ -1143,6 +1131,7 @@ var
   # NOT threadvar: with MT runtime, CPS continuations run on the scheduler worker,
   # not the reactor thread, so threadvar would give each thread a separate (nil) copy.
   gClients: Table[int, TorrentClient]
+  gClientRates: Table[int, PeerRates]  # Same owner and lifetime as gClients.
   # Owned by the same executor as gClients. All swarms share one redraw
   # deadline. User actions and transitions continue to notify immediately.
   gNextProgressWake: int64
@@ -1194,18 +1183,6 @@ proc showNotice(message: string, addingId = -1, torrentId = -1) =
   gRuntime.noticeTorrentId = torrentId
   gRuntime.noticeExpires = getMonoTime() + initDuration(seconds = 6)
   markDirty(dmStatus)
-
-proc deletePeerRatesForPrefix(prefix: string,
-    keepKeys: HashSet[string] = initHashSet[string]()) =
-  ## Remove rate-tracking entries for peers matching the given torrent prefix.
-  ## Keys in `keepKeys` are preserved (for cleaning disconnected peers only).
-  var staleKeys: seq[string]
-  for key in gPeerSmoothedRates.keys:
-    if key.startsWith(prefix) and key notin keepKeys:
-      staleKeys.add(key)
-  for key in staleKeys:
-    gPeerSmoothedRates.del(key)
-    gPeerPrevBytes.del(key)
 
 # ============================================================
 # JSON helpers
@@ -2101,76 +2078,16 @@ proc effectiveFilePriority(client: TorrentClient, index: int): string =
 proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
   ## Build gPeers from the stored peer snapshot (populated by event queue).
   ## No cross-thread data access — snapshot was built on the event loop thread.
-  ## Uses adaptive EMA smoothing (~2s time constant) for stable per-peer rate display.
-  ##
-  ## A redraw reuses the previous sample. A fresh, unchanged counter
-  ## is a real zero-rate observation and must decay the moving average.
+  ## Rate sampling happens once on the worker, never on a repaint.
   let ts = findTorrentById(torrentId)
   if ts == nil or not gPeerSnapshots.hasKey(torrentId):
     gPeers.setLen(0)
     return
   let snapshot {.cursor.} = gPeerSnapshots[torrentId]
   gPeers.setLen(snapshot.len)
-  let now = ts.peerSnapshotTime
-  let idPrefix = $torrentId & ":"
-  let lastTime = gLastPeerPollTimes.getOrDefault(torrentId, 0.0)
-  let hasNewData = now > lastTime
-  let elapsed = if lastTime > 0 and hasNewData: now - lastTime else: 2.0
-  let dt = max(elapsed, 0.1)
-
-  # Adaptive alpha: ~2s time constant, consistent regardless of poll interval
-  let alpha = max(0.05, min(0.8, 1.0 - exp(-dt / 2.0)))
-
-  # Track which peers are still present (for cleanup of stale rate entries)
-  var activePeerKeys: HashSet[string]
-
   for i, entry in snapshot:
-    let key = idPrefix & entry.address
-    activePeerKeys.incl(key)
-
-    var downRate, upRate: float
-    let prev = gPeerPrevBytes.getOrDefault(key)
-    let sameConnection = prev.generation == entry.generation and key in gPeerPrevBytes
-    var receiving = sameConnection and prev.receiving
-    var sending = sameConnection and prev.sending
-
-    if hasNewData:
-      # New snapshot data: compute fresh rates from byte deltas
-      downRate = 0.0
-      upRate = 0.0
-      if sameConnection:
-        let downDelta = entry.bytesDownloaded - prev.down
-        let upDelta = entry.bytesUploaded - prev.up
-        if downDelta > 0: downRate = downDelta.float / dt
-        if upDelta > 0: upRate = upDelta.float / dt
-
-      # Apply adaptive EMA smoothing for stable display
-      let instantDl = downRate
-      let instantUl = upRate
-      # Only payload bytes in this sample qualify. The EMA can stay
-      # non-zero for many seconds after the last block was exchanged.
-      receiving = instantDl > 0
-      sending = instantUl > 0
-      if sameConnection and gPeerSmoothedRates.hasKey(key):
-        let prev = gPeerSmoothedRates[key]
-        downRate = alpha * downRate + (1.0 - alpha) * prev.down
-        upRate = alpha * upRate + (1.0 - alpha) * prev.up
-
-      # Snap to zero when traffic truly stops
-      if instantDl == 0.0 and downRate < 100.0:
-        downRate = 0.0
-      if instantUl == 0.0 and upRate < 100.0:
-        upRate = 0.0
-      gPeerSmoothedRates[key] = (down: downRate, up: upRate)
-
-      # Store current bytes for next delta
-      gPeerPrevBytes[key] = (entry.bytesDownloaded, entry.bytesUploaded, entry.generation, receiving, sending)
-    elif sameConnection:
-      # Same snapshot data: reuse existing smoothed rates
-      let rates = gPeerSmoothedRates.getOrDefault(key, (down: 0.0, up: 0.0))
-      downRate = rates.down
-      upRate = rates.up
-
+    let receiving = entry.traffic.receiving
+    let sending = entry.traffic.sending
     # A grant, a queued request and payload appearing on the wire are
     # different observations. Never infer activity from smoothed rates.
     let transferring = receiving or sending
@@ -2187,8 +2104,8 @@ proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
     let row = (
       address: entry.address,
       client: entry.clientName,
-      downloadRate: downRate,
-      uploadRate: upRate,
+      downloadRate: entry.traffic.down,
+      uploadRate: entry.traffic.up,
       progress: entry.progress,
       flags: flags,
       flagsTooltip: details,
@@ -2201,13 +2118,6 @@ proc buildPeerInfoFromSnapshot(torrentId: int, changes: ptr seq[int] = nil) =
       if row == gPeers[i]: continue
       changes[].add(i)
     gPeers[i] = row
-
-  if hasNewData:
-    gLastPeerPollTimes[torrentId] = now
-
-  # Clean up stale rate entries for peers of THIS torrent that disconnected.
-  # Only scan keys with our torrent's prefix (not all global keys).
-  deletePeerRatesForPrefix(idPrefix, activePeerKeys)
 
 # ============================================================
 # Build file info for selected torrent
@@ -2306,7 +2216,7 @@ type
     remoteListenPort: uint16
     priority: uint32
     piecesHeld: int
-    bytesDownloaded, bytesUploaded: int64
+    traffic: PeerTraffic
     source: PeerSource
     transport: TransportKind
     relayedConnections: int
@@ -2358,8 +2268,6 @@ proc copyRawPeerData(peer: PeerConn, client: TorrentClient = nil, totalPieces = 
     mseEncrypted: peer.mseEncrypted,
     remoteListenPort: peer.remoteListenPort,
     priority: peer.priority,
-    bytesDownloaded: peer.bytesDownloaded,
-    bytesUploaded: peer.bytesUploaded,
     source: peer.livePeerSource,
     transport: peer.transport,
     relayedConnections: (when compiles(peer.relayedConnections): peer.relayedConnections else: 0),
@@ -2492,8 +2400,7 @@ proc buildPeerSnapshotFromRaw(raw: RawPeerData, totalPieces: int): PeerSnapshotE
     introducedPeer: introducedPeer,
     inbound: raw.inbound or raw.source == srcIncoming,
     clientName: clientName,
-    bytesDownloaded: raw.bytesDownloaded,
-    bytesUploaded: raw.bytesUploaded,
+    traffic: raw.traffic,
     progress: peerProgress,
     flags: flags,
     downState: downState, upState: upState,
@@ -2573,28 +2480,74 @@ proc magnetProgress(client: TorrentClient): tuple[pieces, received: int] =
 proc peerSampleTime(): float {.inline.} =
   getMonoTime().ticks.float / 1e9
 
+type PeerRead = object
+  at, down, up: float
+  tcp, utp, holepunched: int
+  rows: seq[RawPeerData]
+
+proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: int,
+                      details, refresh: bool, metrics: var ActivityMetrics,
+                      now: float): PeerRead =
+  # Called under client.mtx. The sidebar, transport counts and visible rows
+  # must describe the same set of active connections at the same instant.
+  # An immediate tab read reuses the most recent rate for each live socket.
+  # Opening a tab must not reset its baseline or consume a payload sample.
+  result.at = now
+  if refresh: rates.beginSample(now)
+  for peer in client.activePeers:
+    if peer.amInterested:
+      inc metrics.interested
+      if peer.peerChoking: inc metrics.choked
+    if peer.transport == ptUtp:
+      inc result.utp
+      if peer.livePeerSource == srcHolepunch: inc result.holepunched
+    else:
+      inc result.tcp
+    var traffic: PeerTraffic
+    if refresh:
+      let restored = when compiles(peer.reconnectedAt): peer.reconnectedAt > 0 else: false
+      traffic = rates.samplePeer(peer.connGeneration, peer.bytesDownloaded, peer.bytesUploaded, restored)
+    else:
+      traffic = rates.currentPeer(peer.connGeneration)
+    result.down += traffic.down
+    result.up += traffic.up
+    if details:
+      result.rows.add(copyRawPeerData(peer, client, totalPieces))
+      result.rows[^1].traffic = traffic
+  if refresh: rates.finishSample(result.tcp + result.utp, client.webSeedBytes)
+  result.down += rates.webRate
+
+proc setPeerRead(update: var UiEvent, read: PeerRead, totalPieces: int) =
+  # Keep expensive formatting out of the lock.
+  update.peerSnapshotTime = read.at
+  update.liveDown = read.down
+  update.liveUp = read.up
+  update.intParam2 = read.tcp + read.utp
+  update.protocol.tcpPeers = read.tcp
+  update.protocol.utpPeers = read.utp
+  update.protocol.holepunchActive = read.holepunched
+  update.peerSnapshot = formatPeerSnapshot(read.rows, totalPieces)
+
 proc readVisiblePeers(id: int, client: TorrentClient): CpsVoidFuture {.cps.} =
-  # A quiet swarm may take a full second to produce its next heartbeat.
-  # Never reevaluate a previous transfer's list on the UI thread.
   if gSelectedTorrentIdAtomic.load(moAcquire) != id or
       gVisibleDetails.load(moAcquire) != dmPeers: return
-  var raw: seq[RawPeerData]
+  var read: PeerRead
   var totalPieces = 0
-  var sampled = 0.0
+  var metrics: ActivityMetrics
   await lock(client.mtx)
   try:
     if gClients.getOrDefault(id) == client and
         gSelectedTorrentIdAtomic.load(moAcquire) == id and
         gVisibleDetails.load(moAcquire) == dmPeers:
       if client.hasVerifiedLayout: totalPieces = client.pieceMgr.totalPieces
-      for peer in client.activePeers:
-        raw.add(copyRawPeerData(peer, client, totalPieces))
-      sampled = peerSampleTime()
+      read = readPeerCounters(gClientRates.mgetOrPut(id, PeerRates()), client, totalPieces,
+                              true, false, metrics, peerSampleTime())
   finally:
     unlock(client.mtx)
-  if sampled > 0:
-    pushEvent(UiEvent(kind: uiPeers, torrentId: id, peerSnapshotTime: sampled,
-                      peerSnapshot: formatPeerSnapshot(raw, totalPieces)))
+  if read.at > 0:
+    var update = UiEvent(kind: uiPeers, torrentId: id)
+    update.setPeerRead(read, totalPieces)
+    pushEvent(move update)
 
 proc readVisiblePieces(id: int, client: TorrentClient): CpsVoidFuture {.cps.} =
   # Opening Pieces need not wait for the next progress heartbeat. Only
@@ -2621,6 +2574,7 @@ proc releaseStoppedClient(torrentId: int, client: TorrentClient) =
   # A resumed transfer may already own the same library ID.
   if client.state != csStopped or gClients.getOrDefault(torrentId) != client: return
   gClients.del(torrentId)
+  gClientRates.del(torrentId)
   gClientRuns.del(torrentId)
   gPeerBudget.releaseTransfer(client)
 
@@ -2709,10 +2663,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       var dhtNodes: int
       var totalPieces = 0
       var totalSize = 0.0
-      var utpPeers = 0
-      var tcpPeers = 0
+      var peerRead = PeerRead()
       var metadata = (pieces: 0, received: 0)
-      var rawPeers: seq[RawPeerData] = @[]  # Raw peer fields (formatted outside lock)
       var pmData = ""
       var stripData = ""
       var checkData = ""
@@ -2729,7 +2681,6 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       var snapWebSeedActiveUrl = ""
       var snapHolepunchAttempts = 0
       var snapHolepunchSuccesses = 0
-      var snapHolepunchActive = 0
       var snapHolepunchLastError = ""
       var dhtProbes, dhtConnects, dhtDeclines, dhtIntroduced: int
       var snapIsPrivate = false
@@ -2812,17 +2763,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
             allocation = refreshAllocation(torrentId, client)
         else:
           metadata = magnetProgress(client)
-        for p in client.activePeers:
-          if p.amInterested:
-            inc metrics.interested
-            if p.peerChoking: inc metrics.choked
-          if p.transport == ptUtp:
-            inc utpPeers
-            if p.livePeerSource == srcHolepunch: inc snapHolepunchActive
-          else:
-            inc tcpPeers
-          if visible == dmPeers:
-            rawPeers.add(copyRawPeerData(p, client, totalPieces))
+        peerRead = readPeerCounters(gClientRates.mgetOrPut(torrentId, PeerRates()), client,
+          totalPieces, visible == dmPeers, true, metrics, peerSampleTime())
         if totalPieces > 0 and not stripData.isExactStrip(totalPieces):
           pmData = mapCache.sampleMap(client.pieceMgr, gClients.len, visible == dmPieceMap)
         if visible == dmPieceMap and totalPieces > 0:
@@ -2849,9 +2791,6 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       # formatTimestamp, flag building, string concatenation)
       # Only for selected torrent — non-selected torrents send empty seqs.
       # ============================================================
-
-      # Format peer snapshots (parsePeerId, flag strings)
-      var peerSnap = formatPeerSnapshot(rawPeers, totalPieces)
 
       # Format tracker snapshots (formatTimestamp x4 per tracker)
       var trackerSnap: seq[TrackerState] = @[]
@@ -2887,9 +2826,9 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
         sentFileInfo = true
       var update: UiEvent
       update = UiEvent(kind: uiProgress, torrentId: torrentId,
-                        intParam: verifiedCount, intParam2: utpPeers + tcpPeers,
+                        intParam: verifiedCount,
                         wantedProgress: wantedFraction, wantedBytes: wanted,
-                        wantedRemaining: remaining, peerSnapshotTime: peerSampleTime(),
+                        wantedRemaining: remaining,
                         intParam3: verifiedCount,
                         floatParam: evt.payloadDownloadRate, floatParam2: evt.payloadUploadRate,
                         transfer: transfer,
@@ -2897,7 +2836,7 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
                         dhtNodeCount: dhtNodes, totalPieces: totalPieces,
                         pieceLength: client.metainfo.info.pieceLength,
                         text2: snapName,
-                        snapshotMask: visible, peerSnapshot: move peerSnap,
+                        snapshotMask: visible,
                         pieceMapData: move pmData,
                         pieceStrip: move stripData, recentChecks: move checkData,
                         fileInfo: move fInfoSnap,
@@ -2914,8 +2853,6 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
                           scrapeEnabled: snapEnableTrackerScrape,
                           holepunchEnabled: snapEnableUtp and snapEnableHolepunch and not snapIsPrivate,
                           encryptionMode: encryptionModeLabel(snapEncryptionMode),
-                          utpPeers: utpPeers,
-                          tcpPeers: tcpPeers,
                           metadataPieces: metadata.pieces,
                           metadataReceived: metadata.received,
                           lsdAnnounces: snapLsdAnnounces,
@@ -2926,10 +2863,10 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
                           webSeedActiveUrl: snapWebSeedActiveUrl,
                           holepunchAttempts: snapHolepunchAttempts,
                           holepunchSuccesses: snapHolepunchSuccesses,
-                          holepunchActive: snapHolepunchActive,
                           dhtProbes: dhtProbes, dhtConnects: dhtConnects,
                           dhtDeclines: dhtDeclines, dhtIntroduced: dhtIntroduced,
                           holepunchLastError: snapHolepunchLastError))
+      update.setPeerRead(peerRead, totalPieces)
       update.metrics = metrics
       if visible == dmTrackers:
         update.trackerExchangeReport = liveExchangeReport(torrentId, client, rawTrackers)
@@ -3479,6 +3416,8 @@ proc activateClient(id: int, tc: TorrentClient, ready: sink UiEvent, policy = Tr
   let requested = if policy.connectionLimit > 0: policy.connectionLimit else: tc.config.maxPeers
   gPeerBudget.registerTransfer(tc, policy.connectionLimit)
   gClients[id] = tc
+  gClientRates[id] = PeerRates()
+  gClientRates[id].beginSample(peerSampleTime())
   ready.downloadDir = tc.config.downloadDir
   when declared(storageVolumeId):
     ready.volumeId = tc.config.expectedVolumeId
@@ -3893,6 +3832,7 @@ proc stopTransfer(queue: TransferCommands, id: int, priorStop: CpsVoidFuture, re
   let run = gClientRuns.getOrDefault(id)
   let writing = gMagnetWrites.getOrDefault(id)
   gClients.del(id)
+  gClientRates.del(id)
   gClientRuns.del(id)
   if tc != nil:
     queue.stoppingClients[id] = tc
@@ -4262,6 +4202,7 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
         for id, c in gClients:
           endingClients.add((id, c, gClientRuns.getOrDefault(id)))
         gClients.clear()
+        gClientRates.clear()
         gClientRuns.clear()
         for ending in endingClients:
           ending.client.requestFinalStop()
@@ -4325,8 +4266,6 @@ proc clearActivity(ts: var TorrentState) =
   ts.eta = ""
   ts.peerSnapshotTime = 0
   gPeerSnapshots.del(ts.id)
-  gLastPeerPollTimes.del(ts.id)
-  deletePeerRatesForPrefix($ts.id & ":")
 
 proc applyTransfer(ts: var TorrentState, sample: TransferSample): bool {.discardable.} =
   # Each client starts fresh counters. Add absolute samples to a fixed base
@@ -4432,10 +4371,6 @@ proc forgetTorrent(idx: int, replacement = -1) =
   for row in gTorrents.mitems:
     if row.policy.position > position: dec row.policy.position
   gPeerSnapshots.del(id)
-  deletePeerRatesForPrefix($id & ":")
-  gTorrentPrevBytes.del(id)
-  gTorrentSmoothedRates.del(id)
-  gLastPeerPollTimes.del(id)
   if gSelectedTorrentId == id:
     gSelectedTorrentId = if findTorrentIdx(replacement) >= 0: replacement else: -1
     gSelectedTorrentIdAtomic.store(gSelectedTorrentId, moRelease)
@@ -4571,6 +4506,40 @@ proc adoptPieceMap(ts: var TorrentState, evt: var UiEvent) =
   ts.recentChecks = move evt.recentChecks
   ts.availability = ""
   ts.requests = ""
+
+proc applyPeerRead(ts: var TorrentState, evt: var UiEvent): uint32 =
+  # A tab read may overtake a progress sample. Apply the whole group or
+  # none of it. Engine rates in floatParam/floatParam2 still belong to the
+  # original chart timestamp, even if the worker has processed more bytes.
+  let stamp = evt.peerSnapshotTime
+  if stamp < ts.peerSnapshotTime: return
+  ts.peerSnapshotTime = stamp
+  let details = evt.kind == uiPeers or evt.snapshotMask == dmPeers
+  let count = if details: evt.peerSnapshot.len else: evt.intParam2
+  let down = if stamp > 0: evt.liveDown else: evt.floatParam
+  let up = if stamp > 0: evt.liveUp else: evt.floatParam2
+  if ts.downloadRate != down or ts.uploadRate != up:
+    ts.downloadRate = down
+    ts.uploadRate = up
+    ts.eta = if ts.status == tsDownloading and ts.wantedRemaining > 0:
+               formatEta(ts.wantedRemaining, down)
+             else: ""
+    result = dmTorrents or dmStatus
+  if ts.peerCount != count or ts.protocol.utpPeers != evt.protocol.utpPeers or
+      ts.protocol.tcpPeers != evt.protocol.tcpPeers or
+      ts.protocol.holepunchActive != evt.protocol.holepunchActive:
+    ts.peerCount = count
+    ts.protocol.utpPeers = evt.protocol.utpPeers
+    ts.protocol.tcpPeers = evt.protocol.tcpPeers
+    ts.protocol.holepunchActive = evt.protocol.holepunchActive
+    result = result or dmTorrents
+  if details:
+    gPeerSnapshots[ts.id] = move evt.peerSnapshot
+    result = result or dmPeers
+  elif ts.id in gPeerSnapshots:
+    # Never present an old peer list with a more recent background row.
+    gPeerSnapshots.del(ts.id)
+    result = result or dmPeers
 
 proc applyMapSample(ts: var TorrentState, evt: var UiEvent): uint32 =
   # Selection always publishes all three fields. Between selections a
@@ -5076,9 +5045,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
         if ts != nil and ts.clientActive and not ts.paused and
             evt.torrentId == gSelectedTorrentId and detailMask(gDetailTab) == dmPeers and
             evt.peerSnapshotTime > ts.peerSnapshotTime:
-          ts.peerSnapshotTime = evt.peerSnapshotTime
-          gPeerSnapshots[evt.torrentId] = move evt.peerSnapshot
-          dirtyForEvent = dmPeers
+          dirtyForEvent = applyPeerRead(ts[], evt[])
 
       of uiPieceMap:
         let ts = findTorrentById(evt.torrentId)
@@ -5098,10 +5065,12 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
           if ts.dhtNodeCount != evt.dhtNodeCount:
             ts.dhtNodeCount = evt.dhtNodeCount
             dirtyForEvent = dirtyForEvent or dmStatus
-          if ts.downloadRate != evt.floatParam or ts.uploadRate != evt.floatParam2:
-            ts.downloadRate = evt.floatParam
-            ts.uploadRate = evt.floatParam2
-            dirtyForEvent = dirtyForEvent or dmTorrents or dmStatus
+          dirtyForEvent = dirtyForEvent or applyPeerRead(ts[], evt[])
+          # A delayed progress event can still update unrelated protocol
+          # settings, but must not roll back a newer peer sample.
+          evt.protocol.tcpPeers = ts.protocol.tcpPeers
+          evt.protocol.utpPeers = ts.protocol.utpPeers
+          evt.protocol.holepunchActive = ts.protocol.holepunchActive
           let previousDownloaded = ts.downloaded
           let previousUploaded = ts.uploaded
           if applyTransfer(ts[], evt.transfer):
@@ -5114,9 +5083,6 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
               dirtyForEvent = dirtyForEvent or dmPieceCells
             ts.pieceStrip = move evt.pieceStrip
             ts.recentChecks = move evt.recentChecks
-            dirtyForEvent = dirtyForEvent or dmTorrents
-          if ts.peerCount != evt.intParam2:
-            ts.peerCount = evt.intParam2
             dirtyForEvent = dirtyForEvent or dmTorrents
           # Discovery heartbeats carry peer and protocol data, but no disk result.
           if evt.totalPieces > 0:
@@ -5203,11 +5169,6 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
             if previousStatus != ts.status:
               dirtyForEvent = dirtyForEvent or dmTorrents
           if occupiedSlot != ts[].needsDownloadSlot: slotsChanged = true
-          # Store peer snapshot and piece map (race-free: built on event loop thread)
-          if evt.snapshotMask == dmPeers and evt.peerSnapshotTime >= ts.peerSnapshotTime:
-            gTorrents[idx].peerSnapshotTime = evt.peerSnapshotTime
-            gPeerSnapshots[evt.torrentId] = move evt.peerSnapshot
-            dirtyForEvent = dirtyForEvent or dmPeers
           dirtyForEvent = dirtyForEvent or applyMapSample(ts[], evt[])
           # Update file info when metadata arrives (magnet links) — mark dirty only on change
           if evt.fileInfo.len > 0 and gTorrents[idx].fileInfo.len == 0:
@@ -5302,7 +5263,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
         # Restrict patches to events affecting a single stable ID. A duplicate
         # metadata reply can remove a row, in which case forgetTorrent marks
         # the entire library dirty. Queue admission below can do the same.
-        if evt.kind in {uiProgress, uiPieceMap, uiCheckProgress, uiLocationProgress, uiAllocation,
+        if evt.kind in {uiProgress, uiPeers, uiPieceMap, uiCheckProgress, uiLocationProgress, uiAllocation,
                         uiPausedMetadata, uiClientReady, uiVolumeChecked, uiClientError,
                         uiTorrentPaused, uiAutoPausing, uiRechecking, uiRechecked,
                         uiTrackerResponse, uiError, uiCompleted, uiStopped}:
@@ -5365,35 +5326,6 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
       gStatusUpRate += ts.uploadRate
       when declared(newDhtService): gStatusDhtNodes = max(gStatusDhtNodes, ts.dhtNodeCount)
       else: gStatusDhtNodes += ts.dhtNodeCount
-
-  # Periodic cleanup of rate-tracking tables for non-selected torrents.
-  # buildPeerInfoFromSnapshot only cleans rates for the selected torrent.
-  # Without this, peerSmoothedRates/peerPrevBytes accumulate entries for
-  # every peer ever seen on every non-selected torrent (memory leak).
-  if handledAny and gPeerSmoothedRates.len > 500:
-    # Build set of active torrent IDs for fast lookup
-    var activeTorrentIds = initHashSet[int]()
-    for ts in gTorrents:
-      activeTorrentIds.incl(ts.id)
-    # Remove entries for torrents that no longer exist
-    var staleRateKeys: seq[string]
-    for key in gPeerSmoothedRates.keys:
-      let colonPos = key.find(':')
-      if colonPos > 0:
-        let tidStr = key[0 ..< colonPos]
-        let tid = (try: parseInt(tidStr) except: -1)
-        if tid >= 0 and tid notin activeTorrentIds:
-          staleRateKeys.add(key)
-    for key in staleRateKeys:
-      gPeerSmoothedRates.del(key)
-      gPeerPrevBytes.del(key)
-    # Also clean peerSnapshots for removed torrents
-    var stalePeerSnapIds: seq[int]
-    for tid in gPeerSnapshots.keys:
-      if tid notin activeTorrentIds:
-        stalePeerSnapIds.add(tid)
-    for tid in stalePeerSnapIds:
-      gPeerSnapshots.del(tid)
 
 # ============================================================
 # Alloc / Free / Blob helpers
@@ -5510,11 +5442,6 @@ proc bridgeResetForTest*() =
   gPeers = @[]
   gTrackers = @[]
   gPeerSnapshots.clear()
-  gPeerSmoothedRates.clear()
-  gPeerPrevBytes.clear()
-  gLastPeerPollTimes.clear()
-  gTorrentPrevBytes.clear()
-  gTorrentSmoothedRates.clear()
   gDirty.store(false, moRelaxed)
   gNotifyPending.store(false, moRelaxed)
   gDroppedEventCount.store(0'u64, moRelaxed)
@@ -6900,9 +6827,6 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
         # A stale sample can show disconnected peers and attribute traffic
         # from a hidden interval to a relay that's already idle.
         gPeerSnapshots.del(ts.id)
-        ts.peerSnapshotTime = 0
-        gLastPeerPollTimes.del(ts.id)
-        deletePeerRatesForPrefix($ts.id & ":")
     updateSelectedTorrentDetail()
 
   of tagConnectionCommand:

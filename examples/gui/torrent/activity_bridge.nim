@@ -83,13 +83,34 @@ proc captureMetrics(tc: TorrentClient): ActivityMetrics =
       when compiles(scan.fallbackReason):
         result.resumeReason = scan.fallbackReason
 
+proc encodeAvailability(copies: openArray[int]): string =
+  # One ASCII digit per piece for small swarms, with '/' reserved for
+  # older senders' saturated 63+ values. Use the same fixed-width encoding
+  # across a large swarm so the inspector can seek to any piece in O(1).
+  if copies.len == 0: return
+  var largest = 0
+  for count in copies: largest = max(largest, count)
+  if largest <= 62:
+    result = newString(copies.len)
+    for i, count in copies:
+      result[i] = AvailabilityAlphabet[max(0, count)]
+    return
+  var width = 2
+  while width < 6 and (largest shr (6 * width)) > 0: inc width
+  result = newString(1 + copies.len * width)
+  result[0] = ':'
+  var pos = 1
+  for count in copies:
+    let value = clamp(count, 0, high(int32).int)
+    for digit in countdown(width - 1, 0):
+      result[pos] = AvailabilityAlphabet[(value shr (6 * digit)) and 63]
+      inc pos
+
 proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
   if tc.pieceMgr == nil or states.len == 0: return
   when compiles(tc.availability):
     if tc.availability.len == states.len:
-      result.availability = newString(states.len)
-      for i, count in tc.availability:
-        result.availability[i] = AvailabilityAlphabet[clamp(count, 0, 63)]
+      result.availability = encodeAvailability(tc.availability)
   when declared(pieceRequests):
     var positions: Table[int, int]
     var snapshot: seq[RequestRecord]
