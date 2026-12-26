@@ -33,3 +33,24 @@ for size in 16 32 128 256 512; do
   done
 done
 echo "PASS: app signature, bridge, torrent and magnet handlers, and ten icon representations"
+if [[ ${2:-} == --portable ]]; then
+  cmp LICENSE "$contents/Resources/LICENSE.txt"
+  test -s "$contents/Resources/OpenSSL-LICENSE.txt"
+  for file in "$contents/MacOS/CpsTorrent" "$contents/Frameworks/libgui_bridge_latest.dylib"; do
+    lipo "$file" -verify_arch "$(uname -m)"
+    xcrun vtool -show-build "$file" > "$work/version"
+    grep -Eq 'minos 14\.0(\.0)?$' "$work/version"
+    # Ignore the dylib's own install name, which is not an external dependency.
+    otool -L "$file" | tail -n +2 | awk '{print $1}' >"$work/libraries"
+    while IFS= read -r library; do
+      case "$library" in
+        /usr/lib/*|/System/Library/*|@rpath/libgui_bridge_latest.dylib) ;;
+        *) echo "Unexpected dependency $library in $file" >&2; exit 1 ;;
+      esac
+    done < "$work/libraries"
+  done
+  if [[ -n ${GITHUB_SHA:-} ]]; then
+    test "$(plutil -extract CPSBuildCommit raw "$contents/Info.plist")" = "$GITHUB_SHA"
+  fi
+  echo "PASS: portable $(uname -m) bundle, deployment target, licenses and dependencies"
+fi

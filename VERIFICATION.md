@@ -1,5 +1,41 @@
 # CPS Torrent verification
 
+## December 26, 2026 — Background transfers and rate history
+
+The chart can lose readings in two different places. When the main thread
+falls behind, the bridge used to discard earlier readings from the same
+poll. When the transfer worker itself falls behind, there are no readings
+to display. The chart now retains the original timestamps in the first
+case and leaves a gap in the second. **Sampling** events distinguish
+network timer delays, missing samples, update preparation and display lag.
+
+The [download fixture](tests/gui/loopback_download_store.swift) can block
+the main thread of a disposable Swift store for 6.5 seconds while 15
+private loopback transfers continue under a shared 24 MiB/s limit.
+
+```sh
+CPS_TEST_DELAY_DISPLAY=1 bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/CpsTorrent.app"
+```
+
+| Apple silicon, macOS 27.3.1 | Longest chart interval | Download rate |
+| --- | ---: | ---: |
+| Previous release bridge, comparison run | 7.00 s | 23.975 MiB/s |
+| Updated release bridge | 1.00 s | 23.978 MiB/s |
+
+Both rates are effectively at the cap. The updated store retained seven
+readings during the pause and reported a 6.1-second wait for display. A
+second run kept six readings with a longest interval of 1.23 seconds.
+The comparison used a separate probe to read the old chart format. An
+earlier run with that bridge also reproduced the gap and exceeded the
+fixture’s six-second request backlog limit on one transfer.
+
+Separately, a live trace caught the reactor ready to run with almost no
+CPU time for 5.7 seconds while macOS reported App Nap. A hidden AppKit
+probe using the app’s transfer activity changed scheduling priority from
+4 to 20. The system log showed socket and timer throttling end, then
+return when the activity ended. This check covers App Nap on one Mac.
+System sleep, sustained contention or a slow device can still delay work.
+
 ## December 24, 2026 — Clean builds and CI
 
 The app and engine now pin their dependencies by Git revision. A fresh

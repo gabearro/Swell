@@ -30,10 +30,17 @@ if defined(useBoringSSL):
 elif defined(macosx):
   switch("dynlibOverride", "libssl.3.dylib")
   switch("dynlibOverride", "libcrypto.3.dylib")
-  switch("passL", "-L/opt/homebrew/opt/openssl@3/lib")
-  switch("passL", "-lssl")
-  switch("passL", "-lcrypto")
-  switch("passL", "-Wl,-rpath,/opt/homebrew/opt/openssl@3/lib")
+  let staticDir = getEnv("CPS_OPENSSL_STATIC_DIR")
+  if staticDir.len > 0:
+    # Release builds must load on a Mac without Homebrew. Link the exact
+    # archives built for our minimum OS, even when dylibs also exist.
+    for lib in ["libssl.a", "libcrypto.a"]:
+      switch("passL", quoteShell(staticDir / lib))
+  else:
+    switch("passL", "-L/opt/homebrew/opt/openssl@3/lib")
+    switch("passL", "-lssl")
+    switch("passL", "-lcrypto")
+    switch("passL", "-Wl,-rpath,/opt/homebrew/opt/openssl@3/lib")
 elif defined(linux):
   switch("dynlibOverride", "libssl.so")
   switch("dynlibOverride", "libcrypto.so")

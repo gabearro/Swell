@@ -1,96 +1,148 @@
-# CPS Torrent
+# CpsTorrent
 
-A native macOS BitTorrent client built with `cps-bittorrent` and the CPS
-SwiftUI generator. SwiftUI presents the library. A long-running Nim bridge
-manages sessions, peer traffic, storage, discovery and progress updates.
+CpsTorrent is a native macOS BitTorrent client. Use the sidebar to follow
+one transfer or switch to the table to compare the whole library. You can
+preview files before adding a torrent, move data between disks, stream
+media while it downloads and inspect individual pieces and peer connections.
 
-This repository is the application layer. The reusable protocol implementation
-lives in [cps-bittorrent](https://github.com/gabearro/cps-bittorrent).
+[Download the macOS preview](https://github.com/gabearro/cps-torrent-app/releases/tag/preview) ·
+[Build from source](#build-and-run) · [Keyboard shortcuts](#navigate-the-mac-app) ·
+[Transfer settings](#limits-sources-and-background-operation) ·
+[DHT search](#find-torrents-and-control-the-library) ·
+[Connections](#connections-and-resource-use) · [Web UI and API](REMOTE_CONTROL.md) ·
+[Engine](https://github.com/gabearro/cps-bittorrent)
 
-## Features
+## Install the Mac app
 
-- Add, review or create v1, v2 and hybrid torrents, including BTIH and BTMH magnet links
-- Check HTTPS feeds and watched folders for new transfers
-- Search local torrent files, the library, feeds and a chosen HTTPS provider
-- Choose a destination per transfer, move existing data, or locate files moved in Finder
-- Optionally separate incomplete files and move verified selections on completion
-- Preview the file list and selected size before downloading
-- Search by name, info hash or tag, with saved groups, status filters and queue ordering
-- Pause, resume, move, tag or prioritize a selection of transfers
-- Set active download slots, individual speed limits, seeding goals and scheduled limits
-- Optional automatic pause when the last selected piece downloads
-- Download, pause, resume, remove, and recheck torrents
-- File search, bulk selection, per-file progress, and saved Stream, Sequential, High, Normal and Skip priorities
-- Inspect traffic and disk graphs, event history, individual pieces, peer availability and active requests
-- Preview verified media while downloading, with priority for the current playback position
-- Optional menu bar controls, notifications, drive monitoring and automatic reconnection
-- TCP and uTP peers
-- DHT, PEX, LSD, web seeds, tracker scrape, and hole punching
-- Encrypted peer traffic controls
-- Network interface selection, SOCKS5 and HTTP CONNECT, and local peer blocklists
-- Inspect peer queues and connection history, edit tracker tiers and request an announce
-- Opt-in [browser controls and local API](REMOTE_CONTROL.md)
-- Shared upload and download limits, bandwidth presets and a per-torrent peer limit
-- Read-only router checks and separate TCP and UDP port mapping status
-- Native file picker and Show in Finder
-- Session persistence under Application Support
-- Typed binary Nim/Swift bridge with latency coverage
+The **[rolling preview](https://github.com/gabearro/cps-torrent-app/releases/tag/preview)**
+is an Apple silicon build targeting macOS 14 or later. Each successful
+`master` build updates the same GitHub prerelease. The release page links
+to the exact source commit and CI run.
+
+1. Download `CpsTorrent-macOS-arm64.zip` and the matching `.zip.sha256` file.
+2. In the folder containing both files, run
+   `shasum -a 256 -c CpsTorrent-macOS-arm64.zip.sha256`. Check for `OK`.
+3. Unzip the archive and move `CpsTorrent.app` to Applications.
+
+The preview includes OpenSSL and needs no separate compiler or Homebrew
+installation. It is **ad hoc signed** and has no Apple Developer ID
+signature or notarization. macOS may block it on first launch.
+
+## First transfer
+
+Press **⌘N** to review a torrent file or magnet link. Choose the files
+and destination in the Add sheet. To use an external SSD, select a folder
+on that volume. To change the destination of an existing transfer, use
+the folder controls in **Overview**. See [Manage transfers](#manage-transfers)
+for moving data and locating an existing copy.
+
+A new library uses these defaults. Existing libraries keep their settings.
+
+| Setting | Initial value |
+| --- | --- |
+| Download folder | `~/Downloads` |
+| Active downloads | Unlimited, subject to resource limits |
+| Peer limit | 50 per transfer, subject to the shared connection budget |
+| Transfer limits | No speed caps. The default percentage for a configured bandwidth is 80% |
+| Peer traffic | TCP and uTP on port 6881, incoming connections and automatic port mapping enabled |
+| Discovery | DHT, peer exchange, local discovery and hole punching enabled for eligible public transfers |
+| Security | Prefer encrypted peer connections, allow plaintext fallback |
+| Scheduling | Automatic upload slots, optimistic verification and block racing enabled |
+| Optional services | DHT indexing, tracker exchange, share mode, super seeding and remote control off |
+
+The app can create, inspect and transfer v1, v2 and hybrid torrents. It
+also supports watched folders, HTTPS feeds, bandwidth schedules, tags,
+per-file priorities and seeding goals. **Help → CpsTorrent Help** opens
+the built-in guide. The [CPS BitTorrent library](https://github.com/gabearro/cps-bittorrent)
+has its own defaults and developer API.
 
 ## Requirements
 
-- macOS 14 or newer and Swift 6 from the Command Line Tools or Xcode
-- Nim 2.0 or newer and Nimble
-- OpenSSL 3. The default configuration uses Homebrew at
-  `/opt/homebrew/opt/openssl@3` on Apple silicon.
+For a source build, use a Mac with Swift 6 from Xcode or Command Line
+Tools, Git and the current stable Nim toolchain with Nimble. CI follows
+stable Nim. The clean-install commands below were tested with Nim 2.4.4
+and Nimble 0.28.1. Older versions of Nimble can fail on revision pins.
 
-Keep the `nim.cfg` defaults `--mm:atomicArc`, `--threads:on` and `-d:useMalloc`.
-The GUI and its workers exchange managed payloads that can outlive a thread.
+For a standard Apple silicon development build, install OpenSSL 3 with
+`brew install openssl@3`. The default library path is
+`/opt/homebrew/opt/openssl@3/lib`. For a self-contained build, use
+the [release steps](#build-a-distributable-zip). Tests also use Python 3.
+
+Keep the [compiler settings](nim.cfg) for Atomic ARC, threads and
+`useMalloc`. The Swift and Nim sides exchange data across threads.
 
 ## Install dependencies
 
 ```sh
-git clone https://github.com/gabearro/cps-torrent-app
+git clone https://github.com/gabearro/cps-torrent-app.git
 cd cps-torrent-app
 nimble install -d -y
 nimble setup -y
 ```
 
-The lock file selects the runtime, TLS, BitTorrent engine and GUI generator
-by Git revision. Setup writes their paths to `nimble.paths` on this machine.
-Repeat both commands after the lock file changes.
+The [lock file](nimble.lock) selects the runtime, TLS library, engine
+and GUI generator by Git revision. Setup writes their paths to
+`nimble.paths` on this machine. Repeat both commands after the lock
+file changes.
 
-For joint development, `config.nims` gives matching sibling checkouts of
-`cps-runtime`, `cps-tls`, `cps-bittorrent` and `cps-native-gui` priority.
-Set `GUI_CLI` to use a matching prebuilt compiler. HTTPS trackers and seeds
-require the TLS client's `verifyPeer` option. With an older dependency the
-engine rejects HTTPS before dialing and reports how to upgrade.
+For joint development, [config.nims](config.nims) prefers any source
+trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-bittorrent`
+and `cps-native-gui` directories. For a build matching CI, use a parent
+directory without those checkouts and leave `GUI_CLI` unset.
 
 ## Build and run
 
-The local build script generates fresh Swift sources, compiles the Nim
-bridge, and signs the bundle with an ad hoc identity for this Mac.
+From the repository root after installing dependencies, run
 
 ```sh
 scripts/build_macos.sh
+tests/gui/check_bundle.sh
 open out/CpsTorrent.app
 ```
 
-If you already have a developer certificate, set `CPS_SIGN_IDENTITY` to its
-code signing identity when running the script. It signs the Nim bridge and
-the application with the same identity. Ad hoc builds can appear as new
-versions to a network monitor after each rebuild.
-Set `CPS_TORRENT_OUTPUT_DIR` to stage the app in a directory of your choice.
+The script generates fresh Swift sources, compiles the Nim bridge and
+signs the bundle. Rebuilding replaces the bundle atomically. A running
+copy keeps its existing code until you quit and reopen it.
 
-The app icon comes from [AppIcon.icns](examples/gui/torrent/assets/AppIcon.icns).
-Rebuild it with `scripts/build_icon.sh` after changing the [PNG master](examples/gui/torrent/assets/AppIcon.png).
-The matching native GUI generator also includes it in Xcode builds.
+- Set `CPS_TORRENT_OUTPUT_DIR` to choose another output directory. Pass
+  the resulting app path to `tests/gui/check_bundle.sh`.
+- Set `CPS_SIGN_IDENTITY` to sign both the bridge and app with a configured
+  code signing identity. By default, signing is ad hoc. A network monitor
+  may treat a new ad hoc build as a different app.
+- To regenerate [AppIcon.icns](examples/gui/torrent/assets/AppIcon.icns)
+  after editing the [master image](examples/gui/torrent/assets/AppIcon.png),
+  run `scripts/build_icon.sh`.
 
-With full Xcode you can also run the project from the matching GUI checkout.
+For an Xcode project, run the same generator the app builder uses.
+Use a fresh output directory so custom Swift files are copied again.
 
 ```sh
-nim c -r ../cps-native-gui/src/cps/gui/cli.nim -- \
-  run examples/gui/torrent/app.gui --out out
+work=$(mktemp -d)
+bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
+open "$work/generated/CpsTorrent/CpsTorrent.xcodeproj"
 ```
+
+## Build a distributable ZIP
+
+Run these commands from a clean checkout after [installing dependencies](#install-dependencies).
+The OpenSSL build downloads a pinned source archive, verifies its SHA-256
+checksum and builds static libraries for the Mac's architecture.
+
+```sh
+work=$(mktemp -d)
+export CPS_OPENSSL_STATIC_DIR="$work/openssl"
+export CPS_TORRENT_OUTPUT_DIR="$PWD/out/preview"
+scripts/build_openssl.sh "$CPS_OPENSSL_STATIC_DIR"
+scripts/build_macos.sh
+scripts/package_macos.sh
+```
+
+The packaging script extracts the ZIP, checks the signature, deployment
+target, linked libraries, file handlers and icons, then runs the quit tests
+with a disposable library. It writes the ZIP and SHA-256 checksum beside
+the app. Only the [CI workflow](.github/workflows/ci.yml) on a successful
+push to `master` publishes a GitHub release. Pull requests produce a
+downloadable Actions artifact.
 
 ## Navigate the Mac app
 
@@ -279,7 +331,10 @@ queued, then useful replies earn the next group.
 - **Overview** graphs transfer rates, verification, disk reads and writes,
   active requests, peers and write pressure. Open diagnostics for the current
   reason a transfer is waiting, recent checks, tracker changes, port mapping
-  and hole punching. The chart and event history are bounded and held in memory.
+  and hole punching. The chart keeps up to 120 readings in memory. A late
+  redraw preserves the readings collected in between. More than 2.5 seconds
+  between samples leaves a gap. Choose **Sampling** in the event list to
+  check for late network timers, missing samples or delayed updates.
 - **Pieces** switches between state, availability and outstanding requests.
   Auto zoom enlarges small grids. Use **Next active**, jump to a one-based
   piece number or select a tile and press the arrow keys to inspect its files,
@@ -381,6 +436,11 @@ pause or resume all, or quit from the menu bar. Notifications are opt-in
 and require macOS permission. They cover completion, transfer errors,
 unavailable drives and low free space.
 
+When downloading, checking or moving files, or serving connected peers,
+CpsTorrent uses a macOS process activity to keep the network and disk
+workers responsive with the window hidden. It releases the activity
+when the library goes idle. The Mac and its display can still sleep.
+
 Rate limits and the peer limit apply to running clients. Peer traffic for
 magnet previews and DHT index metadata shares the global bandwidth limit
 at background priority, even when a preview starts before any transfers.
@@ -425,7 +485,9 @@ terms stay on this Mac. Contacted nodes and peers can see the client's
 address and the hashes it asks about. Indexing starts off and requires
 DHT and a direct connection.
 
-The index queues up to 16 sampled hashes and checks up to two at a time.
+Closing Search leaves indexing running. The index queues up to 16 sampled
+hashes and checks up to two at a time. It can resolve v1 torrents and
+the v1 side of hybrid torrents. Pure v2 torrents are outside this search.
 The search window shows the queue and lookup activity. The routing table
 keeps a small set of useful contacts per bucket. Its size may stay steady
 while the crawler is still talking to new nodes and checking new hashes.
@@ -435,8 +497,8 @@ populate. The client checks the metadata against the requested hash,
 skips private torrents and stores up to 50,000 records. A verified hash
 identifies the metadata. It says nothing about the publisher or the
 contents of the download. Indexing requests no file payload and does
-not announce this client as a downloader. Search by name or hash, then
-choose **Review & Add…** to open the magnet, inspect files and choose a
+not announce this client as a downloader. Search by name or hash for
+up to 100 matches. Choose **Review & Add…** to open the magnet, inspect files and choose a
 destination. **Pause** keeps results searchable. **Clear Index** stops
 collection and clears the local catalog without changing the library.
 
@@ -619,9 +681,9 @@ starting a torrent or loading the library.
 nim c -r examples/gui/torrent/cli_debug.nim --check-router
 ```
 
-The check needs the matching CPS runtime checkout. If discovery times out,
-check macOS Local Network access, any pending app-specific network alerts,
-and the router's port mapping settings. When automatic mapping is on,
+If discovery times out, check macOS Local Network access, any pending
+app-specific network alerts and the router's port mapping settings.
+When automatic mapping is on,
 the app retries failed discovery with gradually longer waits, up to five
 minutes.
 
@@ -645,8 +707,9 @@ Hole punching uses a mutual peer to arrange simultaneous uTP connections.
 Turn on **uTP** and **Hole punching** in **Settings → BitTorrent**. Peer
 exchange helps the client find relays. Private torrents disable this path.
 
-In **Peers**, click the information button for the client's name, negotiated
-features, listen port and introduction history when available. The app
+In **Peers**, double-click a row or click its information button for the
+client's name, negotiated features, listen port and introduction history
+when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
@@ -654,6 +717,7 @@ If the peer omits it, the app tries to identify the client from its peer ID.
 | --- | --- |
 | **H** | The peer advertises hole punching support, or peer exchange reported that capability. |
 | **PEX** | The peer supports peer exchange on this connection. |
+| **TEX** | The peer advertised tracker exchange. Check **Trackers** for messages, accepted URLs and announce results. |
 | **Holepunch** | The peers completed a direct uTP handshake after a relay introduction. An **Incoming** label can change when the relay message arrives late. |
 | **Relayed** | This TCP peer introduced a successful connection and exchanged file data with you during the most recent sample. When idle, it shows its original source. |
 
@@ -738,26 +802,40 @@ debug messages can still identify a torrent or a connection.
 ```text
 examples/gui/torrent/
   app.gui                 UI models, state, actions, reducers
-  assets/                 transparent app icon master, prompt and compiled AppIcon.icns
+  assets/                 icon master, compiled AppIcon.icns and file and URL handlers
   activity_bridge.nim     bounded graph history, tracker and peer diagnostics
   atomic_save.nim         checked temporary writes and atomic replacement
   bridge.nim              torrent runtime and state synchronization
   cli_debug.nim           UI-free runtime harness
+  completion_folders.nim  destinations for incomplete and completed transfers
+  connection_bridge.nim   peer commands and connection state for the GUI
+  connection_settings.nim binding, proxy and filtering preferences
+  connection_worker.nim   network preparation and peer operations
   descriptor_budget.nim   process file limit and peer slots across transfers
+  desktop_effects.nim     Finder and clipboard operations
+  dht_catalog.nim         bounded SQLite catalog and local search
+  dht_exclusions.nim      private swarm exclusions for indexing
+  dht_index.nim           DHT sample queue and lookup workers
+  dht_resolver.nim        timed public metadata lookups
   download_policy.nim     completion rules shared by the GUI and CLI
   file_progress.nim       verified bytes per file, including shared pieces
   incoming_peers.nim      shared TCP and uTP routing with a handshake deadline
+  index_worker.nim        index lifecycle and search requests
   json_writer.nim         streaming JSON output for the library and session
   library_bridge.nim      batch actions, import receipts and drive changes
   location_bridge.nim     per-transfer stop, relocation, save and resume
   magnet_cache.nim        verified, local info dictionaries for magnets
+  peer_diagnostics.nim    peer capabilities and connection history
   piece_map.nim           piece states shared by the GUI bridge and CLI
   piece_strip.nim         compact transfer progress data and verified snapshots
   port_mapping.nim        shared leases, status, router check and cleanup
   preview_bridge.nim      file-list previews and verified media reads
+  protocol_settings.nim   protocol preferences and transfer overrides
   queue_bridge.nim        slot assignment, preemption and seed targets
   relocation.nim          checked payload copies and cleanup across volumes
   source_bridge.nim       background validation of automatic imports
+  tracker_display.nim     tracker address formatting and redaction
+  tracker_exchange_bridge.nim  tracker exchange diagnostics and sources
   transfer_policy.nim     queue weights, limits, tags and seeding settings
   components/             sidebar, details, files, peers, trackers, settings
   swift/                  native library, charts, playback, creation and background services
@@ -777,10 +855,12 @@ the grid in 16-row sections as they scroll into view.
 See the [verification report](VERIFICATION.md) for the GUI and SSD checks,
 public Ubuntu transfer, regression coverage and local benchmark results.
 
-To reproduce [CI](.github/workflows/ci.yml), start from a checkout without
+For local development checks, start from a checkout without
 sibling CPS projects, follow [Install dependencies](#install-dependencies)
 and leave `GUI_CLI` unset. This exercises the revisions in `nimble.lock`.
-The Nim command includes the offline CLI tests.
+The Nim command includes the offline CLI tests. [CI](.github/workflows/ci.yml)
+also builds [static OpenSSL](#build-a-distributable-zip) before the tests
+and verifies the archived application afterwards.
 
 ```sh
 nimble test
@@ -858,6 +938,19 @@ download shares for 18 seconds after warmup under a shared 24 MiB/s limit
 and checks each reported piece on disk. The timings cover action dispatch
 and exclude rendering. Allow about 2 GiB of temporary space. The fixture
 uses a disposable home and binds to loopback.
+
+To check the rate chart under load, run the same command with
+`CPS_TEST_DELAY_DISPLAY=1` before it. This pauses the test window’s
+main thread for 6.5 seconds, then checks that the chart kept the transfer
+readings and reported the display delay. The running app is unaffected.
+
+For a live timing check, launch the app with `CPS_TORRENT_TIMING=1`.
+For 15 minutes, the app prints a **Sampling** summary to standard output
+about every 10 seconds. It covers every running transfer, including
+unselected rows. Check `gaps` for intervals over 2.5 seconds and `stale`
+for active rows without a recent sample. A long `maxDeliveryMs` with
+regular samples indicates a late display update. The summaries contain
+counts and timings only.
 
 For a single fast source, the transport check downloads a private test
 file from libtorrent over TCP and again over uTP. Each run checks the

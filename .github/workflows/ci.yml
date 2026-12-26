@@ -5,18 +5,33 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: "2.2.6"
+          nim-version: stable
+      - name: Show stable toolchain and check release architecture
+        run: |
+          nim --version
+          nimble --version
+          swift --version
+          test "$(uname -m)" = arm64
       - name: Install locked dependencies
         run: |
           nimble install -d -y
           nimble setup -y
+      - name: Build static OpenSSL for macOS 14
+        run: |
+          bash scripts/build_openssl.sh "$RUNNER_TEMP/openssl"
+          echo "CPS_OPENSSL_STATIC_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
       - name: Run Nim and CLI tests
         run: nimble test -y
       - name: Build the locked GUI generator
@@ -27,9 +42,41 @@ jobs:
         run: bash tests/gui/run_swift_tests.sh
       - name: Run remote control and WebKit tests on loopback
         run: bash tests/gui/run_remote_tests.sh --web
-      - name: Check the release bundle and quit with a disposable library
+      - name: Build and verify the archived app with a disposable library
         run: |
           bash scripts/build_macos.sh
-          bash tests/gui/check_bundle.sh
-          bash tests/gui/run_swift_tests.sh --quit-store "$PWD/out/CpsTorrent.app"
+          bash scripts/package_macos.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CpsTorrent-macOS-arm64
+          path: |
+            out/CpsTorrent-macOS-arm64.zip
+            out/CpsTorrent-macOS-arm64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: cpstorrent-preview
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@v8
+        with:
+          name: CpsTorrent-macOS-arm64
+          path: release
+      - name: Update the rolling macOS prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/publish_preview.sh release
 

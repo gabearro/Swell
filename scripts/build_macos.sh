@@ -9,6 +9,11 @@ app="$work/CpsTorrent.app"
 bridge="$app/Contents/Frameworks/libgui_bridge_latest.dylib"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp examples/gui/torrent/assets/AppIcon.icns "$app/Contents/Resources/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
+if [[ -n ${CPS_OPENSSL_STATIC_DIR:-} ]]; then
+  export MACOSX_DEPLOYMENT_TARGET=14.0
+  cp "$CPS_OPENSSL_STATIC_DIR/LICENSE.txt" "$app/Contents/Resources/OpenSSL-LICENSE.txt"
+fi
 bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
 swift="$work/generated/CpsTorrent/App/Generated"
 # The standalone compiler doesn't have Xcode's SwiftUI preview plug-in.
@@ -38,6 +43,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 /usr/libexec/PlistBuddy -c 'Merge examples/gui/torrent/assets/OpenHandlers.plist' "$app/Contents/Info.plist"
+if [[ -n ${GITHUB_RUN_NUMBER:-} ]]; then
+  plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Contents/Info.plist"
+  plutil -insert CPSBuildCommit -string "$GITHUB_SHA" "$app/Contents/Info.plist"
+fi
 # Use a persistent developer identity for both binaries when configured.
 # The default ad hoc build works with just Command Line Tools.
 identity=${CPS_SIGN_IDENTITY:--}

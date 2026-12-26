@@ -285,7 +285,9 @@ proc runTests() =
     doAssert readFile(old / "c") == payload and readFile(fresh / "c") == payload
   echo "PASS: cancellation is checked between blocks during the final comparison"
 
-  for interrupt in [false, true]:
+  for shouldInterrupt in [false, true]:
+    # The callback needs an owned value, not Nim 2.4's lent loop variable.
+    let interrupt = shouldInterrupt
     withFolders:
       populate(old)
       proc callback(): bool {.gcsafe.} =
