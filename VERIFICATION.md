@@ -3,6 +3,16 @@
 Swell was previously called CpsTorrent. Historical results retain the
 bundle name used in each test. Current builds produce `out/Swell.app`.
 
+## December 26, 2026 — Finder and Dock icon
+
+The original Swell preview passed the image size checks, but macOS 27
+drew the wave on a second silver tile at some sizes. The
+[bundle test](tests/gui/check_bundle.sh) now checks the placement of
+the graphite tile in the ICNS file and inspects the image returned by
+`NSWorkspace` for the packaged app. On macOS 27.3.1 the corrected icon
+showed one tile at 16, 18, 24, 32, 36, 48, 64, 128, 256, 512, 1024 and
+2048 pixels. The source PNG stayed unchanged.
+
 ## December 26, 2026 — Updates, peer rates and piece selection
 
 The current Peers table keeps an introducer's original source throughout

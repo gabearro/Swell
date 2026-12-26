@@ -41,6 +41,13 @@ By default, Swell checks GitHub daily, downloads new previews in the
 background and installs them when you quit. You can also install and
 relaunch from the update dialog. Closing the window may leave Swell running.
 
+After an ad hoc update, macOS may ask again for access to Downloads or
+an external drive. Swell reopens the original `.torrent` files when
+resuming transfers. If the sidebar stays on **Opening torrent**, check
+for a permission prompt or review Swell in **System Settings → Privacy &
+Security → Files & Folders**. This can happen even when all downloaded
+content is on an external SSD.
+
 Install this preview manually once if your current copy lacks the update
 command. Local development builds show **View GitHub Releases…** instead
 and leave your locally built app in place.

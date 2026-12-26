@@ -10,6 +10,7 @@ codesign --verify --deep --strict "$app"
 plutil -lint "$contents/Info.plist"
 test -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$contents/Info.plist")"
 test -n "$(plutil -extract NSRemovableVolumesUsageDescription raw "$contents/Info.plist")"
+test -n "$(plutil -extract NSDownloadsFolderUsageDescription raw "$contents/Info.plist")"
 test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = dev.cps.cpstorrent
 for key in CFBundleDisplayName CFBundleName CFBundleExecutable; do
   test "$(plutil -extract "$key" raw "$contents/Info.plist")" = Swell
@@ -25,19 +26,8 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations:0:UTTypeTa
 icon="$contents/Resources/AppIcon.icns"
 cmp "$icon" examples/gui/torrent/assets/AppIcon.icns
 iconutil --convert iconset -o "$work/check.iconset" "$icon"
-for size in 16 32 128 256 512; do
-  for scale in 1 2; do
-    suffix=""
-    if [[ $scale == 2 ]]; then suffix=@2x; fi
-    properties=$(sips -g pixelWidth -g pixelHeight -g hasAlpha \
-      "$work/check.iconset/icon_${size}x${size}${suffix}.png")
-    pixels=$((size * scale))
-    grep -Eq "pixelWidth: $pixels$" <<<"$properties"
-    grep -Eq "pixelHeight: $pixels$" <<<"$properties"
-    grep -q "hasAlpha: yes" <<<"$properties"
-  done
-done
-echo "PASS: app signature, bridge, torrent and magnet handlers, and ten icon representations"
+xcrun swift tests/gui/check_app_icon.swift "$app" "$work/check.iconset"
+echo "PASS: app signature, bridge, torrent and magnet handlers"
 framework="$contents/Frameworks/Sparkle.framework"
 sparkle_lib=@rpath/Sparkle.framework/Versions/B/Sparkle
 plist="$contents/Info.plist"
