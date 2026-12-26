@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 
 PIECE = 64 * 1024
-APP = Path(__file__).resolve().parents[2] / "out/CpsTorrent.app/Contents/MacOS/CpsTorrent"
+APP = Path(__file__).resolve().parents[2] / "out/Swell.app/Contents/MacOS/Swell"
 CASES = [
     ("Coastal field recordings", "small", [65_671, 69_013, 310_713]),
     ("Orchard archive", "big", [6_000_021, 4_100_143, 3_500_289]),

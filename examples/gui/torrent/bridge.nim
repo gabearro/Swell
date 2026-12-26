@@ -589,6 +589,8 @@ type
 
   SamplingWindow = object
     deadline, expires, maxInterval, maxPreparation, maxDelivery: float
+    maxLateness, longestLateness, longestPreparation, longestDelivery: float
+    intervals, within50, within100, interim: int
     samples, gaps, lateTimers: int
 
   AgreementSample = object
@@ -649,6 +651,8 @@ type
     wantedProgress, wantedBytes, wantedRemaining: float
     peerSnapshotTime: float
     sampledAt, queuedAt: float  # Monotonic capture and handoff, independent of the visible tab.
+    sampleDue: float           # Planned chart sample time. Zero for legacy producers.
+    interimProgress: bool      # Peer/rate or metadata refresh between chart samples.
     verifiedSnapshot: string
 
   ProtocolSnapshot = object
@@ -1234,6 +1238,7 @@ proc jBool(node: JsonNode, key: string, default: bool): bool =
 # ============================================================
 
 const
+  # Keep the original application support path across upgrades to Swell.
   sessionDir {.strdefine.} = "~/Library/Application Support/CpsTorrent"
   sessionFile = sessionDir / "session.json"
 
@@ -1918,7 +1923,7 @@ proc enqueueCommand(cmd: sink BridgeCommand, critical = false): bool {.discardab
                   cmdPreview, cmdChangeLocation, cmdValidateImports}:
     cmd.indexExclusions = gRuntime.indexExclusions
   if gRuntime.workerError.len > 0 or (gEventLoopRunning and gShutdownComplete.load(moAcquire)):
-    if not shutdown: showNotice("Transfer service stopped. Quit and reopen CpsTorrent.")
+    if not shutdown: showNotice("Transfer service stopped. Quit and reopen Swell.")
     return false
   if not gCommandQueue.send(cmd, critical = critical or shutdown or cmd.kind == cmdCommitLocation):
     discard gDroppedCommandCount.fetchAdd(1'u64, moRelaxed)
@@ -2933,6 +2938,9 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       update.trackerChanges = captureTrackers(client, trackerHistory)
       if update.fileInfo.len > 0: update.setLayout(client.metainfo.info)
       update.sampledAt = sampledAt
+      when compiles(evt.progressDueAt.ticks):
+        update.sampleDue = evt.progressDueAt.ticks.float / 1e9
+        update.interimProgress = evt.progressDueAt.ticks == 0
       update.queuedAt = peerSampleTime()
       pushEvent(move update)
     of cekPeerConnected, cekPeerDisconnected:
@@ -4461,7 +4469,7 @@ proc reportWorkerFailure(message: string) =
   # shutdown join. Unacknowledged pause and remove requests stay durable.
   if gRuntime.shuttingDown or gRuntime.workerError.len > 0: return
   let reason = if message.len > 0: " (" & message & ")" else: ""
-  gRuntime.workerError = "Transfer service stopped" & reason & ". Quit and reopen CpsTorrent."
+  gRuntime.workerError = "Transfer service stopped" & reason & ". Quit and reopen Swell."
   failConnectionRequests(gRuntime.workerError)
   gRuntime.waitingLocations.clear()
   gRuntime.activeLocations.clear()
@@ -6569,7 +6577,7 @@ proc addSource(source: string, magnet: bool, folder: string, paused: bool,
         if legacyMoveInProgress(): return false
       ensureEventLoop()
       if gRuntime.workerError.len > 0 or gShutdownComplete.load(moAcquire):
-        showNotice("Transfer service stopped. Quit and reopen CpsTorrent.")
+        showNotice("Transfer service stopped. Quit and reopen Swell.")
         return false
     let next = gNextTorrentId
     let added = registerTorrent(name, "", paused, priorities,

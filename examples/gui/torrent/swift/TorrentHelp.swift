@@ -6,7 +6,7 @@ import SwiftUI
 enum TorrentHelpWindow {
     private static let window: NSWindow = {
         let w = NSWindow(contentViewController: NSHostingController(rootView: TorrentHelp()))
-        w.title = "CpsTorrent Help"
+        w.title = "Swell Help"
         w.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         w.isReleasedWhenClosed = false
         w.tabbingMode = .disallowed
@@ -94,7 +94,7 @@ struct TorrentHelp: View {
                 ("Overview, Files, Peers, Trackers, Pieces", "⌘1 – ⌘5"),
                 ("Toggle sidebar", "⌃⌘S"), ("Show or hide table details", "⌘I"), ("Expand or restore table details", "⇧⌘I"),
                 ("Review removal of a transfer", "⌘⌫"), ("Open Settings", "⌘,"),
-                ("Open CpsTorrent Help", "⌘?")
+                ("Open Swell Help", "⌘?")
             ]
             }
         }

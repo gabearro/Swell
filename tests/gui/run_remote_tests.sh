@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/cps-remote.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 bash scripts/generate_app.sh "$work" "$work"
-cp "$work"/CpsTorrent/App/Generated/*.swift "$work"
+cp "$work"/Swell/App/Generated/*.swift "$work"
 cp tests/gui/test_torrent_remote{,_web}.swift "$work"
 sed -i '' '/^#Preview {$/,/^}$/d; /^@main$/d' "$work/GUI.generated.swift"
 xcrun swiftc -j 1 -module-cache-path "${SWIFT_MODULECACHE_PATH:-$work/modules}" -swift-version 6 -parse-as-library -whole-module-optimization \

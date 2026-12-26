@@ -48,10 +48,10 @@ jobs:
           bash scripts/package_macos.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: CpsTorrent-macOS-arm64
+          name: Swell-macOS-arm64
           path: |
-            out/CpsTorrent-macOS-arm64.zip
-            out/CpsTorrent-macOS-arm64.zip.sha256
+            out/Swell-macOS-arm64.zip
+            out/Swell-macOS-arm64.zip.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -63,6 +63,7 @@ jobs:
       actions: read
       contents: write
     concurrency:
+      # Share the lock with earlier builds that publish to the same tag.
       group: cpstorrent-preview
       cancel-in-progress: false
     steps:
@@ -72,7 +73,7 @@ jobs:
           sparse-checkout: scripts
       - uses: actions/download-artifact@v8
         with:
-          name: CpsTorrent-macOS-arm64
+          name: Swell-macOS-arm64
           path: release
       - name: Update the rolling macOS prerelease
         env:

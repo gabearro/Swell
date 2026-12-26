@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>CpsTorrent uses your local network to find nearby peers and request TCP and UDP port mappings from your router when these features are enabled.</string>
+  <string>Swell uses your local network to find nearby peers and request TCP and UDP port mappings from your router when these features are enabled.</string>
   <key>NSRemovableVolumesUsageDescription</key>
-  <string>CPS Torrent uses the folders you choose on external drives to save downloads, check existing files and share verified pieces.</string>
+  <string>Swell uses the folders you choose on external drives to save downloads, check existing files and share verified pieces.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

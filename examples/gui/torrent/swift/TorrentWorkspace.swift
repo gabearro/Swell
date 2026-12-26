@@ -491,7 +491,7 @@ private struct LibraryNavigation: View, Equatable {
             .frame(minWidth: controls.tableLayout ? 480 : 460, maxWidth: .infinity,
                    minHeight: 0, maxHeight: .infinity)
             .background(.background)
-            .navigationTitle(controls.tableLayout ? collectionName : "CpsTorrent")
+            .navigationTitle(controls.tableLayout ? collectionName : "Swell")
             .navigationSubtitle(summary.subtitle)
             .toolbar { TransferToolbar(context: context) }
             if controls.tableLayout {

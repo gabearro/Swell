@@ -15,20 +15,31 @@ if [[ -z "$gui" ]]; then
   fi
 fi
 "$gui" generate examples/gui/torrent/app.gui --out "$out" "$@"
-if ! grep -q 'previewResultEvents' "$out/CpsTorrent/App/Generated/GUIRuntime.generated.swift" ||
-   ! grep -q 'connectionRepliesEvents' "$out/CpsTorrent/App/Generated/GUIRuntime.generated.swift"; then
+# The generator derives the bundle ID from the app name. Keep Xcode builds
+# in the same defaults domain as existing installations and packaged builds.
+project="$out/Swell/Swell.xcodeproj/project.pbxproj"
+sed 's/PRODUCT_BUNDLE_IDENTIFIER = "dev\.cps\.swell";/PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";/' \
+  "$project" > "$project.tmp"
+mv "$project.tmp" "$project"
+if [[ $(grep -Fc 'PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";' "$project") -ne 2 ]]; then
+  echo "Expected the original bundle identifier in Debug and Release." >&2
+  exit 1
+fi
+swift="$out/Swell/App/Generated"
+if ! grep -q 'previewResultEvents' "$swift/GUIRuntime.generated.swift" ||
+   ! grep -q 'connectionRepliesEvents' "$swift/GUIRuntime.generated.swift"; then
   echo "This generator lacks multiple binary message channels. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
   exit 1
 fi
-if ! grep -q 'store.fieldChanges.changed_pieceMapData' "$out/CpsTorrent/App/Generated/GUI.generated.swift"; then
+if ! grep -q 'store.fieldChanges.changed_pieceMapData' "$swift/GUI.generated.swift"; then
   echo "This generator lacks field observation. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
   exit 1
 fi
-if ! grep -Fq '.commands { TorrentMenuCommands(store: store) }' "$out/CpsTorrent/App/Generated/GUI.generated.swift"; then
+if ! grep -Fq '.commands { TorrentMenuCommands(store: store) }' "$swift/GUI.generated.swift"; then
   echo "This generator lacks scene commands. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
   exit 1
 fi
-if ! grep -Fq 'sender.hide(nil)' "$out/CpsTorrent/App/Generated/GUI.generated.swift"; then
+if ! grep -Fq 'sender.hide(nil)' "$swift/GUI.generated.swift"; then
   echo "This generator lacks scene.hideOnQuit. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
   exit 1
 fi

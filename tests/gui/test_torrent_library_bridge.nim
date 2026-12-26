@@ -975,6 +975,7 @@ proc testBatchHistory() =
   doAssert gRuntime.sampling.maxDelivery >= 18
   let report = gRuntime.sampling.reportTiming(10)
   doAssert "active=1 stale=0 readings=19 gaps=0 maxIntervalMs=1000" in report
+  doAssert "intervals=18 within50Ms=18 within100Ms=18 interim=0" in report
   doAssert "demo" notin report and gRuntime.sampling.samples == 0
   # Absent measurements must remain absent. A late independent timer
   # reports an executor delay separately from a gap in one transfer.
@@ -1008,6 +1009,40 @@ proc testBatchHistory() =
   doAssert gTorrents[0].history.samples.len == 2
   doAssert gTorrents[0].history.events.len == 0
   echo "PASS: batched activity keeps per-sample values, wall time and genuine gaps"
+
+proc testScheduledHistory() =
+  reset()
+  discard registerTorrent("demo", "", false, @[], torrentPath = "demo.torrent")
+  gRuntime.sampling = SamplingWindow(deadline: 10, expires: 20)
+  let start = peerSampleTime() - 5
+  proc reading(offset, lateness, preparation: float, interim = false): UiEvent =
+    let stamp = start + offset
+    result = UiEvent(kind: uiProgress, torrentId: 0, sampledAt: stamp,
+      queuedAt: stamp + preparation, interimProgress: interim,
+      sampleDue: (if interim: 0.0 else: stamp - lateness),
+      floatParam2: offset, intParam2: (if interim: 5 else: 3),
+      metrics: ActivityMetrics(available: true))
+  delivery(reading(0, 0, 0))
+  # A late row refresh is still a valid peer change, even after 800 ms.
+  # Accepting it as a graph point used to hide the next real heartbeat.
+  var refresh = reading(0.9, 0, 0, true)
+  refresh.trackerChanges.add(("tracker.example", "working"))
+  delivery(refresh)
+  doAssert gTorrents[0].peerCount == 5
+  doAssert gTorrents[0].history.samples.len == 1
+  doAssert "tracker.example" in $gTorrents[0].history.events
+  delivery(reading(1, 0, 0.86))
+  delivery(reading(2.354, 0.354, 0.13))
+  delivery(reading(2.354, 0.354, 0.13))  # duplicate
+  delivery(reading(2, 0, 0))           # old batch
+  delivery(reading(3.355, 0.051, 0.01))
+  let history = gTorrents[0].history
+  doAssert history.samples.len == 4 and history.samples[1].up == 1
+  let report = gRuntime.sampling.reportTiming(10)
+  doAssert "readings=4 gaps=0 maxIntervalMs=1354 maxPreparationMs=860" in report
+  doAssert "intervals=3 within50Ms=2 within100Ms=2 interim=1" in report
+  doAssert "maxLatenessMs=354 longestLatenessMs=354 longestPreparationMs=130" in report
+  echo "PASS: row updates preserve chart deadlines and interval-specific timing"
 
 proc testActivity() =
   reset()
@@ -1082,6 +1117,7 @@ sourceReceipts()
 when declared(DownloadReservation): batchLocations()
 testProgressNotifications()
 testBatchHistory()
+testScheduledHistory()
 testActivity()
 desktopFeedback()
 gEventLoopRunning = false

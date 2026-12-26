@@ -257,7 +257,13 @@ proc reportTiming(window: var SamplingWindow, now: float): string =
     " maxIntervalMs=" & $int(round(window.maxInterval * 1000)) &
     " maxPreparationMs=" & $int(round(window.maxPreparation * 1000)) &
     " maxDeliveryMs=" & $int(round(window.maxDelivery * 1000)) &
-    " lateTimers=" & $window.lateTimers
+    " lateTimers=" & $window.lateTimers &
+    " intervals=" & $window.intervals & " within50Ms=" & $window.within50 &
+    " within100Ms=" & $window.within100 & " interim=" & $window.interim &
+    " maxLatenessMs=" & $int(round(window.maxLateness * 1000)) &
+    " longestLatenessMs=" & $int(round(window.longestLateness * 1000)) &
+    " longestPreparationMs=" & $int(round(window.longestPreparation * 1000)) &
+    " longestDeliveryMs=" & $int(round(window.longestDelivery * 1000))
   window = if now >= window.expires: SamplingWindow()
            else: SamplingWindow(deadline: now + 10, expires: window.expires)
 
@@ -274,12 +280,29 @@ proc recordActivity(ts: var TorrentState, evt: UiEvent) =
     let failed = change.status == "error"
     ts.activityEvent("tracker", change.host & (if failed: " failed to announce" else: " · " & change.status),
                      if failed: "warning" else: "info")
-  if h.lastSample > 0 and dt < 0.8: return
+  # Peer changes and metadata can refresh rows at any time. Only the engine's
+  # independent heartbeat supplies chart readings. Keep the old spacing filter
+  # for earlier engines that did not distinguish those two event types.
+  if evt.interimProgress:
+    if gRuntime.sampling.deadline > 0: inc gRuntime.sampling.interim
+    return
+  if h.lastSample > 0 and (dt <= 0 or (evt.sampleDue <= 0 and dt < 0.8)): return
   if gRuntime.sampling.deadline > 0:
     let window = addr gRuntime.sampling
     inc window.samples
+    let late = if evt.sampleDue > 0: max(0.0, stamp - evt.sampleDue) else: 0.0
+    window.maxLateness = max(window.maxLateness, late)
     if h.lastSample > 0:
-      window.maxInterval = max(window.maxInterval, dt)
+      inc window.intervals
+      if abs(dt - 1.0) <= 0.05: inc window.within50
+      if abs(dt - 1.0) <= 0.1: inc window.within100
+      if dt > window.maxInterval:
+        # Keep the timings of this particular interval together. Separate
+        # maxima in a ten-second report may belong to unrelated transfers.
+        window.maxInterval = dt
+        window.longestLateness = late
+        window.longestPreparation = if evt.queuedAt > 0: max(0.0, evt.queuedAt - stamp) else: 0.0
+        window.longestDelivery = if evt.queuedAt > 0: max(0.0, now - evt.queuedAt) else: 0.0
       if dt > ActivityGapSeconds: inc window.gaps
     if evt.queuedAt > 0:
       window.maxPreparation = max(window.maxPreparation, evt.queuedAt - stamp)

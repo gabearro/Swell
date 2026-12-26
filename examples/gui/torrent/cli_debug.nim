@@ -1418,7 +1418,7 @@ proc main() =
       torrentsToStart.add(move source)
   except CatchableError as err:
     quit("[NETWORK] " & err.msg, QuitFailure)
-  echo "=== CPS BitTorrent CLI Debug Runner ==="
+  echo "=== Swell CLI Debug Runner ==="
   echo "  Session: " & sessionFile.expandTilde
   let logPath = getEnv("CPS_TORRENT_CLI_LOG", cliLogPath)
   if logPath.len > 0 and gLogFile.open(logPath, fmAppend):

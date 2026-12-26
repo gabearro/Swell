@@ -32,7 +32,7 @@ HOST = "127.0.0.1"
 UBUNTU_HASH = "a3b4136a174e30b121a6bb6ab75b577ea7eda5f3"
 UBUNTU_TRACKER = b"https://torrent.ubuntu.com/announce"
 PEER = b"-TX0001-localtest001"
-TEX = 47  # Our receive ID deliberately differs from CpsTorrent's.
+TEX = 47  # Our receive ID deliberately differs from Swell's.
 
 
 def tracker_hash(urls):

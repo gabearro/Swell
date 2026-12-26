@@ -61,7 +61,9 @@ extension TorrentLibraryTests {
         precondition(alerts.update([one, two]).map(\.title) == ["Drive unavailable"])
         precondition(alerts.update([two, one]).isEmpty)
         two.state = "error"
-        precondition(alerts.update([two]).map(\.title) == ["Transfer stopped"])
+        precondition(alerts.update([two]) == [
+            .init(title: "Transfer stopped", message: "Two · Open Swell for details.")
+        ])
         precondition(alerts.update([two]).isEmpty)
         two.state = "downloading"
         two.progress = 0.5

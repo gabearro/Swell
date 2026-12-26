@@ -79,7 +79,7 @@ struct TransferAlerts {
             guard let prior else { continue }
             if item.state == "error" && prior.state != "error" {
                 notices.append(Alert(title: "Transfer stopped",
-                                     message: "\(item.name) · Open CPS Torrent for details."))
+                                     message: "\(item.name) · Open Swell for details."))
             } else if item.seedSource.isEmpty && settled && !prior.complete &&
                         ["downloading", "checking"].contains(prior.state) &&
                         ["selected", "seeding", "paused"].contains(item.state) {
@@ -176,7 +176,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
                     notificationsEnabled = true
                     UserDefaults.standard.set(true, forKey: Self.notificationsKey)
                 } else {
-                    problem = "Allow notifications for CPS Torrent in System Settings, then try again."
+                    problem = "Allow notifications for Swell in System Settings, then try again."
                 }
             } catch {
                 problem = error.localizedDescription
@@ -198,7 +198,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
         guard let button = item?.button else { return }
         let rate = down > 0 ? " " + formatRate(down) : ""
         if button.title != rate { button.title = rate }
-        button.toolTip = "CPS Torrent · ↓ \(formatRate(down)) · ↑ \(formatRate(up))"
+        button.toolTip = "Swell · ↓ \(formatRate(down)) · ↑ \(formatRate(up))"
     }
 
     private func updateMenuBar() {
@@ -209,12 +209,12 @@ final class TorrentDesktop: NSObject, ObservableObject {
         }
         guard item == nil else { return }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let icon = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "CPS Torrent")
+        let icon = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Swell")
         icon?.isTemplate = true
         status.button?.image = icon
         status.button?.imagePosition = .imageLeading
         status.button?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        let menu = NSMenu(title: "CPS Torrent")
+        let menu = NSMenu(title: "Swell")
         menu.autoenablesItems = false
         menu.delegate = self
         menuNeedsUpdate(menu)
@@ -243,7 +243,7 @@ extension TorrentDesktop: NSMenuDelegate {
         }
         let downloads = state.torrents.filter { $0.state == "downloading" }.count
         let seeding = state.torrents.filter { $0.state == "seeding" }.count
-        add("Show CPS Torrent", #selector(openMain))
+        add("Show Swell", #selector(openMain))
         add("\(downloads) downloading · \(seeding) seeding")
         add("↓ \(formatRate(state.statusDownRate))   ↑ \(formatRate(state.statusUpRate))")
         if !state.activeSchedule.isEmpty { add("Schedule · \(state.activeSchedule)") }
@@ -251,7 +251,7 @@ extension TorrentDesktop: NSMenuDelegate {
         add("Pause All", #selector(pause), enabled: state.torrents.contains(where: \.canPause))
         add("Resume All", #selector(resume), enabled: state.torrents.contains { $0.state == "paused" && !$0.transitionPending })
         menu.addItem(.separator())
-        add("Quit CPS Torrent", #selector(quit))
+        add("Quit Swell", #selector(quit))
     }
 }
 
@@ -278,7 +278,7 @@ struct TorrentDesktopSettings: View {
             Toggle("Keep transfers running when the window closes",
                    isOn: Binding(get: { desktop.menuEnabled },
                                  set: { desktop.setMenuEnabled($0) }))
-                .accessibilityHint("Shows CPS Torrent in the menu bar.")
+                .accessibilityHint("Shows Swell in the menu bar.")
             Toggle("Show notifications for completed downloads, failures and drive issues",
                    isOn: Binding(get: { desktop.notificationsEnabled },
                                  set: { desktop.setNotificationsEnabled($0) }))
@@ -293,7 +293,7 @@ struct TorrentDesktopSettings: View {
         } header: {
             Text("Background and notifications")
         } footer: {
-            Text("Background transfers add CPS Torrent to the menu bar. Changes here apply immediately.")
+            Text("Background transfers add Swell to the menu bar. Changes here apply immediately.")
         }
         .toggleStyle(.switch)
     }

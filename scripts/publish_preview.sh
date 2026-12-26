@@ -7,8 +7,10 @@ if [[ $GITHUB_EVENT_NAME != push || $GITHUB_REF != refs/heads/master ]]; then
 fi
 cd "${1:?pass the directory containing the tested artifact}"
 tag=preview
-title="CpsTorrent for macOS · Rolling Preview"
-archive=CpsTorrent-macOS-arm64.zip
+title="Swell for macOS · Rolling Preview"
+archive=Swell-macOS-arm64.zip
+legacy_title="CpsTorrent for macOS · Rolling Preview"
+legacy_archive=CpsTorrent-macOS-arm64.zip
 sha=$(sha256sum "$archive" | cut -d' ' -f1)
 if [[ $(cat "$archive.sha256") != "$sha  $archive" ]]; then
   echo "Checksum does not match the tested archive." >&2
@@ -18,7 +20,9 @@ url="$GITHUB_SERVER_URL/$GH_REPO"
 cat > notes.md <<EOF
 **Apple silicon · macOS 14 or later**
 
-Download **$archive**, unzip it and move CpsTorrent.app to Applications.
+Download **$archive**, unzip it and move **Swell.app** to Applications.
+If you’re upgrading from CpsTorrent, quit it before launching Swell. Swell uses your existing library and settings.
+
 This preview is ad hoc signed. It has no Developer ID signature or Apple notarization.
 macOS may block it on first launch.
 
@@ -27,6 +31,11 @@ Each successful master build updates this prerelease.
 
 SHA-256 · $sha
 EOF
+
+preview_title() {
+  gh release view "$tag" --json isDraft,isPrerelease,name \
+    --jq 'select(.isPrerelease and (.isDraft | not)) | .name'
+}
 
 # An older, slower build must never move the preview backwards. Only move
 # our own lightweight tag, and only by fast-forwarding an existing preview.
@@ -37,9 +46,8 @@ if [[ -z $current ]]; then
   gh release create "$tag" "$archive" "$archive.sha256" --target "$GITHUB_SHA" \
     --prerelease --latest=false --title "$title" --notes-file notes.md
 else
-  existing=$(gh release view "$tag" --json isDraft,isPrerelease,name \
-    --jq 'select(.isPrerelease and (.isDraft | not)) | .name')
-  if [[ $existing != "$title" ]]; then
+  existing=$(preview_title)
+  if [[ $existing != "$title" && $existing != "$legacy_title" ]]; then
     echo "Refusing to overwrite an unrelated release." >&2
     exit 1
   fi
@@ -52,18 +60,30 @@ else
     esac
   fi
   gh release upload "$tag" "$archive" "$archive.sha256" --clobber
+fi
+
+# Round-trip both new assets before moving the tag or retiring the old pair.
+gh release download "$tag" --pattern "$archive" --pattern "$archive.sha256" --dir check
+cmp "$archive.sha256" "check/$archive.sha256"
+cmp "$archive" "check/$archive"
+if [[ -n $current ]]; then
   if [[ $current != "$GITHUB_SHA" ]]; then
     gh api --method PATCH "$ref" -f sha="$GITHUB_SHA" -F force=false --silent
   fi
-  gh release edit "$tag" --target "$GITHUB_SHA" --prerelease --latest=false --notes-file notes.md
+  gh release edit "$tag" --target "$GITHUB_SHA" --title "$title" --prerelease --latest=false --notes-file notes.md
 fi
 
 published=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)
-if [[ $published != "$GITHUB_SHA" ]]; then
-  echo "The preview tag does not match this build." >&2
+if [[ $published != "$GITHUB_SHA" || $(preview_title) != "$title" ]]; then
+  echo "The preview tag or release does not match this build." >&2
   exit 1
 fi
-gh release download "$tag" --pattern "$archive*" --dir check
-cmp "$archive.sha256" "check/$archive.sha256"
-cmp "$archive" "check/$archive"
-echo "[CpsTorrent macOS preview]($url/releases/tag/$tag) · SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"
+# A retry can find the new title with either legacy asset still present.
+# Leave unrelated attachments alone.
+assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+for asset in "$legacy_archive" "$legacy_archive.sha256"; do
+  if grep -Fqx "$asset" <<<"$assets"; then
+    gh release delete-asset "$tag" "$asset" --yes
+  fi
+done
+echo "[Swell macOS preview]($url/releases/tag/$tag) · SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"

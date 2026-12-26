@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Time a private libtorrent 2.x seed against the release bridge and Swift store.
 
-Run tests/gui/run_swift_tests.sh --transport-store /path/to/CpsTorrent.app
+Run tests/gui/run_swift_tests.sh --transport-store /path/to/Swell.app
 with PYTHON pointing to a Python 3 interpreter with libtorrent bindings.
 Add --uncapped --size-mib 256 --repeat 3 for three larger TCP and uTP runs.
 """

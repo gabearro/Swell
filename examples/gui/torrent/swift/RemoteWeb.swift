@@ -8,7 +8,7 @@ enum RemoteWeb {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>CPS Torrent – Remote</title>
+  <title>Swell – Remote</title>
   <link rel="stylesheet" href="/remote.css">
   <script src="/remote.js" defer></script>
 </head>
@@ -16,15 +16,18 @@ enum RemoteWeb {
   <header class="mast">
     <div class="frame bar">
       <svg class="logo" width="30" height="30" viewBox="0 0 40 40" aria-hidden="true">
-        <rect width="40" height="40" rx="11" fill="currentColor"/>
-        <g fill="#fff">
-          <path d="M17 7h6v11h6L20 28 11 18h6z"/>
-          <rect x="8" y="30" width="6" height="3" rx="1"/>
-          <rect x="17" y="30" width="6" height="3" rx="1" opacity=".8"/>
-          <rect x="26" y="30" width="6" height="3" rx="1" opacity=".5"/>
-        </g>
+        <defs>
+          <linearGradient id="silver" x2="95%" y2="30%">
+            <stop stop-color="#b6b6bc"/><stop offset=".35" stop-color="#fff"/>
+            <stop offset=".64" stop-color="#c1c1c4"/><stop offset="1" stop-color="#f6f6f8"/>
+          </linearGradient>
+        </defs>
+        <rect width="40" height="40" rx="11" fill="#222228"/>
+        <path fill="#aaaab0" d="M20 18Q31 13 32.7 20.2C36 17 34 12 29 12H24Z"/>
+        <path fill="url(#silver)" d="M3 23C10 22.7 13 9 24.5 9C29 9 34 12.5 34 16.8C33 12 26 12 20 18C14 24 9 25 3 23Z"/>
+        <path fill="url(#silver)" d="M6.5 25C12 31 18 21 26 21C30 21 33 22 36 24C28 20.5 23 30.5 15 30.5Q9 30.5 6.5 25Z"/>
       </svg>
-      <strong>CPS Torrent</strong><span class="sub">Remote</span>
+      <strong>Swell</strong><span class="sub">Remote</span>
       <button id="lock" title="Lock remote control" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="8" width="12" height="10" rx="2.5"/><path d="M6.5 8V5.5a3.5 3.5 0 0 1 7 0V8"/></svg>
         Lock
@@ -34,7 +37,7 @@ enum RemoteWeb {
   <main class="frame">
     <section id="gate">
       <h1>Connect to your Mac</h1>
-      <p>In CPS Torrent, open <b>Settings → General → Remote control</b> and choose <b>Copy key</b>.</p>
+      <p>In Swell, open <b>Settings → General → Remote control</b> and choose <b>Copy key</b>.</p>
       <form id="unlock" autocomplete="off">
         <label for="key">Session key</label>
         <input id="key" type="password" maxlength="64" required autocomplete="off" spellcheck="false" aria-describedby="key-note login-error">
@@ -161,7 +164,7 @@ body {font-size:.9375rem;line-height:1.4}
 .mast {background:var(--field);border-bottom:1px solid var(--rule)}
 .bar,.actions,.pages,.details,.titlebar,.position {display:flex;align-items:center;gap:.625rem}
 .bar {min-height:3.625rem;padding-block:.375rem}
-.logo {color:#265aa9;flex:none}
+.logo {flex:none}
 .bar strong {font-size:1.0625rem;font-weight:650}
 .sub,#total {color:var(--muted);font-weight:400}
 .sub {padding-inline-start:.625rem;border-inline-start:1px solid var(--edge)}

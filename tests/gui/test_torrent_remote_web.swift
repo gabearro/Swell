@@ -44,6 +44,10 @@ enum RemoteWebTests {
         }
 
         try await expect("document.readyState === 'complete' && document.getElementById('key')", "page load")
+        try await expect("""
+            document.title === 'Swell – Remote' && document.querySelector('.mast strong').textContent === 'Swell' &&
+            document.getElementById('gate').textContent.includes('In Swell')
+            """, "Swell remote title, header and connection instructions")
         let submitted = await evaluate("""
             document.getElementById('key').value = session;
             document.getElementById('unlock').requestSubmit();

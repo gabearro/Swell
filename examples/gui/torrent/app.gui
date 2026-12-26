@@ -1,9 +1,9 @@
 include "components/*.gui"
 
-app CpsTorrent {
+app Swell {
 
   window {
-    title: "CPS Torrent"
+    title: "Swell"
     width: 1180
     height: 760
     minWidth: 720

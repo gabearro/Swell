@@ -2,7 +2,7 @@
 
 --cli PATH runs cli_debug --session with a disposable HOME (3 MiB, about 18s).
 --store PATH checks live Swift peer rows using the generated store test runner.
-Use run_swift_tests.sh --peer-store /absolute/path/to/CpsTorrent.app to build it.
+Use run_swift_tests.sh --peer-store /absolute/path/to/Swell.app to build it.
 --gui prepares an isolated session for a manually launched QA build (32 MiB,
 about 3 minutes). Keep the Peers view open. The direct uTP peer should say
 Holepunch. The TCP peer should change from Incoming to Relayed and back.
@@ -557,7 +557,7 @@ if __name__ == "__main__":
     if not 0 <= args.connect_delay <= limit or (args.cli and args.connect_delay and not args.sustained):
         parser.error(f"--connect-delay requires --gui, --store or --sustained and a delay of 0–{limit} seconds")
     if args.store and not Path(os.environ.get("GUI_BRIDGE_DYLIB", "")).is_file():
-        parser.error("--store requires GUI_BRIDGE_DYLIB from the CpsTorrent bundle")
+        parser.error("--store requires GUI_BRIDGE_DYLIB from the Swell bundle")
     run(args.cli.resolve(strict=True) if args.cli else None, HOST6 if args.ipv6 else HOST,
         args.connect_delay, args.sustained, args.introduce_first, args.store.resolve(strict=True) if args.store else None,
         args.withdraw, args.no_incoming)

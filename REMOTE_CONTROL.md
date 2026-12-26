@@ -1,6 +1,6 @@
-# CPS Torrent remote control
+# Swell remote control
 
-The Mac app can serve a small control page on its own loopback interface. Remote control starts **off** on each launch. Enabling it does not change BitTorrent listening ports or request router mappings.
+Swell can serve a small control page on the Mac's loopback interface. Remote control starts **off** on each launch. Enabling it does not change BitTorrent listening ports or request router mappings.
 
 ## Connect a browser
 

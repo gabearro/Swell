@@ -5,7 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bash scripts/generate_app.sh "$work" "$work"
 # Use a fresh project so the generator picks up changes to the custom Swift files.
-cp "$work"/CpsTorrent/App/Generated/*.swift "$work"
+cp "$work"/Swell/App/Generated/*.swift "$work"
 sed -i '' '/^#Preview {$/,/^}$/d; /^@main$/d' "$work/GUI.generated.swift"
 if [[ ${1:-} == --peer-store || ${1:-} == --download-store || ${1:-} == --transport-store || ${1:-} == --quit-store ]]; then
   # Use the bridge from the release under test, with a separate HOME per run.

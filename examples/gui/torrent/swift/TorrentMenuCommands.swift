@@ -318,7 +318,7 @@ struct TorrentMenuCommands: Commands {
                 .disabled(library?.canPresent != true || library?.settingsOpen == true)
         }
         CommandGroup(replacing: .help) {
-            Button("CpsTorrent Help", action: TorrentHelpWindow.show)
+            Button("Swell Help", action: TorrentHelpWindow.show)
                 .keyboardShortcut("?", modifiers: .command)
         }
         CommandGroup(after: .sidebar) {

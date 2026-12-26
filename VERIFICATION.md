@@ -1,4 +1,43 @@
-# CPS Torrent verification
+# Swell verification
+
+Swell was previously called CpsTorrent. Historical results retain the
+bundle name used in each test. Current builds produce `out/Swell.app`.
+
+## December 26, 2026 — One-second chart sampling
+
+A peer change used to restart the one-second progress timer. If the
+change came halfway between readings, the chart discarded that early
+update and waited another second. Work queued on the transfer worker
+could stretch the interval further.
+
+The [engine](https://github.com/gabearro/cps-bittorrent/blob/4a29a16e15341cae25ff49b1c97cc803a4bf5e9a/src/cps/bittorrent/client.nim)
+now captures rate counters when a monotonic timer fires. Row updates
+between heartbeats leave the deadline alone. The bridge keeps the real
+capture times, even when the window is too busy to display them at once.
+
+In a 90-second comparison on the same busy Mac, each process ran 18
+in-memory transfers on one worker. Six uploaded simulated data, six
+changed peer counts and six stayed idle. The measurements cover the
+engine, event consumer and chart filter, with no external network I/O.
+
+| Build | Chart intervals | Median | 95th percentile | Longest | Within 50 ms of 1 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CpsTorrent at `c2ebc56` | 1,419 | 1,006 ms | 1,512 ms | 1,559 ms | 76.2% |
+| Swell development build | 1,602 | 1,000 ms | 1,005 ms | 1,049 ms | 100% |
+
+The [engine benchmark](https://github.com/gabearro/cps-bittorrent#progress-under-load)
+exercises the timer independently. Its `phase` case deliberately blocks
+the only worker for 882 ms. In a separate end-to-end simulation of that
+case, the longest plotted interval fell from 2.37 to 1.37 seconds.
+A worker that cannot run still misses deadlines. The chart never inserts
+points for those misses.
+
+The [delayed display test](tests/gui/loopback_download_store.swift) also
+ran against a portable Swell development build. The 15 private loopback
+transfers sustained 24.00 MiB/s under a shared 24 MiB/s cap. The selected
+transfer retained seven readings while the window was blocked for 6.5
+seconds. The timing report covered 165 intervals across the library.
+The longest was 1,002 ms.
 
 ## December 26, 2026 — Background transfers and rate history
 
@@ -14,7 +53,7 @@ the main thread of a disposable Swift store for 6.5 seconds while 15
 private loopback transfers continue under a shared 24 MiB/s limit.
 
 ```sh
-CPS_TEST_DELAY_DISPLAY=1 bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/CpsTorrent.app"
+CPS_TEST_DELAY_DISPLAY=1 bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/Swell.app"
 ```
 
 | Apple silicon, macOS 27.3.1 | Longest chart interval | Download rate |
@@ -529,7 +568,7 @@ These runs used generated data, isolated homes and loopback peers.
 The [Swift store test](tests/gui/loopback_download_store.swift) used the
 packaged bridge, the real session loader and the normal polling and action
 paths. It excludes window rendering. To run it again, use
-`bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/CpsTorrent.app"`.
+`bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/Swell.app"`.
 
 | Test | Result |
 | --- | --- |

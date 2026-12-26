@@ -196,7 +196,7 @@ class Fixture(asyncio.DatagramProtocol):
                 writer.write(frame(5, full.to_bytes(bits, "big")))
             if hello[25] & 0x10:
                 ext = {b"m": {b"ut_metadata": METADATA_ID}, b"metadata_size": len(info),
-                       b"reqq": 128, b"v": b"CpsTorrent loopback"}
+                       b"reqq": 128, b"v": b"Swell loopback"}
                 writer.write(frame(20, b"\0" + encode(ext)))
             await writer.drain()
 

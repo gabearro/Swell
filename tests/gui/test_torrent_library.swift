@@ -1667,6 +1667,7 @@ struct TorrentLibraryTests {
         precondition(TorrentHelp.Topic.peers.matches("HOLEPUNCH"))
         precondition(TorrentHelp.Topic.storage.matches("folder"))
         precondition(TorrentHelp.Topic.shortcuts.matches("⌘F"))
+        precondition(TorrentHelp.Topic.shortcuts.matches("Swell Help"))
         precondition(!help.contains { $0.matches("nonexistent help topic") })
         testTransferSelectionPixels()
         testPiecePixels()

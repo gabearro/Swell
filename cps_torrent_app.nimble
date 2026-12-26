@@ -1,6 +1,6 @@
 version = "1.0.0"
 author = "Gabriel Arrouye"
-description = "Native BitTorrent application built with CPS BitTorrent and the native GUI DSL."
+description = "Swell is a native macOS app built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"
 srcDir = "."
 skipDirs = @["tests", "benchmarks", ".github", "scripts"]
@@ -8,7 +8,7 @@ skipDirs = @["tests", "benchmarks", ".github", "scripts"]
 requires "nim >= 2.0.0"
 requires "https://github.com/gabearro/cps-runtime == 2.0.2"
 requires "https://github.com/gabearro/cps-tls == 2.0.2"
-requires "https://github.com/gabearro/cps-bittorrent#e4662253720d0bc9a2d9159dc261452bea3fa45b"
+requires "https://github.com/gabearro/cps-bittorrent#4a29a16e15341cae25ff49b1c97cc803a4bf5e9a"
 requires "https://github.com/gabearro/cps-native-gui#d0e9189ad6e2d67f5b32ff285bf909c44f17630d"
 
 task test, "Run the project test suite":

@@ -2,7 +2,7 @@
 # Check the finished local bundle without launching a client or loading a session.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-app=${1:-out/CpsTorrent.app}
+app=${1:-out/Swell.app}
 contents="$app/Contents"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -10,10 +10,15 @@ codesign --verify --deep --strict "$app"
 plutil -lint "$contents/Info.plist"
 test -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$contents/Info.plist")"
 test -n "$(plutil -extract NSRemovableVolumesUsageDescription raw "$contents/Info.plist")"
-test -x "$contents/MacOS/$(plutil -extract CFBundleExecutable raw "$contents/Info.plist")"
+test "$(plutil -extract CFBundleIdentifier raw "$contents/Info.plist")" = dev.cps.cpstorrent
+for key in CFBundleDisplayName CFBundleName CFBundleExecutable; do
+  test "$(plutil -extract "$key" raw "$contents/Info.plist")" = Swell
+done
+test -x "$contents/MacOS/Swell"
 test -f "$contents/Frameworks/libgui_bridge_latest.dylib"
 test "$(plutil -extract CFBundleIconFile raw "$contents/Info.plist")" = AppIcon.icns
 test "$(plutil -extract CFBundleDocumentTypes.0.LSHandlerRank raw "$contents/Info.plist")" = Alternate
+test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLName raw "$contents/Info.plist")" = dev.cps.cpstorrent.magnet
 test "$(plutil -extract CFBundleURLTypes.0.LSHandlerRank raw "$contents/Info.plist")" = Alternate
 test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$contents/Info.plist")" = magnet
 test "$(/usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0' "$contents/Info.plist")" = torrent
@@ -36,7 +41,7 @@ echo "PASS: app signature, bridge, torrent and magnet handlers, and ten icon rep
 if [[ ${2:-} == --portable ]]; then
   cmp LICENSE "$contents/Resources/LICENSE.txt"
   test -s "$contents/Resources/OpenSSL-LICENSE.txt"
-  for file in "$contents/MacOS/CpsTorrent" "$contents/Frameworks/libgui_bridge_latest.dylib"; do
+  for file in "$contents/MacOS/Swell" "$contents/Frameworks/libgui_bridge_latest.dylib"; do
     lipo "$file" -verify_arch "$(uname -m)"
     xcrun vtool -show-build "$file" > "$work/version"
     grep -Eq 'minos 14\.0(\.0)?$' "$work/version"

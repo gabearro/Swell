@@ -1,11 +1,14 @@
-# CpsTorrent
+# Swell
 
-CpsTorrent is a native macOS BitTorrent client. Use the sidebar to follow
-one transfer or switch to the table to compare the whole library. You can
-preview files before adding a torrent, move data between disks, stream
-media while it downloads and inspect individual pieces and peer connections.
+<img align="right" src="examples/gui/torrent/assets/AppIcon.png" alt="Swell app icon" width="112" height="112">
 
-[Download the macOS preview](https://github.com/gabearro/cps-torrent-app/releases/tag/preview) ·
+Swell is a native BitTorrent client for macOS, built with SwiftUI and Nim.
+Choose which files to download, start watching media while it downloads
+and move transfers between drives. Follow a torrent in the sidebar or
+compare the whole library in the table. Live charts, piece maps and peer
+details show where a transfer is making progress or slowing down.
+
+[Download the macOS preview](https://github.com/gabearro/Swell/releases/tag/preview) ·
 [Build from source](#build-and-run) · [Keyboard shortcuts](#navigate-the-mac-app) ·
 [Transfer settings](#limits-sources-and-background-operation) ·
 [DHT search](#find-torrents-and-control-the-library) ·
@@ -14,19 +17,32 @@ media while it downloads and inspect individual pieces and peer connections.
 
 ## Install the Mac app
 
-The **[rolling preview](https://github.com/gabearro/cps-torrent-app/releases/tag/preview)**
+The **[rolling preview](https://github.com/gabearro/Swell/releases/tag/preview)**
 is an Apple silicon build targeting macOS 14 or later. Each successful
 `master` build updates the same GitHub prerelease. The release page links
 to the exact source commit and CI run.
 
-1. Download `CpsTorrent-macOS-arm64.zip` and the matching `.zip.sha256` file.
+1. Download `Swell-macOS-arm64.zip` and `Swell-macOS-arm64.zip.sha256`
+   from the same preview build.
 2. In the folder containing both files, run
-   `shasum -a 256 -c CpsTorrent-macOS-arm64.zip.sha256`. Check for `OK`.
-3. Unzip the archive and move `CpsTorrent.app` to Applications.
+   `shasum -a 256 -c Swell-macOS-arm64.zip.sha256`. Check for `OK`.
+3. Unzip the archive and move `Swell.app` to Applications.
 
 The preview includes OpenSSL and needs no separate compiler or Homebrew
 installation. It is **ad hoc signed** and has no Apple Developer ID
 signature or notarization. macOS may block it on first launch.
+
+### Upgrading from CpsTorrent
+
+**Quit CpsTorrent with ⌘Q before opening Swell.** Closing the window can
+leave transfers running. The two builds share the same library, so run
+only one at a time.
+
+Swell keeps the bundle identifier `dev.cps.cpstorrent` and the existing
+`~/Library/Application Support/CpsTorrent/` folder. Your settings, transfer
+list, resume data and download locations carry over without moving files
+or adding the torrents again. If you use a Dock shortcut, point it to
+`Swell.app`.
 
 ## First transfer
 
@@ -52,7 +68,7 @@ A new library uses these defaults. Existing libraries keep their settings.
 
 The app can create, inspect and transfer v1, v2 and hybrid torrents. It
 also supports watched folders, HTTPS feeds, bandwidth schedules, tags,
-per-file priorities and seeding goals. **Help → CpsTorrent Help** opens
+per-file priorities and seeding goals. **Help → Swell Help** opens
 the built-in guide. The [CPS BitTorrent library](https://github.com/gabearro/cps-bittorrent)
 has its own defaults and developer API.
 
@@ -74,8 +90,8 @@ Keep the [compiler settings](nim.cfg) for Atomic ARC, threads and
 ## Install dependencies
 
 ```sh
-git clone https://github.com/gabearro/cps-torrent-app.git
-cd cps-torrent-app
+git clone https://github.com/gabearro/Swell.git
+cd Swell
 nimble install -d -y
 nimble setup -y
 ```
@@ -97,7 +113,7 @@ From the repository root after installing dependencies, run
 ```sh
 scripts/build_macos.sh
 tests/gui/check_bundle.sh
-open out/CpsTorrent.app
+open out/Swell.app
 ```
 
 The script generates fresh Swift sources, compiles the Nim bridge and
@@ -113,13 +129,14 @@ copy keeps its existing code until you quit and reopen it.
   after editing the [master image](examples/gui/torrent/assets/AppIcon.png),
   run `scripts/build_icon.sh`.
 
-For an Xcode project, run the same generator the app builder uses.
-Use a fresh output directory so custom Swift files are copied again.
+For an Xcode project, use the app's generator script to preserve the
+bundle identifier. Use a fresh output directory so custom Swift files
+are copied again.
 
 ```sh
 work=$(mktemp -d)
 bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
-open "$work/generated/CpsTorrent/CpsTorrent.xcodeproj"
+open "$work/generated/Swell/Swell.xcodeproj"
 ```
 
 ## Build a distributable ZIP
@@ -139,10 +156,11 @@ scripts/package_macos.sh
 
 The packaging script extracts the ZIP, checks the signature, deployment
 target, linked libraries, file handlers and icons, then runs the quit tests
-with a disposable library. It writes the ZIP and SHA-256 checksum beside
-the app. Only the [CI workflow](.github/workflows/ci.yml) on a successful
-push to `master` publishes a GitHub release. Pull requests produce a
-downloadable Actions artifact.
+with a disposable library. On Apple silicon, the commands above produce
+`Swell.app`, `Swell-macOS-arm64.zip` and `Swell-macOS-arm64.zip.sha256`
+in `out/preview/`. The [CI workflow](.github/workflows/ci.yml) updates
+the GitHub prerelease after a successful push build on `master`.
+Pull requests produce a downloadable Actions artifact.
 
 ## Navigate the Mac app
 
@@ -169,7 +187,7 @@ fits more transfers in the same window. Layout and density are saved locally.
 | Expand or restore details in Transfer Table | ⇧⌘I |
 | Review removal of one transfer | ⌘⌫ |
 | Open Settings | ⌘, |
-| Search the offline CpsTorrent Help guide | ⌘? |
+| Search the offline Swell Help guide | ⌘? |
 
 The toolbar, **Transfer** menu and row context menu share selection actions.
 In a small window, hide the sidebar to inspect a large file list or piece map.
@@ -437,7 +455,7 @@ and require macOS permission. They cover completion, transfer errors,
 unavailable drives and low free space.
 
 When downloading, checking or moving files, or serving connected peers,
-CpsTorrent uses a macOS process activity to keep the network and disk
+Swell uses a macOS process activity to keep the network and disk
 workers responsive with the window hidden. It releases the activity
 when the library goes idle. The Mac and its display can still sleep.
 
@@ -892,7 +910,7 @@ tests/gui/run_swift_tests.sh
 tests/gui/run_remote_tests.sh --web
 scripts/build_macos.sh
 tests/gui/check_bundle.sh
-tests/gui/run_swift_tests.sh --quit-store "$PWD/out/CpsTorrent.app"
+tests/gui/run_swift_tests.sh --quit-store "$PWD/out/Swell.app"
 ```
 
 Run the optional benchmarks separately.
@@ -931,7 +949,7 @@ python3 tests/gui/loopback_priorities.py --cli examples/gui/torrent/cli_debug
 ```
 
 To test the packaged bridge, run
-`bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/CpsTorrent.app"`.
+`bash tests/gui/run_swift_tests.sh --download-store "$PWD/out/Swell.app"`.
 This drives the generated Swift store through 15 private transfers and
 switches between Peers and Pieces while data arrives. It measures verified
 download shares for 18 seconds after warmup under a shared 24 MiB/s limit
@@ -947,10 +965,18 @@ readings and reported the display delay. The running app is unaffected.
 For a live timing check, launch the app with `CPS_TORRENT_TIMING=1`.
 For 15 minutes, the app prints a **Sampling** summary to standard output
 about every 10 seconds. It covers every running transfer, including
-unselected rows. Check `gaps` for intervals over 2.5 seconds and `stale`
-for active rows without a recent sample. A long `maxDeliveryMs` with
-regular samples indicates a late display update. The summaries contain
-counts and timings only.
+unselected rows. The summaries contain counts and timings only.
+
+- `within50Ms` and `within100Ms` count intervals within 50 or 100 ms of
+  one second. Divide by `intervals` for the fraction that met each target.
+  `interim` counts row updates between scheduled chart readings.
+- `maxIntervalMs` is the longest time between real readings for one
+  transfer. For that interval, `longestLatenessMs` measures how late
+  the engine sampled, `longestPreparationMs` measures time from capture
+  to the UI queue and `longestDeliveryMs` measures time in that queue.
+- `gaps` counts intervals over 2.5 seconds. `stale` counts active rows
+  without a recent sample. A delayed display can catch up from queued
+  readings. If the engine missed a reading, the graph leaves the gap.
 
 For a single fast source, the transport check downloads a private test
 file from libtorrent over TCP and again over uTP. Each run checks the
@@ -962,8 +988,8 @@ file size and limit when comparing two builds. The results include GUI
 polling time and the local filesystem cache.
 
 ```sh
-bash tests/gui/run_swift_tests.sh --transport-store "$PWD/out/CpsTorrent.app" --repeat 3
-bash tests/gui/run_swift_tests.sh --transport-store "$PWD/out/CpsTorrent.app" --uncapped --size-mib 256 --repeat 3
+bash tests/gui/run_swift_tests.sh --transport-store "$PWD/out/Swell.app" --repeat 3
+bash tests/gui/run_swift_tests.sh --transport-store "$PWD/out/Swell.app" --uncapped --size-mib 256 --repeat 3
 ```
 
 The optional hole punching fixture needs the Python libtorrent 2.x bindings.
@@ -976,7 +1002,7 @@ python3 tests/gui/loopback_holepunch.py --cli examples/gui/torrent/cli_debug --i
 ```
 
 To check the Peers tab against a built macOS bridge, run
-`bash tests/gui/run_swift_tests.sh --peer-store "$PWD/out/CpsTorrent.app"`.
+`bash tests/gui/run_swift_tests.sh --peer-store "$PWD/out/Swell.app"`.
 Set `PYTHON` to the interpreter with libtorrent installed. The generated
 Swift store runs without opening a window. The fixture checks that a late
 IPv4 introduction updates the same row, an early IPv6 introduction is

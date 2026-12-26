@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-app="$work/CpsTorrent.app"
+app="$work/Swell.app"
 bridge="$app/Contents/Frameworks/libgui_bridge_latest.dylib"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 cp examples/gui/torrent/assets/AppIcon.icns "$app/Contents/Resources/"
@@ -15,11 +15,11 @@ if [[ -n ${CPS_OPENSSL_STATIC_DIR:-} ]]; then
   cp "$CPS_OPENSSL_STATIC_DIR/LICENSE.txt" "$app/Contents/Resources/OpenSSL-LICENSE.txt"
 fi
 bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
-swift="$work/generated/CpsTorrent/App/Generated"
+swift="$work/generated/Swell/App/Generated"
 # The standalone compiler doesn't have Xcode's SwiftUI preview plug-in.
 sed -i '' '/^#Preview {$/,/^}$/d' "$swift/GUI.generated.swift"
 xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
-  -target "$(uname -m)-apple-macosx14.0" -o "$app/Contents/MacOS/CpsTorrent" "$swift"/*.swift
+  -target "$(uname -m)-apple-macosx14.0" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
 nim c -d:release --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
   --passL:-Wl,-install_name,@rpath/libgui_bridge_latest.dylib \
   --nimcache:"$work/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim
@@ -29,10 +29,11 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>CpsTorrent</string>
+  <key>CFBundleDisplayName</key><string>Swell</string>
+  <key>CFBundleExecutable</key><string>Swell</string>
   <key>CFBundleIdentifier</key><string>dev.cps.cpstorrent</string>
   <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-  <key>CFBundleName</key><string>CpsTorrent</string>
+  <key>CFBundleName</key><string>Swell</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundleVersion</key><string>1</string>
@@ -56,12 +57,12 @@ codesign --verify --deep --strict "$app"
 output=${CPS_TORRENT_OUTPUT_DIR:-out}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-destination="$output/CpsTorrent.app"
+destination="$output/Swell.app"
 # A running copy can still have the Swift executable and its Nim bridge
 # mapped. Stage both under the same parent and publish the bundle at once.
-stage=$(mktemp -d "$output/.CpsTorrent.XXXXXXXX")
+stage=$(mktemp -d "$output/.Swell.XXXXXXXX")
 trap 'rm -rf "$stage" "$work"' EXIT
-staged="$stage/CpsTorrent.app"
+staged="$stage/Swell.app"
 ditto "$app" "$staged"
 touch "$staged"
 codesign --verify --deep --strict "$staged"
@@ -71,7 +72,7 @@ if [[ -L "$destination" ]]; then
   exit 1
 elif [[ -e "$destination" ]]; then
   if [[ ! -d "$destination" || $(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist") != dev.cps.cpstorrent ]]; then
-    echo "Expected a CpsTorrent build at $destination" >&2
+    echo "Expected a Swell build at $destination" >&2
     exit 1
   fi
   mode=swap
@@ -81,7 +82,7 @@ import Darwin
 let args = CommandLine.arguments
 let flags = args[3] == "swap" ? RENAME_SWAP : RENAME_EXCL
 if renamex_np(args[1], args[2], UInt32(flags)) != 0 {
-    perror("Could not publish CpsTorrent. Choose a new CPS_TORRENT_OUTPUT_DIR on a local volume")
+    perror("Could not publish Swell. Choose a new CPS_TORRENT_OUTPUT_DIR on a local volume")
     exit(EXIT_FAILURE)
 }
 SWIFT

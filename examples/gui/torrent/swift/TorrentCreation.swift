@@ -237,7 +237,7 @@ enum TorrentCreation {
             }
         }
         encoded.string("created by")
-        encoded.string("CPS Torrent")
+        encoded.string("Swell")
         encoded.string("info")
         let infoStart = encoded.data.count
         encoded.append("d")

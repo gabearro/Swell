@@ -326,7 +326,7 @@ extension TorrentLibraryTests {
         func field(_ string: String) -> String { "\(string.utf8.count):\(string)" }
         let header = [
             "d8:announce\(field(first))13:announce-listll\(field(first))el\(field(second))ee",
-            "10:created by11:CPS Torrent4:infod5:filesl",
+            "10:created by5:Swell4:infod5:filesl",
             "d6:lengthi16380e4:pathl5:a.binee",
             "d6:lengthi0e4:pathl5:emptyee",
             "d6:lengthi23e4:pathl3:猫5:b.bineee",
@@ -355,7 +355,7 @@ extension TorrentLibraryTests {
         try TorrentCreation.create(from: file, at: target, pieceSize: 2 << 20,
                                    trackers: "", isPrivate: false, progress: { _ in })
         let actual = try Data(contentsOf: target)
-        var one = Data(("d10:created by11:CPS Torrent4:infod6:lengthi2097152e" +
+        var one = Data(("d10:created by5:Swell4:infod6:lengthi2097152e" +
                         "4:name6:single12:piece lengthi2097152e6:pieces20:").utf8)
         one.append(contentsOf: Insecure.SHA1.hash(data: payload))
         one.append(contentsOf: "ee".utf8)
@@ -415,8 +415,8 @@ extension TorrentLibraryTests {
             "demo/sub/c": Data(repeating: 121, count: 65_536 - 100),
             "demo/z": Data()
         ], size: 65_536, pieces: 5,
-            v2: "7386641c06a069f61365ab6f9e2119e8341cd218145d25258870a4583dbda22d",
-            hybrid: "f413640f42ee9c28447b26b45625c4a7f69de33d7a8afe114e79fcdb7bb14dd2")
+            v2: "749d64a61853d8a75cf59002ef69c2acf00e66af5f39ed5673de0ca5707a14fc",
+            hybrid: "0547770de03630a2813c36314cf469ab51e335535c5bbdac8587cf0792146462")
 
         // Component sorting differs from sorting full paths. Identical
         // payloads share a layer, and roots are sorted as unsigned bytes.
@@ -426,14 +426,14 @@ extension TorrentLibraryTests {
             "bundle/dir.foo": Data(repeating: 88, count: 33_000),
             "bundle/zero": Data()
         ], size: 16_384, pieces: 8,
-            v2: "a9376ac2b5ad7274a84543a8f46cefed53860a0f67007caa62a61c3f84678ebd",
-            hybrid: "f2b45b25da2807b6db68f6fd82a42589ce60d719b658c3c990b1c78497b917fb")
+            v2: "10c0537febcbfbb2b29d85304c32dad49bcc2b3b359f02c9c7b8edfe4aafb3b6",
+            hybrid: "7a3172dd3d9418cc3f66b5c0ae94b0667bf3a9eeeb9ceaf8939bc48e11168a96")
 
         // A single short file uses only the next power of two in blocks.
         // Its v1 hash in a hybrid never includes a padding file.
         try check("small", payload: ["small": Data(repeating: 90, count: 32_769)],
                   size: 262_144, pieces: 1,
-                  v2: "101bd42f3a65a4c47a519c0fd3f2cae0970df333f544e70ba93caa0cc7965cdf",
-                  hybrid: "67992eef39eaab06658af6f463881c008b021eb9b60fa9ce0f3ac0b798222e64")
+                  v2: "1980328ad498bc09b685da7c02c63f37c4c26577069362f4582d46b4f5cff14e",
+                  hybrid: "e8f128ceea97a0ffe9c4a30abc29f376009af6c93d6f9bda2800fd4b86ddb309")
     }
 }
