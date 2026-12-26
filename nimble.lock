@@ -24,8 +24,8 @@
       }
     },
     "cps_bittorrent": {
-      "version": "1.0.1",
-      "vcsRevision": "8ad4c3698006381f0ee19178bd1cdd789f2a31ac",
+      "version": "#e4662253720d0bc9a2d9159dc261452bea3fa45b",
+      "vcsRevision": "e4662253720d0bc9a2d9159dc261452bea3fa45b",
       "url": "https://github.com/gabearro/cps-bittorrent",
       "downloadMethod": "git",
       "dependencies": [
@@ -33,11 +33,11 @@
         "cps_tls"
       ],
       "checksums": {
-        "sha1": "45837948a5b01b37376f94a131dd0085c8e7a0c0"
+        "sha1": "300bb394bed77272db2184b21a69cd7073090077"
       }
     },
     "cps_native_gui": {
-      "version": "1.0.1",
+      "version": "#d0e9189ad6e2d67f5b32ff285bf909c44f17630d",
       "vcsRevision": "d0e9189ad6e2d67f5b32ff285bf909c44f17630d",
       "url": "https://github.com/gabearro/cps-native-gui",
       "downloadMethod": "git",

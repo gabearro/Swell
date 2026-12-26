@@ -1,6 +1,40 @@
 import Foundation
 
 extension TorrentLibraryTests {
+    @MainActor static func testTransferActivityLease() {
+        let activity = TransferActivityLease()
+        var row = Torrent(id: 1, state: "paused")
+        let paused = row
+        activity.update([])
+        for state in ["paused", "queued", "waiting", "error", "idle", "selected", "seeding"] {
+            row.state = state
+            activity.update([row])
+            precondition(activity.token == nil, state)
+        }
+        row.peerCount = 1
+        activity.update([paused, row])
+        guard let first = activity.token else { preconditionFailure("Seed with a connected peer") }
+        for state in ["seeding", "idle", "selected", "checking", "moving", "downloading"] {
+            row.state = state
+            if state == "checking" { row.peerCount = 0 }
+            activity.update([row, paused])
+            precondition(activity.token === first, state)
+        }
+        activity.update([paused])
+        precondition(activity.token == nil)
+        row.state = "seeding"
+        row.uploadRate = 2048
+        activity.update([row])
+        precondition(activity.token != nil && activity.token !== first)
+        activity.update([])
+        precondition(activity.token == nil)
+        activity.update([row])
+        activity.end()
+        activity.end()
+        precondition(activity.token == nil)
+        print("PASS: one process activity for active transfers, released on idle and quit")
+    }
+
     static func testTransferAlerts() {
         var alerts = TransferAlerts()
         var one = Torrent(id: 1, name: "One", state: "downloading", progress: 0.6,
@@ -63,6 +97,7 @@ extension TorrentLibraryTests {
     }
 
     @MainActor static func testTorrentDrives() {
+        testTransferActivityLease()
         testTransferAlerts()
         testDriveProbes()
         let mount = "/Volumes/Travel SSD"

@@ -9,7 +9,7 @@ extension TorrentLibraryTests {
          "samples":[
            {"time":1,"down":5000,"up":1,"disk":300},
            {"time":61,"down":1000,"up":5},
-           {"time":121,"down":200,"up":30,"verified":150,"disk":160,"read":100,"hash":180,
+           {"time":121,"clockTime":1800000121,"down":200,"up":30,"verified":150,"disk":160,"read":100,"hash":180,
             "queueBytes":1024,"queueDepth":2,"queueLimit":4096,"diskWaitMs":1.25,
             "peers":8,"interested":5,"choked":2,"pending":3,"requests":15,"requestTarget":45,
             "received":8000,"verifiedBytes":6200,"duplicateBytes":40,"samplesSent":10,"sampledBytes":128,
@@ -46,6 +46,7 @@ extension TorrentLibraryTests {
         precondition(trace.samples.last?.interested == 5 && trace.samples.last?.choked == 2)
         let plot = ActivityPlot(trace, metric: .traffic, seconds: 30, dark: false)
         precondition(plot.times == [91, 117, 121] && plot.maximum == 250)
+        precondition(plot.clockTimes == [91, 117, 1800000121])
         precondition(plot.position(0) == 0 && plot.position(2) == 1)
         precondition(plot.position(1) > 0.85 && plot.nearest(to: 0.89) == 1)
         precondition(plot.lines[2].values == [nil, nil, 150])

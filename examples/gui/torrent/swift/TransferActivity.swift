@@ -194,6 +194,7 @@ private typealias ChartState = SwiftUI.State
 struct TransferTrace: Decodable {
     struct Sample: Decodable {
         let time, down, up: Double
+        let clockTime: Double?
         let peers, interested, choked, requests, requestTarget, pending: Double?
         let read, disk, verified, hash, diskWaitMs: Double?
         let queueBytes, queueDepth, queueLimit: Double?
@@ -310,6 +311,7 @@ struct ActivityPlot: Equatable {
     let metric: ActivityMetric
     let lines: [Line]
     let times: [Double]
+    let clockTimes: [Double]
     let seconds: Double
     let maximum: Double
 
@@ -318,6 +320,8 @@ struct ActivityPlot: Equatable {
         self.seconds = Double(max(1, seconds))
         let visible = trace.recent(seconds: seconds)
         times = visible.map(\.time)
+        // Use the monotonic sample times for layout and wall time only for labels.
+        clockTimes = visible.map { $0.clockTime ?? $0.time }
         lines = metric.signals(dark: dark).enumerated().compactMap { ordinal, signal in
             let values = visible.map { sample -> Double? in
                 guard let value = signal.value(sample), value.isFinite && value >= 0 else { return nil }
@@ -438,7 +442,7 @@ private struct ActivityChart: View {
                 HStack {
                     Text("Peak " + plot.metric.format(plot.maximum))
                     Spacer()
-                    Text(shortTime(plot.times[index]))
+                    Text(shortTime(plot.clockTimes[index]))
                 }
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -522,7 +526,7 @@ private struct ActivityChart: View {
             }
             .accessibilityHint("Use the arrow keys to inspect samples. Press Escape for the latest sample.")
             .accessibilityLabel(plot.metric.rawValue)
-            .accessibilityValue(([shortTime(plot.times[index])] + plot.lines.map {
+            .accessibilityValue(([shortTime(plot.clockTimes[index])] + plot.lines.map {
                 $0.name + " " + plot.metric.format($0.values[index])
             } + ["Peak " + plot.metric.format(plot.maximum)]).joined(separator: ", "))
         } else {
@@ -581,7 +585,7 @@ private struct ActivityHistory: View {
                 Spacer()
                 Picker("Event category", selection: $kind) {
                     Text("All events").tag("all")
-                    ForEach(["network", "nat", "tracker", "lsd", "holepunch"], id: \.self) { item in
+                    ForEach(["network", "nat", "tracker", "lsd", "holepunch", "sampling"], id: \.self) { item in
                         Text(name(item)).tag(item)
                     }
                 }

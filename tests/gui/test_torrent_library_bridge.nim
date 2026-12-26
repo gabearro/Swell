@@ -904,6 +904,111 @@ when declared(DownloadReservation):
     doAssert not saved["paused"].getBool and saved["downloadDir"].getStr == "/tmp/before"
     echo "PASS: bounded batch moves, late conflicts, shutdown, queued stops and resume intent"
 
+proc testProgressNotifications() =
+  reset()
+  var fds: array[2, cint]
+  doAssert posix.pipe(fds) == 0
+  let saved = gNotifyPipeWrite
+  gNotifyPipeWrite = fds[1]
+  defer:
+    gNotifyPipeWrite = saved
+    discard posix.close(fds[0])
+    discard posix.close(fds[1])
+  gNextProgressWake = 0
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  doAssert gNotifyPending.load(moAcquire) and not gProgressWakeScheduled
+  gNotifyPending.store(false, moRelease)
+  discard gEventQueue.drainAll()
+  gNextProgressWake = getMonoTime().ticks + 100_000_000
+  for i in 1 .. 50: pushEvent(UiEvent(kind: uiProgress, torrentId: i))
+  doAssert not gNotifyPending.load(moAcquire) and gProgressWakeScheduled
+  pushEvent(UiEvent(kind: uiTorrentPaused, torrentId: 4))
+  doAssert gNotifyPending.load(moAcquire)
+  doAssert gEventQueue.drainAll().len == 51
+  gNotifyPending.store(false, moRelease)
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert not gNotifyPending.load(moAcquire)
+  gNextProgressWake = getMonoTime().ticks + 100_000_000
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 2))
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert gNotifyPending.load(moAcquire)
+  doAssert gEventQueue.drainAll().len == 1
+  echo "PASS: one trailing progress wake, immediate pause, no redundant wake after a drain"
+
+proc testBatchHistory() =
+  reset()
+  discard registerTorrent("demo", "", false, @[], torrentPath = "demo.torrent")
+  gSelectedTorrentId = 0
+  let start = peerSampleTime() - 18
+  let wall = epochTime()
+  proc reading(i: int): UiEvent =
+    UiEvent(kind: uiProgress, torrentId: 0, totalPieces: 256, floatParam6: 256,
+      intParam2: i, floatParam: i.float * 5, floatParam2: i.float * 10,
+      floatParam5: i.float / 256, wantedBytes: 256, wantedRemaining: 256 - i.float,
+      peerSnapshotTime: start + 18, sampledAt: start + i.float,
+      queuedAt: start + i.float, transfer: TransferSample(valid: true, received: i.float,
+        agreement: AgreementSample(pending: i)), metrics: ActivityMetrics(available: true))
+  # A single poll after the window was busy still has every real measurement.
+  var disabled: SamplingWindow
+  doAssert disabled.reportTiming(10).len == 0
+  gTorrents[0].clientActive = true
+  gTorrents[0].openingSource = false
+  gTorrents[0].status = tsDownloading
+  gRuntime.sampling = SamplingWindow(deadline: 10, expires: 20)
+  for i in 0 .. 18: doAssert injectEvent(gRuntime, reading(i))
+  discard processUiEvents()
+  let snapshot = parseJson(activityJSON(addr gTorrents[0]))
+  let points = snapshot["samples"]
+  doAssert points.len == 19 and snapshot["events"].len == 1
+  doAssert "display" in snapshot["events"][0]["message"].getStr
+  for i in 0 .. 18:
+    doAssert abs(points[i]["clockTime"].getFloat - (wall - 18 + i.float)) < 1
+    doAssert abs(points[i]["time"].getFloat - (start + i.float)) < 0.001
+    doAssert points[i]["verifiedBytes"].getFloat == i.float
+    doAssert points[i]["up"].getFloat == i.float * 10
+    doAssert points[i]["down"].getFloat == i.float * 5
+    doAssert points[i]["peers"].getInt == i and points[i]["pending"].getInt == i
+  doAssert gTorrents[0].downloaded == 18 and gTorrents[0].peerCount == 18
+  delivery(reading(17))
+  doAssert gTorrents[0].history.samples.len == 19
+  doAssert gRuntime.sampling.reportTiming(9).len == 0
+  doAssert gRuntime.sampling.maxDelivery >= 18
+  let report = gRuntime.sampling.reportTiming(10)
+  doAssert "active=1 stale=0 readings=19 gaps=0 maxIntervalMs=1000" in report
+  doAssert "demo" notin report and gRuntime.sampling.samples == 0
+  # Absent measurements must remain absent. A late independent timer
+  # reports an executor delay separately from a gap in one transfer.
+  gTorrents[0].history = nil
+  var early = reading(0)
+  early.queuedAt = 0
+  delivery(early)
+  delivery(reading(18))
+  delivery(UiEvent(kind: uiReactorLag, torrentId: -1, floatParam: 17.0))
+  let gap = parseJson(activityJSON(addr gTorrents[0]))
+  doAssert gap["samples"].len == 2 and gap["events"].len == 2
+  doAssert "No transfer samples" in $gap and "Network timer ran" in $gap
+  let last = gRuntime.sampling.reportTiming(start + 40)
+  doAssert "active=1 stale=1 readings=2 gaps=1 maxIntervalMs=18000" in last
+  doAssert "lateTimers=1" in last
+  doAssert gRuntime.sampling.deadline == 0 and gRuntime.sampling.reportTiming(100).len == 0
+  # When readings were captured on time but queued late, blaming the
+  # display or the network timer would point users at the wrong thread.
+  gTorrents[0].history = nil
+  var delayed = reading(12)
+  delayed.queuedAt = peerSampleTime()
+  delivery(delayed)
+  doAssert gTorrents[0].history.events.len == 1
+  doAssert "Preparing a transfer update" in gTorrents[0].history.events[0]["message"].getStr
+  # Resetting a stopped transfer keeps the historical gap without logging
+  # it as a new scheduling delay on resume.
+  gTorrents[0].history = nil
+  delivery(early)
+  clearActivity(gTorrents[0])
+  delivery(reading(18))
+  doAssert gTorrents[0].history.samples.len == 2
+  doAssert gTorrents[0].history.events.len == 0
+  echo "PASS: batched activity keeps per-sample values, wall time and genuine gaps"
+
 proc testActivity() =
   reset()
   discard registerTorrent("demo", "", false, @[], torrentPath = "demo.torrent")
@@ -975,6 +1080,8 @@ sourceValidation()
 when declared(MagnetLink): hybridSource()
 sourceReceipts()
 when declared(DownloadReservation): batchLocations()
+testProgressNotifications()
+testBatchHistory()
 testActivity()
 desktopFeedback()
 gEventLoopRunning = false

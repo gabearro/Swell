@@ -563,7 +563,7 @@ type
     uiRouterCheck, uiNatStatus,  # independent diagnostic and live mapping status
     uiLocationProgress, uiLocationPrepared, uiLocationFinished, uiPreview, uiPlayback, uiAllocation,
     uiVolumeChecked, uiImportsChecked, uiConnection, uiNetworkReady, uiSelectionApplied,
-    uiEffectFinished
+    uiEffectFinished, uiReactorLag
 
   ActivityMetrics = object
     requests, requestTarget, sampled, spacing: int
@@ -576,7 +576,7 @@ type
     available: bool
 
   ActivityPoint = object
-    time, down, up, verified, received, verifiedBytes: float
+    time, clockTime, down, up, verified, received, verifiedBytes: float
     peers, pending: int
     metrics: ActivityMetrics
     encoded: string
@@ -585,7 +585,11 @@ type
     samples: seq[ActivityPoint]
     events: seq[JsonNode]
     cursor: int
-    lastSample, lastStored: float
+    lastSample, lastStored, lastDelayNotice: float
+
+  SamplingWindow = object
+    deadline, expires, maxInterval, maxPreparation, maxDelivery: float
+    samples, gaps, lateTimers: int
 
   AgreementSample = object
     accepted, confirmed, rejected, pending: int
@@ -644,6 +648,7 @@ type
     protocol: ProtocolSnapshot
     wantedProgress, wantedBytes, wantedRemaining: float
     peerSnapshotTime: float
+    sampledAt, queuedAt: float  # Monotonic capture and handoff, independent of the visible tab.
     verifiedSnapshot: string
 
   ProtocolSnapshot = object
@@ -877,6 +882,7 @@ type
     scheduleMinute: int64
     lastSeedService: float
     networkEvents: seq[JsonNode]
+    sampling: SamplingWindow
 
     # Settings state
     showSettings: bool
@@ -1002,6 +1008,10 @@ proc initRuntimeDefaults*(runtime: var BridgeRuntime) =
   runtime.scheduleRules = ""
   runtime.activeProfile = BandwidthProfile()
   runtime.networkEvents = @[]
+  runtime.sampling = SamplingWindow()
+  if getEnv("CPS_TORRENT_TIMING") == "1":
+    let start = getMonoTime().ticks.float / 1e9
+    runtime.sampling = SamplingWindow(deadline: start + 10, expires: start + 900)
   runtime.addPreviewSource = ""
   runtime.addPreviewJSON = ""
   runtime.addPreviewError = ""
@@ -1129,6 +1139,10 @@ var
   # NOT threadvar: with MT runtime, CPS continuations run on the scheduler worker,
   # not the reactor thread, so threadvar would give each thread a separate (nil) copy.
   gClients: Table[int, TorrentClient]
+  # Owned by the same executor as gClients. All swarms share one redraw
+  # deadline. User actions and transitions continue to notify immediately.
+  gNextProgressWake: int64
+  gProgressWakeScheduled: bool
   gPeerBudget: PeerBudget[TorrentClient]
   gWorkerNetwork: PreparedNetwork
   gNetworkTasks: Table[pointer, CpsVoidFuture]
@@ -1913,16 +1927,38 @@ proc enqueueCommand(cmd: sink BridgeCommand, critical = false): bool {.discardab
   notifyEventLoop()
   true
 
+proc notifyProgress() =
+  # Different torrents can report a few milliseconds apart. Keep the
+  # first update immediate and one trailing wakeup for the entire library.
+  const intervalNs = 80_000_000'i64
+  if gProgressWakeScheduled: return
+  let now = getMonoTime().ticks
+  if now >= gNextProgressWake:
+    gNextProgressWake = now + intervalNs
+    notifySwift()
+  else:
+    gProgressWakeScheduled = true
+    let remainingMs = int((gNextProgressWake - now + 999_999) div 1_000_000)
+    getEventLoop().registerTimer(remainingMs, proc() =
+      gProgressWakeScheduled = false
+      # Another immediate event may already have drained this batch.
+      if gEventQueue.count.load(moAcquire) > 0:
+        gNextProgressWake = getMonoTime().ticks + intervalNs
+        notifySwift()
+    )
+
 proc pushEvent(evt: sink UiEvent) =
   ## Push a UI event and mark state dirty.
   # A magnet's initial file layout is sent exactly once with its progress.
-  let transition = evt.kind notin {uiProgress, uiPieceMap, uiPeers, uiPeerConnected, uiPeerDisconnected, uiInfo} or
+  let transition = evt.kind notin {uiProgress, uiPieceMap, uiPeers, uiPeerConnected, uiPeerDisconnected, uiInfo, uiReactorLag} or
                    evt.fileInfo.len > 0
+  let periodic = evt.kind == uiProgress and not transition
   if not gEventQueue.send(evt, critical = transition):
     discard gDroppedEventCount.fetchAdd(1'u64, moRelaxed)
     return
   gDirty.store(true, moRelease)
-  notifySwift()
+  if periodic: notifyProgress()
+  else: notifySwift()
 
 # ============================================================
 # Formatting helpers
@@ -2647,6 +2683,11 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       # visible map. Avoid waking Swift and encoding the library per piece.
       discard
     of cekProgress:
+      # Use the engine timestamp even if the transfer lock or this consumer
+      # is delayed. Peer snapshots keep their own freshness clock.
+      let sampledAt = when compiles(evt.progressSampledAt.ticks):
+          evt.progressSampledAt.ticks.float / 1e9
+        else: peerSampleTime()
       gPeerBudget.refreshPeerLimits()
       # ---- Raw data containers (populated under lock) ----
       # Explicitly reset sequences for older CPS transforms that reuse
@@ -2891,6 +2932,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient): CpsVoidFuture {.c
       update.availability = move snapshot.availability
       update.trackerChanges = captureTrackers(client, trackerHistory)
       if update.fileInfo.len > 0: update.setLayout(client.metainfo.info)
+      update.sampledAt = sampledAt
+      update.queuedAt = peerSampleTime()
       pushEvent(move update)
     of cekPeerConnected, cekPeerDisconnected:
       # The next progress sample includes both the total and TCP/uTP split.
@@ -3887,7 +3930,14 @@ proc maintenanceLoop(queue: TransferCommands): CpsVoidFuture {.cps.} =
   ## Sample disk checks and flush pending session changes once a second.
   var previousError = ""
   while true:
+    let beforeSleep = peerSampleTime()
     await cpsSleep(1000)
+    # Measure just the timer, excluding the previous iteration's disk work.
+    # This runs on the same executor as the transfers, outside their locks.
+    let interval = peerSampleTime() - beforeSleep
+    if interval > ActivityGapSeconds and gClients.len > 0:
+      pushEvent(UiEvent(kind: uiReactorLag, torrentId: -1, floatParam: interval,
+                        queuedAt: peerSampleTime()))
     sampleDiskChecks()
     queue.sampleLocation()
     when declared(newLsdDispatcher): releaseIdleDiscovery()
@@ -4028,6 +4078,8 @@ include ./index_worker
 
 proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
   gClosingNetwork = false
+  gNextProgressWake = 0
+  gProgressWakeScheduled = false
   gCancelRelocations.store(false, moRelease)
   gWorkerPauseAfterDownload = options.pauseAfterDownload
   # Either metadata service can start before the first transfer. Own the
@@ -4685,9 +4737,8 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
     if events.len == 0 and not wasDirty:
       break
 
-    # Coalesce progress events: when multiple uiProgress events exist for
-    # the same torrent, only process the last one.  Earlier snapshots are
-    # stale and processing them is wasted work that blocks the main thread.
+    # Only the last row, file list and peer snapshot need to be rendered.
+    # Keep the original scalar readings when a poll drains several seconds.
     var lastProgressIdx: Table[int, int]  # torrentId -> last index in events
     for i in 0 ..< events.len:
       if events[i].kind == uiProgress:
@@ -4699,7 +4750,10 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
       # even when another progress sample has already arrived.
       if events[i].kind == uiProgress and events[i].fileInfo.len == 0 and events[i].trackerChanges.len == 0 and
          i != lastProgressIdx.getOrDefault(events[i].torrentId, i):
-        continue  # Skip superseded progress event
+        if events[i].metrics.available:
+          let ts = findTorrentById(events[i].torrentId)
+          if ts != nil and not ts.paused: ts[].recordActivity(events[i])
+        continue
       let evt = addr events[i]
       # Throughput, tracker and peer updates don't affect queue admission.
       # Re-sorting a large queue on each of them steals time from scrolling.
@@ -4720,7 +4774,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
         of uiProgress, uiPieceMap, uiPeers, uiCheckProgress, uiPeerConnected, uiPeerDisconnected: 0'u32
         of uiTorrentRemoved, uiDuplicate: dmTorrents or dmStatus
         of uiNatStatus, uiRouterCheck: dmNat
-        of uiAllocation, uiSelectionApplied: 0'u32
+        of uiAllocation, uiSelectionApplied, uiReactorLag: 0'u32
         of uiImportsChecked: dmCheckedImports
         of uiPreview: dmPreview
         of uiPlayback: dmPlayback
@@ -4731,6 +4785,10 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
          gRuntime.noticeTorrentId == evt.torrentId and evt.torrentId >= 0:
         showNotice("")
       case evt.kind
+      of uiReactorLag:
+        if gRuntime.sampling.deadline > 0: inc gRuntime.sampling.lateTimers
+        networkEvent("sampling", "Network timer ran " &
+          formatFloat(evt.floatParam - 1, ffDecimal, 1) & " s late.", "warning")
       of uiNetworkReady:
         if submitNetwork(evt[]): sessionChanged = true
         else: continue
@@ -5836,7 +5894,7 @@ proc activityJSON(ts: ptr TorrentState): string =
       if i > 0: result.add(',')
       if p.encoded.len == 0:
         # A given sample is serialized once, even as the chart scrolls.
-        p.encoded = $(%*{"time": p.time, "down": p.down, "up": p.up, "peers": p.peers,
+        p.encoded = $(%*{"time": p.time, "clockTime": p.clockTime, "down": p.down, "up": p.up, "peers": p.peers,
           "interested": current.interested, "choked": current.choked, "requests": current.requests,
           "requestTarget": current.requestTarget, "pending": p.pending, "read": current.readRate,
           "disk": current.writeRate, "verified": p.verified, "hash": current.hashRate,
@@ -7068,6 +7126,8 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
   let droppedCommands = gDroppedCommandCount.exchange(0'u64, moAcquireRelease)
   # Swift allocates a UUID and prints a line for every non-empty diagnostic.
   var diagnosticsText = if actionTag in [tagPoll, tagReadPreview, tagConnectionCommand]: "" else: actionName(actionTag)
+  if actionTag == tagPoll and gRuntime.sampling.deadline > 0:
+    diagnosticsText = gRuntime.sampling.reportTiming(peerSampleTime())
   if droppedEvents > 0'u64 or droppedCommands > 0'u64:
     diagnosticsText.add " drops(events="
     diagnosticsText.add $droppedEvents

@@ -3,6 +3,41 @@ import Combine
 import SwiftUI
 import UserNotifications
 
+/// A window can be fully occluded while the transfer reactor still has
+/// peer deadlines. Keep a single activity for the library across window
+/// closures, without preventing either display or system sleep.
+@MainActor
+final class TransferActivityLease {
+    private(set) var token: NSObjectProtocol?
+
+    func update(_ transfers: [Torrent]) {
+        let needed = transfers.contains { row in
+            switch row.state {
+            case "checking", "moving", "downloading":
+                return true
+            case "seeding", "selected", "idle":
+                // A partial selection can still upload verified pieces.
+                return row.peerCount > 0 || row.uploadRate > 0
+            default:
+                return false
+            }
+        }
+        if needed && token == nil {
+            token = ProcessInfo.processInfo.beginActivity(
+                options: .userInitiatedAllowingIdleSystemSleep,
+                reason: "Transferring or checking torrent files")
+        } else if !needed {
+            end()
+        }
+    }
+
+    func end() {
+        guard let token else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        self.token = nil
+    }
+}
+
 /// Keep notification transitions independent of transient UI selection, search,
 /// and initial library restoration. Coalesce one disconnect across all rows.
 struct TransferAlerts {
@@ -74,6 +109,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
     private var subscriptions = Set<AnyCancellable>()
     private var item: NSStatusItem?
     private var alerts = TransferAlerts()
+    private let activity = TransferActivityLease()
 
     func start(_ store: GUIStore, openWindow: @escaping () -> Void) {
         showWindow = openWindow
@@ -82,6 +118,14 @@ final class TorrentDesktop: NSObject, ObservableObject {
         subscriptions.removeAll()
         alerts = TransferAlerts()
         updateMenuBar()
+        store.$state
+            .map(\.torrents)
+            .removeDuplicates(by: LibraryIndex.sharesStorage)
+            .sink { [weak self] in self?.activity.update($0) }
+            .store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.activity.end() }
+            .store(in: &subscriptions)
         store.$state
             .map { ($0.statusDownRate, $0.statusUpRate) }
             .removeDuplicates(by: ==)

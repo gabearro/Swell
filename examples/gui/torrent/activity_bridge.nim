@@ -3,6 +3,7 @@
 ## maps and request records are produced only while Pieces is visible.
 const
   ActivityLimit = 120
+  ActivityGapSeconds = 2.5 # Match the chart's break between independent samples.
   EventLimit = 64
   AvailabilityAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -240,9 +241,32 @@ proc transferDiagnosis(ts: TorrentState, metrics: ActivityMetrics): string =
   if metrics.requests > 0: return "Waiting for requested blocks to arrive."
   "Waiting for transfer activity."
 
+proc reportTiming(window: var SamplingWindow, now: float): string =
+  # Opt-in and short lived. Report all running transfers via the existing
+  # diagnostics channel without collecting their names, paths or peers.
+  if window.deadline <= 0 or now < window.deadline: return
+  var active, stale: int
+  for ts in gTorrents:
+    if not ts.clientActive or ts.paused or ts.openingSource or
+        ts.status notin {tsDownloading, tsSeeding, tsSelected, tsIdle}: continue
+    inc active
+    if ts.history == nil or ts.history.lastSample <= 0 or
+        now - ts.history.lastSample > ActivityGapSeconds: inc stale
+  result = "Sampling active=" & $active & " stale=" & $stale &
+    " readings=" & $window.samples & " gaps=" & $window.gaps &
+    " maxIntervalMs=" & $int(round(window.maxInterval * 1000)) &
+    " maxPreparationMs=" & $int(round(window.maxPreparation * 1000)) &
+    " maxDeliveryMs=" & $int(round(window.maxDelivery * 1000)) &
+    " lateTimers=" & $window.lateTimers
+  window = if now >= window.expires: SamplingWindow()
+           else: SamplingWindow(deadline: now + 10, expires: window.expires)
+
 proc recordActivity(ts: var TorrentState, evt: UiEvent) =
   if not evt.metrics.available: return
-  let stamp = if evt.peerSnapshotTime > 0: evt.peerSnapshotTime else: epochTime()
+  let now = getMonoTime().ticks.float / 1e9
+  let stamp = if evt.sampledAt > 0: evt.sampledAt
+              elif evt.peerSnapshotTime > 0: evt.peerSnapshotTime
+              else: now
   if ts.history == nil: ts.history = ActivityHistory()
   let h = ts.history
   let dt = stamp - h.lastSample
@@ -250,12 +274,39 @@ proc recordActivity(ts: var TorrentState, evt: UiEvent) =
     let failed = change.status == "error"
     ts.activityEvent("tracker", change.host & (if failed: " failed to announce" else: " · " & change.status),
                      if failed: "warning" else: "info")
-  if dt >= 0 and dt < 0.8: return
-  let verified = round(ts.totalSize * ts.progress)
+  if h.lastSample > 0 and dt < 0.8: return
+  if gRuntime.sampling.deadline > 0:
+    let window = addr gRuntime.sampling
+    inc window.samples
+    if h.lastSample > 0:
+      window.maxInterval = max(window.maxInterval, dt)
+      if dt > ActivityGapSeconds: inc window.gaps
+    if evt.queuedAt > 0:
+      window.maxPreparation = max(window.maxPreparation, evt.queuedAt - stamp)
+      window.maxDelivery = max(window.maxDelivery, now - evt.queuedAt)
+  # Never draw an invented reading. Explain a gap or delayed delivery once
+  # per episode, independently of the executor's network timer diagnostic.
+  if evt.queuedAt > 0 and (h.lastDelayNotice == 0 or now - h.lastDelayNotice >= 10):
+    let delivery = now - evt.queuedAt
+    let processing = evt.queuedAt - stamp
+    var reason: string
+    if h.lastSample > 0 and dt > ActivityGapSeconds:
+      reason = "No transfer samples for " & formatFloat(dt, ffDecimal, 1) & " s."
+    elif processing > ActivityGapSeconds:
+      reason = "Preparing a transfer update took " & formatFloat(processing, ffDecimal, 1) & " s."
+    elif delivery > ActivityGapSeconds:
+      reason = "A transfer update waited " & formatFloat(delivery, ffDecimal, 1) & " s for display."
+    if reason.len > 0:
+      ts.activityEvent("sampling", reason, "warning")
+      h.lastDelayNotice = now
+  # Coalesced samples do not pass through the row updater. Take every
+  # counter from the event that produced this point, never from a later row.
+  let verified = round(evt.floatParam6 * evt.floatParam5)
   let rate = if h.lastSample > 0 and dt > 0 and dt < 5: max(0.0, (verified - h.lastStored) / dt) else: 0.0
-  let point = ActivityPoint(time: stamp, down: ts.downloadRate, up: ts.uploadRate, verified: rate,
-    received: evt.transfer.received, verifiedBytes: verified, peers: ts.peerCount,
-    pending: ts.agreement.pending, metrics: evt.metrics)
+  let point = ActivityPoint(time: stamp, clockTime: epochTime() - (now - stamp),
+    down: evt.floatParam, up: evt.floatParam2, verified: rate,
+    received: evt.transfer.received, verifiedBytes: verified, peers: evt.intParam2,
+    pending: evt.transfer.agreement.pending, metrics: evt.metrics)
   if h.samples.len < ActivityLimit: h.samples.add(point)
   else: h.samples[h.cursor] = point
   h.cursor = (h.cursor + 1) mod ActivityLimit
