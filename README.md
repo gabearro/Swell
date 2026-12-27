@@ -18,11 +18,16 @@ details show where a transfer is making progress or slowing down.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <img src="docs/screenshots/overview-light.png" alt="Swell showing an Ubuntu download, the transfer sidebar and a two-minute graph of download, upload and verification rates.">
+  <img src="docs/screenshots/overview-light.png" alt="Swell showing an Ubuntu download at 63.7%, a two-minute rate chart and eight transfers in the sidebar.">
 </picture>
 
-*Example library · [Review a torrent](#first-transfer) ·
-[Explore the piece map](#monitor-organize-and-play) · [Inspect peers](#peer-and-tracker-controls)*
+*The screenshots use one example library. Ubuntu is receiving 16.5 MiB/s
+and sending 2.5 MiB/s. The status bar totals all eight transfers.*
+
+[Add a torrent](#first-transfer) · [Commands](#find-a-command) ·
+[Smart collections](#save-a-smart-collection) ·
+[Drives](#prepare-a-drive-or-check-the-library) · [Pieces](#monitor-organize-and-play) ·
+[Seeding](#check-seeding-demand) · [Activity](#activity-history) · [Peers](#peer-and-tracker-controls)
 
 ## Install the Mac app
 
@@ -95,7 +100,7 @@ for moving data and locating an existing copy.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-dark.png">
-  <img src="docs/screenshots/add-light.png" alt="Review Torrent showing the estimated swarm, 11 selected files in Sintel, file priorities and the download folder.">
+  <img src="docs/screenshots/add-light.png" alt="Review Torrent showing a DHT estimate of 832 peers and all 11 Sintel files selected for download to Media SSD.">
 </picture>
 
 The **Swarm** estimate can change as replies arrive. You can choose files
@@ -284,8 +289,24 @@ In a small window, hide the sidebar to inspect a large file list or piece map.
 Use the chart button in a short Pieces pane to see the counts and color key.
 The status bar opens drive and network summaries.
 
-Press **⌘K** to find a transfer, tab or action by name. To save a filter,
-choose **View → Filter and Sort → Smart Collections → New Smart Collection…**.
+**Undo** can restore a removed library entry, a change to file or transfer
+priorities, or a queue move. The **Transfer** menu names the next edit you
+can undo. History lasts for this session and holds up to 32 edits within
+16 MiB. Removing a transfer keeps its downloaded files.
+
+### Find a command
+
+Press **⌘K** and type the name of a transfer, tab, command or setting.
+Use **↑** and **↓** to select a result and press **Return** to open it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/commands-dark.png">
+  <img src="docs/screenshots/commands-light.png" alt="The command palette over the library, with Add Torrent selected and shortcuts to search, Activity and the transfer tabs.">
+</picture>
+
+### Save a smart collection
+
+Choose **View → Filter and Sort → Smart Collections → New Smart Collection…**.
 Match any or all rules for status, traffic, observed copies, folder, ratio
 and time since the last data transfer. Unknown observations have their own
 filters. Editing a collection leaves the transfers in place.
@@ -297,10 +318,13 @@ transfers where peers have reported availability but no other complete copy
 is visible. You can rename, edit or delete all three. Deleting the last
 collection leaves the list empty.
 
-**Undo** can restore a removed library entry, a change to file or transfer
-priorities, or a queue move. The **Transfer** menu names the next edit you
-can undo. History lasts for this session and holds up to 32 edits within
-16 MiB. Removing a transfer keeps its downloaded files.
+The example below finds three torrents on Media SSD that are actively
+seeding and have fewer than four other complete copies among connected peers.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/collection-dark.png">
+  <img src="docs/screenshots/collection-light.png" alt="The Seeds to keep smart collection matches three transfers by seeding status, upload activity, available copies and folder.">
+</picture>
 
 ## Manage transfers
 
@@ -338,6 +362,15 @@ within this app session. A single-file download is stored at
 **Show in Finder** reveals the payload.
 
 ### Prepare a drive or check the library
+
+Click the drive in the status bar to see how much space your transfers
+still need. In this example, the eight transfers need another **10.82 GiB**,
+leaving **629.18 GiB** of the **640.00 GiB** currently free on Media SSD.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/drives-dark.png">
+  <img src="docs/screenshots/drives-light.png" alt="Download Drives showing Media SSD, estimated free space after downloads, safe ejection and library integrity checks.">
+</picture>
 
 Open the drive summary and choose **Prepare Drive for Ejection…** before
 unplugging a drive. Swell pauses transfers on that drive, drains pending
@@ -535,13 +568,8 @@ queued, then useful replies earn the next group.
   check for late network timers, missing samples or delayed updates.
   When Swell can identify a useful next step, the diagnosis offers an
   action such as changing the queue priority or checking the destination.
-- The seeding details in **Overview** show upload demand, current grants,
-  active and waiting receivers, and possible disk, network or rate limits.
-  The contribution estimate awards up to 60 points for serving demand and
-  40 for sending scarce pieces over the past ten seconds. It uses reports
-  from connected peers. **Today**, **This week** (from Monday) and lifetime
-  uploads are per transfer. The daily and weekly counters start collecting
-  when you upgrade.
+- Expand [**Seeding**](#check-seeding-demand) in **Overview** to see who is
+  receiving data, who is waiting and what may be limiting uploads.
 - **Pieces** switches between state, availability and outstanding requests.
   **Availability** counts copies reported by currently connected peers.
   Gray means no peer reports a copy, including when you have the piece
@@ -579,6 +607,28 @@ queued, then useful replies earn the next group.
   has no file list or selection size yet, the estimate identifies how
   many sizes are missing and shows an upper bound on the free space.
 
+### Check seeding demand
+
+In **Overview → Seeding**, compare demand with the number of upload slots
+in use. In this example, Debian is sending **2.0 MiB/s** to two peers,
+using **80%** of its **2.5 MiB/s** limit. A third peer is waiting because
+both slots are in use.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/seeding-dark.png">
+  <img src="docs/screenshots/seeding-light.png" alt="Debian seeding details with two active receivers, one waiting peer, one other complete copy and last-seed protection on.">
+</picture>
+
+The contribution estimate uses the last ten seconds of activity. Serving
+interested peers earns up to 60 points and sending scarce pieces earns up
+to 40 more. Here, serving two of three interested peers earns 40 points.
+One of the two received a scarce block, bringing the estimate to **60/100**.
+
+**Today**, **This week** (from Monday) and lifetime uploads are per transfer.
+The daily and weekly counters start collecting when you upgrade.
+
+### Activity history
+
 For a longer view, open **View → Activity…** and enable **Record on this
 Mac**. Swell samples every ten seconds and keeps up to 24 hours of local
 history, capped at 8,640 samples and 262,144 active transfer observations.
@@ -586,6 +636,11 @@ Review rates and ratios, discovery by source, transport performance,
 hole punches, disk activity, cache use, CPU, memory, reactor latency and
 utilization against configured speed limits. Recording is off by default.
 You can stop it or clear the saved history from the same window.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/activity-dark.png">
+  <img src="docs/screenshots/activity-light.png" alt="Activity showing 15 minutes across all transfers. The latest rates match the status bar at 27.0 MiB/s down and 8.0 MiB/s up.">
+</picture>
 
 ## Limits, sources and background operation
 
