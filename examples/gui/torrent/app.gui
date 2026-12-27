@@ -19,9 +19,9 @@ app Swell {
     scene.hideOnQuit = true
     // Read-only panes observe the state fields they render. Binding editors
     // and services keep the complete published state.
-    scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,SelectedOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
+    scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,SelectedOverview,SettingsSheet,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
-    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,addSwarmJSON,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,trackerExchangeReport,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6,activitySample,driveReport,bandwidthState,automaticQueue,undoTitle,duplicateInfo,undoRevision,seedingReport"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,addSwarmJSON,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,trackerExchangeReport,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6,activitySample,driveReport,bandwidthState,automaticQueue,undoTitle,duplicateInfo,undoRevision,seedingReport,settingsOptions"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
 
     color.accent = "#0A84FF"
@@ -333,6 +333,8 @@ app Swell {
     duplicateInfo: String = ""
     undoRevision: Int = 0
     seedingReport: String = ""
+    settingsOptions: String = ""
+    settingsEdits: String = ""
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -562,6 +564,9 @@ app Swell {
   escape swiftFile "swift/TorrentSchedule.swift"
   escape swiftFile "swift/ConnectionSettings.swift"
   escape swiftFile "swift/ProtocolSettings.swift"
+  escape swiftFile "swift/SettingsNavigation.swift"
+  escape swiftFile "swift/SettingsDraft.swift"
+  escape swiftFile "swift/LibrarySettings.swift"
   escape swiftFile "swift/TorrentPlayback.swift"
   escape swiftFile "swift/TorrentSources.swift"
   escape swiftFile "swift/TorrentSearch.swift"

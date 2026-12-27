@@ -112,9 +112,13 @@ proc handleProfileCommand(operation, raw: string, ids: HashSet[int], clock: Date
     if choices.currentKey == "automatic" and gRuntime.bandwidthChoices.currentKey != "automatic":
       scheduleTick(clock)
     if not applyGlobalLimits(choices): return
-    if gRuntime.folderDraft != nil and not value{"saveOnly"}.getBool:
-      # Preserve a newer explicit choice across a delayed folder check.
-      gRuntime.folderDraft["profileEdited"] = %true
+    if gRuntime.folderDraft != nil:
+      # A profile editor may change only the saved custom rates. Keep the
+      # draft's choice of profile in that case, but use the newer rates.
+      if not value{"saveOnly"}.getBool:
+        gRuntime.folderDraft["profileEdited"] = %true
+      elif value{"key"}.getStr == "custom" and gRuntime.folderDraft{"settingsEdits", "custom"} != nil:
+        gRuntime.folderDraft["settingsEdits"].delete("custom")
     showNotice(if value{"saveOnly"}.getBool: "Custom profile saved"
                elif choices.selected == "automatic": "Following Settings and Schedule"
                else: choices.namedProfile(choices.selected).name & " bandwidth profile")

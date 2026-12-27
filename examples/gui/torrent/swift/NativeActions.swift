@@ -192,6 +192,8 @@ final class SwellNativeActions: NSObject, ObservableObject, UNUserNotificationCe
     func connect(_ store: GUIStore, controls: TorrentLibraryControls, location: TorrentLocationFlow,
                  opens: TorrentOpenQueue) {
         guard SwellStoreLifetime.active(store) else { return }
+        // Settings can outlive a hidden or replaced library window.
+        if self.store !== store || self.controls !== controls { objectWillChange.send() }
         if self.store !== store {
             if self.store != nil { self.opens?.close() }
             closing = false
@@ -213,6 +215,26 @@ final class SwellNativeActions: NSObject, ObservableObject, UNUserNotificationCe
 
     private func live(_ candidate: GUIStore) -> Bool {
         !closing && store === candidate && SwellStoreLifetime.active(candidate)
+    }
+
+    func libraryControls(for owner: GUIStore) -> TorrentLibraryControls? {
+        live(owner) ? controls : nil
+    }
+
+    /// Settings uses the library's existing presentation paths. Reopen a
+    /// hidden main window and revalidate the owner before presenting a sheet.
+    func continueFromSettings(_ destination: SettingsDestination, store owner: GUIStore) {
+        guard live(owner) else { return }
+        run { [weak self] store in
+            guard let self, store === owner else { return }
+            try requireFreeWindow(store)
+            switch destination {
+            case .drives: NotificationCenter.default.post(name: .torrentManageDrives, object: store)
+            case .backup: LibraryBackup.export(store: store)
+            case .restore: LibraryBackup.restore(store: store)
+            case .search: controls?.showSearch = true
+            }
+        }
     }
 
     // A cold launch, a closed window or a running restoration can precede

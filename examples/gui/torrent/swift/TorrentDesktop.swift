@@ -695,11 +695,11 @@ struct TorrentDesktopSettings: View {
         Section {
             // Swift 6.3.3 crashes in IRGen when converting the main-actor
             // methods directly to Binding<Bool> setters. Keep them inline.
-            Toggle("Keep transfers running when the window closes",
+            Toggle("Show Swell in the menu bar",
                    isOn: Binding(get: { desktop.menuEnabled },
                                  set: { desktop.setMenuEnabled($0) }))
-                .accessibilityHint("Shows Swell in the menu bar.")
-            Toggle("Show notifications for completed downloads, failures and drive issues",
+                .accessibilityHint("Keeps transfers running when you close the window.")
+            Toggle("Show transfer, drive and saved search notifications",
                    isOn: Binding(get: { desktop.notificationsEnabled },
                                  set: { desktop.setNotificationsEnabled($0) }))
                 .disabled(desktop.requesting)
@@ -713,7 +713,7 @@ struct TorrentDesktopSettings: View {
         } header: {
             Text("Background and notifications")
         } footer: {
-            Text("Use the menu bar to check rates, change limits and pause individual transfers. Changes apply immediately.")
+            Text("With the menu bar on, transfers continue when you close the window. Click the Swell icon to check rates, change limits or pause transfers.")
         }
         .toggleStyle(.switch)
     }

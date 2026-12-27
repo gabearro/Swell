@@ -733,6 +733,132 @@ proc networkDuringGoalStop() =
   doAssert replies.len == 1 and replies[0].kind == uiTorrentPaused and replies[0].boolParam
   echo "PASS: network replacement preserves approved goals, cancels pending starts and acknowledges each stop once"
 
+proc preferencesTransaction() =
+  resetProfiles()
+  let home = gDownloadDir
+  let draft = %*{"automaticQueue": false, "profile": "custom",
+    "custom": {"download": 2048, "upload": 768}, "indexEnabled": true, "indexChecks": 4,
+    "seedingDefaults": {"protectLastSeed": false, "seedHealthyCopies": 2,
+                        "seedRatio": 1.25, "seedMinutes": 60}}
+  let loaded = parseJson(issue(tagShowSettings).stringValue(fldSettingsOptions))
+  doAssert loaded["seedingDefaults"]["protectLastSeed"].getBool
+  doAssert not loaded["indexEnabled"].getBool and loaded["indexChecks"].getInt == 0
+  let initial = currentPreferences()
+  # Neither an unrelated action nor a Cancel may commit a draft.
+  issue(tagHideSettings, [input(fldSettingsEdits, $draft)])
+  doAssert not gShowSettings and currentPreferences() == initial
+  issue(tagShowSettings)
+  let oldHash = repeat('a', 40)
+  let newHash = repeat('b', 40)
+  doAssert addSource("magnet:?xt=urn:btih:" & oldHash, true, home, true)
+  let oldPolicy = gTorrents[0].policy
+  discard gCommandQueue.drainAll()
+  for field in [input(fldSettingsEdits, true), input(fldSettingsEdits, repeat('x', 2049)),
+                input(fldSettingsEdits, "{"), input(fldSettingsEdits, """{"unknown":1}"""),
+                input(fldSettingsEdits, """{"indexEnabled":1}"""),
+                input(fldSettingsEdits, """{"automaticQueue":0}"""),
+                input(fldSettingsEdits, """{"profile":"missing"}"""),
+                input(fldSettingsEdits, """{"custom":{}}"""),
+                input(fldSettingsEdits, """{"custom":{"download":1,"upload":-1}}"""),
+                input(fldSettingsEdits, """{"indexChecks":3}""")]:
+    issue(tagSaveSettings, [field])
+    doAssert gShowSettings and gRuntime.settingsError.len > 0 and currentPreferences() == initial
+  for key in ["seedHealthyCopies", "seedMinutes", "seedRatio", "protectLastSeed"]:
+    let bad = draft.copy()
+    bad["seedingDefaults"][key] = %(-1)
+    issue(tagSaveSettings, [input(fldSettingsEdits, $bad)])
+    doAssert gShowSettings and currentPreferences() == initial
+  issue(tagSaveSettings, [input(fldDhtEnabled, false), input(fldSettingsEdits, $draft)])
+  doAssert gShowSettings and gDhtEnabled and currentPreferences() == initial
+  gRuntime.networkProfile.proxyKind = 1
+  issue(tagSaveSettings, [input(fldSettingsEdits, $draft)])
+  doAssert gShowSettings and currentPreferences() == initial
+  gRuntime.networkProfile.proxyKind = 0
+  doAssert gCommandQueue.drainAll().len == 0
+  gCommandQueue.count.store(MailboxMaxCapacity)
+  issue(tagSaveSettings, [input(fldSettingsEdits, $draft)])
+  gCommandQueue.count.store(0)
+  doAssert gShowSettings and currentPreferences() == initial
+  let reply = issue(tagSaveSettings, [input(fldSettingsEdits, $draft)])
+  doAssert not gShowSettings and gRuntime.settingsError.len == 0, gRuntime.settingsError
+  let updated = parseJson(reply.stringValue(fldSettingsOptions))
+  doAssert updated["seedingDefaults"] == draft["seedingDefaults"]
+  doAssert updated["indexEnabled"].getBool and updated["indexChecks"].getInt == 4
+  let commands = gCommandQueue.drainAll()
+  doAssert commands.len == 1 and commands[0].kind == cmdSaveSettings
+  doAssert commands[0].catalogEnabled and commands[0].catalogChecks == 4
+  doAssert commands[0].config.uploadBandwidth == 768 * 1024
+  doAssert gTorrents[0].policy == oldPolicy and not gRuntime.automaticQueue
+  doAssert addSource("magnet:?xt=urn:btih:" & newHash, true, home, true, tags = "New")
+  let newPolicy = gTorrents[1].policy
+  doAssert not newPolicy.protectLastSeed and newPolicy.seedHealthyCopies == 2
+  doAssert newPolicy.seedMinutes == 60 and newPolicy.seedRatio == 1.25 and newPolicy.tags == "New"
+  let saved = parseJson(buildSessionJson())
+  let expected = currentPreferences()
+  resetProfiles()
+  doAssert restoreSessionFromJson(saved) == 0 and gTorrents.len == 2
+  doAssert currentPreferences() == expected
+  doAssert gTorrents[0].policy == oldPolicy and gTorrents[1].policy == newPolicy
+  let migrated = saved["settings"].copy()
+  migrated["seedingDefaults"] = %*{"protectLastSeed": false}
+  restoreSettings(migrated)
+  doAssert gRuntime.seedingDefaults.protectLastSeed and gRuntime.seedingDefaults.seedMinutes == 0
+  echo "PASS: atomic Settings updates, consent, invalid fields, full queue, new-only seeding goals and restart"
+
+proc folderPreferences() =
+  resetProfiles()
+  let home = gDownloadDir
+  let original = currentPreferences()
+  let edits = """{"automaticQueue":false,"profile":"balanced","indexEnabled":true,"indexChecks":1}"""
+  proc begin(): int =
+    issue(tagShowSettings)
+    issue(tagSaveSettings, [input(fldSettingsEdits, edits), input(fldIncompleteDir, home / "pending")])
+    doAssert gRuntime.folderDraft != nil and currentPreferences() == original
+    let requests = gCommandQueue.drainAll()
+    doAssert requests.len == 1 and requests[0].kind == cmdReadVolume
+    requests[0].metadataGeneration
+  let stale = begin()
+  issue(tagHideSettings)
+  let rejected = begin()
+  let folder = FolderCheck(working: home / "pending", completed: home)
+  finishFolderSettings(UiEvent(metadataGeneration: stale, folders: folder))
+  doAssert gRuntime.folderDraft != nil and currentPreferences() == original
+  finishFolderSettings(UiEvent(metadataGeneration: rejected, text: "Drive unavailable"))
+  doAssert gShowSettings and gRuntime.folderDraft == nil and currentPreferences() == original
+  let accepted = begin()
+  finishFolderSettings(UiEvent(metadataGeneration: accepted, folders: folder))
+  doAssert not gShowSettings and gRuntime.folderDraft == nil
+  doAssert not gRuntime.automaticQueue and gRuntime.indexEnabled and gRuntime.indexChecksPerMinute == 1
+  doAssert gRuntime.bandwidthChoices.selected == "balanced"
+  echo "PASS: a cancelled, stale or failed folder check cannot partially apply Settings"
+
+proc newerPreferences() =
+  resetProfiles()
+  let home = gDownloadDir
+  let folder = FolderCheck(working: home / "pending", completed: home)
+  let edits = """{"automaticQueue":false,"profile":"custom","custom":{"download":500,"upload":50},"indexEnabled":true,"indexChecks":1}"""
+  issue(tagShowSettings)
+  issue(tagSaveSettings, [input(fldSettingsEdits, edits), input(fldIncompleteDir, folder.working)])
+  doAssert gRuntime.folderDraft != nil
+  let generation = gCommandQueue.drainAll()[0].metadataGeneration
+  library("", "automaticQueue", "on")
+  library("", "profile", """{"key":"custom","download":750,"upload":75,"saveOnly":true}""")
+  let pause = issue(tagConnectionCommand, [input(fldConnectionRequest,
+    """{"token":"p","operation":"index-pause"}""")])
+  doAssert not parseJson(pause.stringValue(fldSettingsOptions))["indexEnabled"].getBool
+  doAssert pause.stringValue(fldDownloadDir).len == 0
+  let budget = issue(tagConnectionCommand, [input(fldConnectionRequest,
+    """{"token":"r","operation":"index-budget","data":{"checksPerMinute":4}}""")])
+  doAssert parseJson(budget.stringValue(fldSettingsOptions))["indexChecks"].getInt == 4
+  doAssert budget.stringValue(fldIncompleteDir).len == 0 and gShowSettings
+  finishFolderSettings(UiEvent(metadataGeneration: generation, folders: folder))
+  doAssert not gShowSettings and gRuntime.automaticQueue
+  doAssert not gRuntime.indexEnabled and gRuntime.indexChecksPerMinute == 4
+  doAssert gRuntime.bandwidthChoices.selected == "custom"
+  doAssert configSnapshot().uploadBandwidth == 75 * 1024
+  doAssert gRuntime.incompleteDir == folder.working
+  echo "PASS: newer profile rates, queue and index commands survive delayed folder checks without replacing text fields"
+
 proc rejectedSchedule() =
   resetProfiles()
   gRuntime.scheduleRules = """[{"name":"Local","days":127,"start":655,"end":656,"download":37,"upload":5}]"""
@@ -769,5 +895,8 @@ automaticAdmission()
 preparingDrive()
 networkRestart()
 networkDuringGoalStop()
+preferencesTransaction()
+folderPreferences()
+newerPreferences()
 rejectedSchedule()
 gEventLoopRunning = false

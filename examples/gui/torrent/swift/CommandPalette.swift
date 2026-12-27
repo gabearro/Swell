@@ -253,7 +253,7 @@ struct CommandPaletteCatalog: Identifiable {
             }
         }
         for pane in SettingsPane.allCases {
-            add(pane.title, "Settings", pane.symbol, keywords: pane.help) { live in
+            add(pane.title, "Settings", pane.symbol, keywords: pane.keywords) { live in
                 TorrentSettingsWindow.open(live.store, pane: pane)
                 return true
             }

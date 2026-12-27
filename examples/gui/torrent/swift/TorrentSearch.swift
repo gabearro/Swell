@@ -479,8 +479,8 @@ private struct TorrentSearchPanel: View {
     @StateObject private var library = DiscoveryLibraryChanges(includeDetails: true)
     @FocusState private var resultsFocused: Bool
     @SearchState private var query = ""
-    @SearchState private var includeFiles = false
-    @SearchState private var grouped = true
+    @SearchState private var includeFiles = SearchDefaults().includeFiles
+    @SearchState private var grouped = SearchDefaults().grouped
     @SearchState private var obscured = false
     @SearchState private var scope = Scope.dht
     @SearchState private var folder: URL?

@@ -138,7 +138,7 @@ struct SwellProfileDraft {
                     children: entries)
     }
 
-    static func menu(store: GUIStore) -> LibraryCommands.Item {
+    static func menu(store: GUIStore, temporaryOnly: Bool = false) -> LibraryCommands.Item {
         let snapshot = store.state.effectiveBandwidth
         var entries: [Item] = []
         if snapshot.limitUntil > 0 {
@@ -157,14 +157,16 @@ struct SwellProfileDraft {
                 apply(key, store: store)
             }
         }
-        entries.append(choice("Use Settings and Schedule", key: "automatic"))
-        for option in snapshot.choices { entries.append(choice(option.label, key: option.key)) }
-        if snapshot.choice("custom") != nil {
-            entries.append(Item(title: "Edit Custom Profile…") {
-                SwellCustomProfilePanel.open(store: store)
-            })
+        if !temporaryOnly {
+            entries.append(choice("Use Settings and Schedule", key: "automatic"))
+            for option in snapshot.choices { entries.append(choice(option.label, key: option.key)) }
+            if snapshot.choice("custom") != nil {
+                entries.append(Item(title: "Edit Custom Profile…") {
+                    SwellCustomProfilePanel.open(store: store)
+                })
+            }
+            entries.append(.divider)
         }
-        entries.append(.divider)
         entries.append(limits(snapshot, store: store, targets: nil))
         entries.append(Item(title: "Pause All Temporarily", symbol: "pause.circle",
                             children: durations(store: store, targets: nil)))
@@ -175,7 +177,8 @@ struct SwellProfileDraft {
                 send(["action": "endPause"], store: store, operation: "temporaryAll")
             })
         }
-        return Item(title: "Bandwidth", symbol: "speedometer", children: entries)
+        return Item(title: temporaryOnly ? "Temporary Controls" : "Bandwidth",
+                    symbol: temporaryOnly ? "timer" : "speedometer", children: entries)
     }
 
     static func selection(_ rows: [Torrent], store: GUIStore) -> LibraryCommands.Item {

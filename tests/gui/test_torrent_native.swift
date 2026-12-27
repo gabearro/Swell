@@ -663,6 +663,20 @@ extension TorrentLibraryTests {
         }
         settle { blocked }
         current.state.showSettings = false
+        precondition(actions.libraryControls(for: current) === controls && actions.libraryControls(for: old) == nil)
+        actions.continueFromSettings(.search, store: old)
+        precondition(!controls.showSearch)
+        actions.continueFromSettings(.search, store: current)
+        settle { controls.showSearch }
+        controls.showSearch = false
+        var driveRequests = 0
+        let listener = NotificationCenter.default.publisher(for: .torrentManageDrives).sink { event in
+            if event.object as? GUIStore === current { driveRequests += 1 }
+        }
+        actions.continueFromSettings(.drives, store: current)
+        settle { driveRequests == 1 }
+        listener.cancel()
+        print("PASS: Search and Manage Drives open from Settings only in the owning library")
         var canceled = false
         let shortcut = Task {
             do {

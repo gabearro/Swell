@@ -126,6 +126,8 @@ proc submitNetwork(evt: UiEvent): bool =
     gRuntime.connectionRequests.del(task.token)
     connectionReply(task.token, gStatusText)
     return
+  if gShowSettings and gRuntime.networkProfile.proxyKind != task.preferences.proxyKind:
+    markDirty(dmSettingsOptions)
   gRuntime.networkProfile = task.preferences
   showNotice("Applying connection settings…")
   true
@@ -313,6 +315,13 @@ proc handleConnectionCommand(raw: string) =
       raise newException(ValueError, gStatusText)
     gRuntime.connectionRequests[token] = task
     if op == "apply-profile": gRuntime.pendingNetwork = token
+    if op in ["index-start", "index-pause", "index-clear", "index-budget"]:
+      if gShowSettings: markDirty(dmSettingsOptions)
+      # The more recent action in Search wins over a pending folder check.
+      let edits = gRuntime.folderDraft{"settingsEdits"}
+      if edits != nil:
+        if op != "index-budget" and edits.hasKey("indexEnabled"): edits.delete("indexEnabled")
+        if op in ["index-budget", "index-clear"] and edits.hasKey("indexChecks"): edits.delete("indexChecks")
     if op == "index-budget":
       gRuntime.indexChecksPerMinute = task.checksPerMinute
       saveSession()

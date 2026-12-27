@@ -87,26 +87,14 @@ struct ScheduleDraft: Identifiable {
     }
 }
 
-struct TransferScheduleSettings: View {
+struct DownloadQueueSettings: View {
     @ObservedObject var store: GUIStore
-    @ScheduleState private var editing = false
-    @ScheduleState private var explainingQueue = false
-
-    private var summary: String {
-        let limits = store.state.effectiveBandwidth
-        if limits.limitUntil > 0 { return "\(limits.currentName) until \(SwellProfiles.time(limits.limitUntil))" }
-        if limits.current != "automatic" { return "\(limits.currentName) profile" }
-        return store.state.activeSchedule.isEmpty ? "No schedule active" : "Active schedule · \(store.state.activeSchedule)"
-    }
-
-    private var queueDetails: String {
-        "After 90 seconds without data and with no available source, a download can give up its slot. Up to two stalled downloads keep looking for peers and can return when a source becomes available."
-    }
+    @Binding var automatic: Bool
 
     var body: some View {
-        let valid = (0...100_000).contains(Int(store.state.maxConcurrent) ?? -1)
-        let active = summary
-        Group {
+        let count = Int(store.state.maxConcurrent)
+        let valid = (0...100_000).contains(count ?? -1)
+        Section {
             HStack(spacing: 8) {
                 Text("Concurrent downloads")
                 Spacer(minLength: 0)
@@ -117,41 +105,35 @@ struct TransferScheduleSettings: View {
                     .monospacedDigit().multilineTextAlignment(.trailing).frame(width: 84)
                     .help("Use 0 for unlimited downloads or a whole number up to 100,000.")
             }
-            HStack(spacing: 6) {
-                let title = "Let stalled downloads yield their slots"
-                Text(title).accessibilityHidden(true)
-                Button { explainingQueue.toggle() } label: { Image(systemName: "info.circle") }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("How automatic queuing works")
-                    .help(queueDetails)
-                    .popover(isPresented: $explainingQueue) {
-                        Text(queueDetails).frame(width: 268, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true).padding(14)
-                    }
-                Spacer(minLength: 0)
-                Toggle(title, isOn: Binding(
-                    get: { store.state.automaticQueue },
-                    set: { enabled in
-                        guard SwellStoreLifetime.active(store) else { return }
-                        store.send(.library([], "automaticQueue", enabled ? "on" : "off"))
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .help(queueDetails)
+            Toggle("Let stalled downloads yield their slots", isOn: $automatic)
+                .toggleStyle(.switch).disabled(!valid || count == 0)
+        } header: {
+            Text("Download queue")
+        } footer: {
+            if count == 0 {
+                Text("Set a download limit to use automatic queuing. Seeding never uses a download slot.")
+            } else {
+                Text("When another download is waiting, a stalled transfer can give up its slot after 90 seconds without data or a ready source. It can return when a source becomes available.")
             }
-            HStack(spacing: 8) {
-                SwellProfiles.menu(store: store)
-                    .fixedSize().help("Profiles apply now. Saving new speed limits or a schedule returns to those settings.")
-                Text(active).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                    .help(active).accessibilityLabel(active)
-                Spacer(minLength: 0)
-                Button { editing = true } label: {
-                    Label("Schedule…", systemImage: "calendar.badge.clock")
-                }
+        }
+    }
+}
+
+struct TransferScheduleSettings: View {
+    @ObservedObject var store: GUIStore
+    @ScheduleState private var editing = false
+
+    var body: some View {
+        let name = store.state.activeSchedule
+        HStack(spacing: 10) {
+            Text("Schedule")
+            Spacer(minLength: 0)
+            Text(name.isEmpty ? "No schedule active" : name)
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                .help(name.isEmpty ? "No schedule active" : name)
+            Button("Edit Schedule…") { editing = true }
                 .fixedSize().help("Set bandwidth limits by day and time")
                 .sheet(isPresented: $editing) { ScheduleEditor(store: store) }
-            }
         }
     }
 }

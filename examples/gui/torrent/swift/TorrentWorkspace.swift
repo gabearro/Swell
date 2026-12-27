@@ -761,11 +761,14 @@ private struct TransferToolbar: ToolbarContent {
         }
         ToolbarItem(placement: .primaryAction) {
             Menu {
-                ForEach(SettingsPane.allCases, id: \.self) { pane in
-                    Button { TorrentSettingsWindow.open(context.store, pane: pane) } label: {
-                        Label(pane.title + "…", systemImage: pane.symbol)
+                ForEach(SettingsPane.Section.allCases, id: \.self) { section in
+                    if section != .app { Divider() }
+                    ForEach(SettingsPane.allCases.filter { $0.section == section }, id: \.self) { pane in
+                        Button { TorrentSettingsWindow.open(context.store, pane: pane) } label: {
+                            Label(pane.title + "…", systemImage: pane.symbol)
+                        }
+                        .help(pane.help)
                     }
-                    .help(pane.help)
                 }
             } label: {
                 Label("Settings…", systemImage: "gearshape")

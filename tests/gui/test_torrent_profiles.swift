@@ -1,7 +1,111 @@
+import Combine
 import Foundation
 import SwiftUI
 
 extension TorrentLibraryTests {
+    @MainActor static func testSettingsDraft(_ bandwidth: String) {
+        let panes = SettingsPane.allCases
+        precondition(Set(panes.map(\.rawValue)).count == panes.count)
+        precondition(panes.allSatisfy { NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) != nil })
+        precondition((0...5).map { SettingsPane(rawValue: $0)! } ==
+                     [.general, .network, .nat, .bitTorrent, .downloads, .bandwidth])
+        precondition(SettingsPane.matches(" ") == panes && SettingsPane.matches("zzznosuchpane").isEmpty)
+        precondition(SettingsPane.matches("auto-nat") == [.nat])
+        precondition(SettingsPane.matches("BEP 28") == [.bitTorrent])
+        precondition(ProtocolSettings.Group.match("BEP 28") == .trackers)
+        precondition(ProtocolSettings.Group.match("BEP 5") == .discovery)
+        precondition(ProtocolSettings.Group.match("optimistic verification") == .requests)
+        precondition(ProtocolSettings.Group.match("super-seeding") == .sharing)
+        for (text, pane) in [("backup", SettingsPane.library), ("smart collections", .library),
+                             ("activity", .general), ("DHT index", .search), ("queue", .downloads),
+                             ("eject", .downloads), ("CUSTOM profile", .bandwidth), ("LAST seed", .seeding),
+                             ("UPnP", .nat), ("proxy", .network), ("WebRTC", .bitTorrent)] {
+            precondition(SettingsPane.matches(text).contains(pane), text)
+        }
+        let suite = "SwellTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var state = GUIState()
+        state.bandwidthState = bandwidth
+        state.dhtEnabled = true
+        state.settingsOptions = String(decoding: try! JSONEncoder().encode(SettingsOptions()), as: UTF8.self)
+        let draft = SettingsDraft(state, search: SearchDefaults(defaults))
+        precondition(!draft.changed(state) && draft.problem(state) == nil)
+        draft.search.includeFiles = true
+        draft.search.grouped = false
+        precondition(draft.changed(state) && !draft.bridgeChanged(state))
+        precondition(!SearchDefaults(defaults).includeFiles && SearchDefaults(defaults).grouped)
+        precondition((try! draft.changes(state).encoded()).isEmpty)
+        draft.commitSearch(to: defaults)
+        precondition(SearchDefaults(defaults) == draft.search)
+        draft.value.queue = false
+        draft.value.indexing = true
+        draft.value.seeding.minutes = "-1"
+        precondition(draft.problem(state)?.0 == .seeding)
+        draft.value.seeding.minutes = "10"
+        for ratio in ["", "-1", "nan", "inf", "10001"] {
+            draft.value.seeding.ratio = ratio
+            precondition(draft.problem(state)?.0 == .seeding)
+        }
+        draft.value.seeding.ratio = "1.25"
+        state.dhtEnabled = false
+        precondition(draft.problem(state)?.0 == .search)
+        state.dhtEnabled = true
+        var options = SettingsOptions(indexChecks: 4, proxyActive: true)
+        func refreshOptions() {
+            draft.updateOptions(String(decoding: try! JSONEncoder().encode(options), as: UTF8.self), queue: true)
+        }
+        refreshOptions()
+        precondition(draft.problem(state)?.0 == .search && draft.value.checks == 4 && !draft.value.queue)
+        options.proxyActive = false
+        refreshOptions()
+        precondition(draft.problem(state) == nil)
+        draft.selectProfile("custom")
+        draft.value.download = "abc"
+        precondition(draft.problem(state)?.0 == .bandwidth)
+        draft.selectProfile("unlimited")
+        precondition(draft.value.custom != nil && draft.problem(state) == nil)
+        var next = state.effectiveBandwidth
+        next.selected = "background"
+        draft.updateBandwidth(next)
+        precondition(draft.value.profile == "unlimited" && draft.original.profile == "background")
+        let patch = draft.changes(state)
+        precondition(draft.editedPanes(state) == [.downloads, .bandwidth, .search, .seeding])
+        precondition(patch.indexEnabled == true && patch.automaticQueue == false && patch.indexChecks == nil)
+        precondition(patch.seedingDefaults?.seedMinutes == 10 && patch.profile == "unlimited" && patch.custom == nil)
+        let fresh = SettingsDraft(state)
+        fresh.updateBandwidth(next)
+        precondition(fresh.value.profile == "background" && !fresh.changed(state))
+        state.statusDownRate += 1
+        state.settingsTab = SettingsPane.search.rawValue
+        precondition(!fresh.changed(state))
+        state.maxConcurrent = "-1"
+        precondition(fresh.changed(state) && fresh.problem(state)?.0 == .downloads)
+        state.maxConcurrent = "5"
+        state.listenPort = "0"
+        precondition(fresh.problem(state)?.0 == .network)
+        precondition(fresh.editedPanes(state) == [.downloads, .network])
+        print("PASS: Settings search, stable navigation, validation, sparse changes and live profile updates")
+
+        let live = GUIStore()
+        let scoped = SettingsDraft(observing: live)
+        var redraws = 0
+        let subscription = scoped.objectWillChange.sink { redraws += 1 }
+        for i in 1...1_000 {
+            live.state.statusDownRate = Double(i)
+            live.state.statusUpRate = Double(i)
+            live.state.selectedTorrentId = i
+        }
+        precondition(redraws == 0)
+        live.state.bandwidthPercent = "80"
+        live.state.settingsTab = SettingsPane.nat.rawValue
+        live.state.incomingPeersEnabled.toggle()
+        live.state.dhtEnabled.toggle()
+        precondition(redraws == 4 && scoped.editedPanes(live.state) == [.bandwidth, .nat, .bitTorrent])
+        subscription.cancel()
+        print("PASS: 3,000 unrelated state publications cause no Settings draft updates")
+    }
+
     @MainActor static func testBandwidthProfiles() {
         let store = GUIStore()
         precondition(store.state.maxConcurrent == "4" && store.state.automaticQueue)
@@ -17,6 +121,7 @@ extension TorrentLibraryTests {
               {"key":"custom","name":"Custom","download":4096,"upload":512}]}
             """
         let snapshot = store.state.effectiveBandwidth
+        testSettingsDraft(store.state.bandwidthState)
         precondition(snapshot.currentName == "Background" && snapshot.selected == "balanced")
         precondition(snapshot.downloadBps == 1_048_576 && snapshot.uploadBps == 131_072)
         precondition(snapshot.choices.first?.label == "Unlimited")
@@ -128,6 +233,17 @@ extension TorrentLibraryTests {
             return nil
         }
         let pane = NSHostingController(rootView: TorrentSettings(store: narrow))
+        for category in SettingsPane.allCases {
+            var sample = GUIState()
+            sample.settingsTab = category.rawValue
+            sample.settingsOptions = String(decoding: try! JSONEncoder().encode(SettingsOptions()), as: UTF8.self)
+            sample.bandwidthState = state.bandwidthState
+            let host = NSHostingController(rootView: TorrentSettings(store: GUIStore(initial: sample)))
+            for frame in [CGSize(width: 527, height: 408), CGSize(width: 633, height: category.height)] {
+                let fit = host.sizeThatFits(in: frame)
+                precondition(fit.width <= frame.width + 1 && fit.height <= frame.height + 1, category.title)
+            }
+        }
         for height in [340.0, SettingsPane.bandwidth.height] {
             let size = pane.sizeThatFits(in: CGSize(width: 610, height: height))
             precondition(size.height <= height + 1 && size.width <= 611)

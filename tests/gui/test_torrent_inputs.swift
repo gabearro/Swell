@@ -66,6 +66,19 @@ extension TorrentLibraryTests {
         request(.hideRemoveConfirm, [])
         let saved = request(.saveSettings, settings)
         precondition(saved[35] == Data([0]) && saved[71] == Data("[{}]".utf8))
+        let options = try! JSONEncoder().encode(SettingsOptions())
+        precondition(guiBridgeApplyPatchField(state: &state, fieldId: 120,
+            valueType: guiBridgeValueTypeString, payload: options))
+        precondition(SettingsOptions.decode(state.settingsOptions) == SettingsOptions())
+        state.settingsEdits = try! SettingsEdits(automaticQueue: false).encoded()
+        request(.poll, [])
+        request(.hideSettings, [])
+        request(.showSettings, [])
+        request(.selectTorrent(torrentId: 42), [2, 6])
+        let savedEdits = request(.saveSettings, settings.union([121]))
+        precondition(savedEdits[121] == Data(state.settingsEdits.utf8))
+        state.settingsEdits = ""
+        request(.saveSettings, settings)
         request(.showRemoveConfirm(torrentId: 12), [37])
         request(.pauseTorrent(torrentId: 9), [37])
         let remove = request(.confirmRemove, [36, 37])
@@ -95,6 +108,44 @@ extension TorrentLibraryTests {
         print("PASS: action-specific bridge inputs, fixed \(bytes)-byte selection after a 10,000-item batch")
     }
 
+    @MainActor static func testSettingsBridge() {
+        guard let library = dlopen(CommandLine.arguments[1], RTLD_NOW | RTLD_LOCAL),
+              let symbol = dlsym(library, "swell_test_settings") else {
+            preconditionFailure("Missing test settings session")
+        }
+        let session = unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Int32).self)
+        precondition(session(1) == 1)
+        defer { precondition(session(0) == 1) }
+        let store = GUIStore()
+        store.send(.showSettings)
+        let old = SettingsDraft(store.state)
+        precondition(old.available && old.value.queue && old.value.seeding.protect)
+        old.value.queue = false
+        store.state.listenPort = "12700"
+        store.send(.hideSettings)
+        store.send(.showSettings)
+        let draft = SettingsDraft(store.state)
+        precondition(draft.value.queue && store.state.listenPort != "12700" && !draft.changed(store.state))
+        draft.value.queue = false
+        draft.selectProfile("custom")
+        draft.value.download = "8192"
+        draft.value.upload = "384"
+        draft.value.seeding.ratio = "1,5"
+        draft.value.seeding.copies = 2
+        draft.value.checks = 4
+        store.state.maxConcurrent = "8"
+        draft.save(store)
+        precondition(!store.state.showSettings && store.state.settingsEdits.isEmpty, store.state.settingsError)
+        store.send(.showSettings)
+        let check = SettingsDraft(store.state)
+        precondition(check.available && !check.changed(store.state) && store.state.maxConcurrent == "8")
+        precondition(check.value.seeding.validated?.seedRatio == 1.5 && check.value.seeding.copies == 2)
+        precondition(!check.value.queue && !check.value.indexing && check.value.checks == 4)
+        precondition(check.value.profile == "custom" && check.bandwidth.uploadBps == 384 * 1024)
+        store.send(.hideSettings)
+        print("PASS: real Swift to Nim settings save, cancel, custom limits, seeding goals and reopen")
+    }
+
     @MainActor static func testBridgeDialogInputs() {
         let store = GUIStore()
         let folder = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent()
@@ -102,6 +153,9 @@ extension TorrentLibraryTests {
         store.send(.showRemoveConfirm(torrentId: 7))
         store.send(.hideRemoveConfirm)
         store.send(.showSettings)
+        let draft = SettingsDraft(store.state)
+        precondition(draft.available && draft.value.queue == store.state.automaticQueue)
+        precondition(!draft.changed(store.state))
         func rejectSettings() {
             // Exercise the real dialog reply without committing settings
             // or starting a network worker in the integration fixture.
@@ -124,6 +178,11 @@ extension TorrentLibraryTests {
             precondition(!store.state.showAddTorrent && store.state.addTorrentPath.isEmpty &&
                          store.state.addMagnetLink.isEmpty)
         }
+        store.send(.hideSettings)
+        store.send(.showSettings)
+        precondition(store.state.listenPort != "invalid" && store.state.settingsEdits.isEmpty)
+        let fresh = SettingsDraft(store.state)
+        precondition(fresh.available && !fresh.changed(store.state))
         store.send(.hideSettings)
         print("PASS: dialog replies preserve an active Add draft and clear closed sources")
     }

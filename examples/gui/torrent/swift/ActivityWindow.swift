@@ -391,7 +391,7 @@ private struct ActivityStamp: Decodable {
 }
 
 @MainActor final class ActivityWindow: NSObject, ObservableObject, NSWindowDelegate {
-    private static let shared = ActivityWindow(
+    static let shared = ActivityWindow(
         database: LocalActivityStore(directory: URL.applicationSupportDirectory
             .appendingPathComponent("CpsTorrent/Activity", isDirectory: true)),
         defaults: .standard)

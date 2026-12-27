@@ -124,6 +124,18 @@ proc writeRowFixtures(folder: string, benchmark: bool) =
   snapshot("peer-delta", dmPeers, fldPeers, @[1])
 
 when appType == "lib":
+  proc swell_test_settings(start: cint): cint {.cdecl, exportc, dynlib.} =
+    ## Exercise the real Save/Cancel path with an in-memory library. Hold
+    ## commands in the mailbox so tests never open a listener or contact peers.
+    ensureInit()
+    if start != 0 and gEventLoopRunning: return 0
+    bridgeResetForTest()
+    gEventLoopRunning = start != 0
+    gSessionLoaded = start != 0
+    gShutdownComplete.store(false)
+    if start != 0: gRuntime.portMappingEnabled = false
+    result = 1
+
   proc swell_test_rows(folder: cstring): cint {.cdecl, exportc, dynlib.} =
     if gInitialized: return 0
     writeRowFixtures($folder, false)

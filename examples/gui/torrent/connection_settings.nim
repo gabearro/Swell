@@ -138,7 +138,7 @@ proc prepareNetwork*(p: ConnectionProfile): PreparedNetwork {.gcsafe.} =
   result = PreparedNetwork(profile: p)
   when declared(NetworkRoute):
     if p.proxyKind != 0 and p.proxyUsername.len > 0 and p.proxyPassword.len == 0:
-      invalid("Enter the proxy password in Settings → Network → Connections, then retry.")
+      invalid("Enter the proxy password in Settings → Network → Route, then retry.")
     result.route = NetworkRoute(bindInterface: p.bindInterface, bindAddress: p.bindAddress,
       proxyKind: ProxyKind(p.proxyKind), proxyHost: p.proxyHost, proxyPort: p.proxyPort,
       proxyUsername: p.proxyUsername, proxyPassword: p.proxyPassword).prepareRoute()

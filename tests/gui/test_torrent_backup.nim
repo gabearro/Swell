@@ -28,7 +28,9 @@ proc backupTests() =
   let bitset = packVerifiedPieces("30")
   let fixture = %*{
     "settings": {"downloadDir": "~/Downloads", "maxConcurrent": "6",
-                 "dhtIndexEnabled": true, "incomingPeersEnabled": true,
+                 "dhtIndexEnabled": true, "dhtIndexChecksPerMinute": 4, "incomingPeersEnabled": true,
+                 "seedingDefaults": {"protectLastSeed": false, "seedMinutes": 90,
+                                     "seedRatio": 1.5, "seedHealthyCopies": 2},
                  "network": {"proxyKind": 1, "proxyHost": "backup.invalid", "proxyPort": 8080,
                              "verifyWorkers": 3}},
     "torrents": [
@@ -123,7 +125,7 @@ proc backupTests() =
   for scenario in ["hash", "broken", "aliases", "duplicate", "changed", "traversal",
                    "symlink", "priority", "network", "metadata", "bitset", "ownership",
                    "missing", "collision", "bounds", "consent", "stageMarker", "approval",
-                   "wrongCount", "wrongLength", "wrongSize", "wrongFileList"]:
+                   "wrongCount", "wrongLength", "wrongSize", "wrongFileList", "seedDefaults"]:
     start()
     let data = fixture.copy()
     let row = data["torrents"][0]
@@ -135,6 +137,7 @@ proc backupTests() =
     of "priority": row["filePriorities"] = %*["wrong"]
     of "network": data["settings"]["network"]["proxyKind"] = %9
     of "bounds": data["settings"]["maxPeers"] = %"-1"
+    of "seedDefaults": data["settings"]["seedingDefaults"]["seedHealthyCopies"] = %17
     of "wrongCount": row["pieceCount"] = %3
     of "wrongLength": row["pieceLength"] = %8
     of "wrongSize": row["totalSize"] = %12
@@ -203,6 +206,10 @@ proc backupTests() =
     doAssert gCommandQueue.count.load(moAcquire) == 0 and gRuntime.completionQueue.len == 0
     doAssert parseFile(staged / "Previous session.json")["settings"]["maxPeers"].getStr == "43"
     doAssert gRuntime.maxConcurrent == "6" and gRuntime.indexEnabled == network
+    doAssert gRuntime.indexChecksPerMinute == (if network: 4 else: 0)
+    doAssert gRuntime.seedingDefaults == SeedingDefaults(protectLastSeed: false, seedMinutes: 90,
+      seedRatio: 1.5, seedHealthyCopies: 2)
+    doAssert gTorrents[0].policy.seedHealthyCopies == 0 and gTorrents[0].policy.protectLastSeed
     doAssert gRuntime.networkProfile.verifyWorkers == 3
     doAssert gRuntime.incomingPeersEnabled == network
     if network: doAssert gRuntime.networkProfile.proxyHost == "backup.invalid"

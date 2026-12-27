@@ -166,7 +166,7 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.0 pins CPS BitTorrent 1.2.0. This engine keeps peer discovery
+Swell 1.2.1 pins CPS BitTorrent 1.2.0. This engine keeps peer discovery
 open for stalled downloads in standby and supplies the live seeding
 measurements in Overview.
 
@@ -249,7 +249,15 @@ a slightly different total.
 Open **Actions** (the ellipsis beside Pause or Resume) for the current
 selection. Drag the divider to resize the sidebar or hide it to give the
 selected torrent the full window. Click the gear to reopen Settings, or
-use the arrow beside it to go directly to a pane.
+use the arrow beside it to go directly to a pane. With Settings open,
+press **⌘F** and type a feature such as “last seed”, “backup” or “proxy”.
+Searching for a BEP number such as “BEP 28” scrolls to the matching
+BitTorrent section.
+Use **↑** and **↓** to browse the matching panes and **Return** to open one.
+Settings remembers the last pane. You can edit several panes before
+pressing **⌘S** or **⌘Return** to save. A dot marks each pane with pending
+edits. **Cancel** discards those edits. General and Library preferences
+apply immediately.
 
 **View → Layout → Transfer Table** opens a sortable table for comparing
 transfers. Choose **View → Layout → Torrent Sidebar** to return. Both use
@@ -306,7 +314,9 @@ Use **↑** and **↓** to select a result and press **Return** to open it.
 
 ### Save a smart collection
 
-Choose **View → Filter and Sort → Smart Collections → New Smart Collection…**.
+Choose **Settings → Library → New Smart Collection…** to create a
+collection without changing the current filter. Use **View → Filter and
+Sort → Smart Collections** to display the matching transfers.
 Match any or all rules for status, traffic, observed copies, folder, ratio
 and time since the last data transfer. Unknown observations have their own
 filters. Editing a collection leaves the transfers in place.
@@ -342,7 +352,8 @@ for pausing or resuming all transfers, changing the bandwidth profile,
 getting transfer status and reviewing a magnet. Review opens the Add sheet
 so you can confirm the destination.
 
-Choose a default folder for new transfers in **Settings → Downloads**. Use **Add Torrent**
+In **Settings → Downloads**, choose a default folder for new transfers or
+open **Manage Drives…** for space, file checks and safe ejection. Use **Add Torrent**
 to override it for one transfer. Each library entry keeps its
 original folder. The app checks removable drives in the background and records
 the volume UUID when the filesystem provides one, including for paused and
@@ -385,7 +396,9 @@ and use **Relink Selected…** to confirm where their files are now.
 
 ### Back up or restore the library
 
-**File → Back Up Library…** creates an encrypted `.swellbackup` file.
+Use **Settings → Library → Backup and restore** to back up your library
+or restore a saved copy. **File → Back Up Library…** creates the same
+encrypted `.swellbackup` file.
 Choose a passphrase of at least 12 characters and keep it somewhere safe.
 Reconnect drives holding the original torrent files before starting.
 The archive includes torrent metadata, magnets, file priorities, resume
@@ -636,6 +649,7 @@ Review rates and ratios, discovery by source, transport performance,
 hole punches, disk activity, cache use, CPU, memory, reactor latency and
 utilization against configured speed limits. Recording is off by default.
 You can stop it or clear the saved history from the same window.
+**Settings → General → Activity history** controls the same recorder.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/activity-dark.png">
@@ -644,7 +658,7 @@ You can stop it or clear the saved history from the same window.
 
 ## Limits, sources and background operation
 
-Set simultaneous downloads in **Settings → Bandwidth**. New libraries
+Set simultaneous downloads in **Settings → Downloads → Download queue**. New libraries
 start with four slots. Zero allows all downloads. Existing libraries keep
 their saved values, including unlimited queues and the previous 80% setting.
 Checking incomplete transfers uses a slot. Seeds and completed selections
@@ -667,11 +681,16 @@ Bandwidth schedules use local time. The first matching rule replaces both
 global speeds and the percentage preset. Overnight rules continue into the
 following day. Equal start and end times cover 24 hours.
 
-**Transfer → Bandwidth** offers **Unlimited**, **Balanced** (8 MiB/s down,
+**Settings → Bandwidth** and **Transfer → Bandwidth** offer **Unlimited**, **Balanced** (8 MiB/s down,
 1 MiB/s up), **Background** (1 MiB/s down, 128 KiB/s up) and a **Custom**
 profile. **Use Settings and Schedule** restores your usual limits. You can
 also pause or limit transfers for 15 minutes, an hour or until local
-midnight. Use **Actions → Temporary Controls** for only the selected rows.
+midnight. Temporary controls take effect immediately. Use
+**Actions → Temporary Controls** for only the selected rows.
+
+Set default goals for new transfers in **Settings → Seeding**. You can
+choose a share ratio, active seeding time, a healthy swarm goal and
+last-seed protection. Existing transfers keep their saved goals.
 
 Choose **Transfer → Transfer Limits** or right-click one or more torrents
 to set upload and download caps in KiB/s, a share ratio or a target number
@@ -738,8 +757,8 @@ for future restarts. On launch it can move unused copies over 30 days old
 to the Trash after verifying their contents. It skips this cleanup when
 library recovery copies are present.
 
-**Background and notifications** preferences take effect immediately. With the menu
-bar option on, closing the window leaves the client running. The menu bar
+**Settings → General → Background and notifications** preferences take effect immediately.
+With **Show Swell in the menu bar** on, closing the window leaves the client running. The menu bar
 shows live rates and active transfers. You can change limits, control an
 individual transfer, pause or resume all, reopen the window or quit.
 Notifications are opt-in and require macOS permission. They cover
@@ -825,7 +844,10 @@ drop out of availability ranking. **Check Availability** queries the DHT
 for one public result. Index statistics show catalog growth, metadata
 success and how often checks return a seed estimate.
 
-**Background checks** start off. With indexing and DHT scrapes enabled,
+In **Settings → Search**, choose whether to index public torrents, include
+file names in new DHT searches and group related results. You can also
+manage alerts for saved searches there. **Background checks** start off.
+With indexing and DHT scrapes enabled,
 choose 1, 4 or 12 checks per minute to refresh missing or stale estimates.
 Checks pause during downloads and exclude known private torrents. DHT
 nodes see your address and the requested hashes. Save up to 24 searches.
@@ -870,7 +892,8 @@ or errors. A sent announcement cannot confirm that another machine
 received it. A proxy or an explicit network binding disables multicast.
 Private torrents and magnets awaiting public metadata stay silent.
 
-**Settings → Network → Connections** has its own **Save & Reconnect** button.
+Open **Settings → Network → Advanced** and choose **Route**, **Peers**,
+**Disk** or **Status**. The editor has its own **Save & Reconnect** button.
 Saving validates the profile and local lists before retiring active transfers.
 Their queue order and intended running state survive the change. A missing
 binding, unreadable blocklist or required proxy password stops the affected
@@ -1115,7 +1138,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.2.0`) in the
+Swell sends its name and app version (for example, `Swell/1.2.1`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

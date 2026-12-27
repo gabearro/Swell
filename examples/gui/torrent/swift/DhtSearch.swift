@@ -297,6 +297,19 @@ enum DhtIndexChange: String {
     }
 }
 
+struct DhtCheckBudget: View {
+    @Binding var rate: Int
+
+    var body: some View {
+        Picker("Background checks", selection: $rate) {
+            Text("Off").tag(0)
+            Text("1 per minute").tag(1)
+            Text("4 per minute").tag(4)
+            Text("12 per minute").tag(12)
+        }
+    }
+}
+
 private struct DhtIndexActivity: View {
     let status: DhtIndexStatus
     let busy: Bool
@@ -345,12 +358,7 @@ private struct DhtIndexActivity: View {
             Text("Swarm Availability").font(.headline)
             LabeledContent("Seed estimates", value: "\(status.estimates.formatted()) of \(status.checks.formatted()) checks")
             LabeledContent("Contacts only", value: status.contactsOnly.formatted())
-            Picker("Background checks", selection: Binding(get: { status.checksPerMinute }, set: { updateBudget($0) })) {
-                Text("Off").tag(0)
-                Text("1 per minute").tag(1)
-                Text("4 per minute").tag(4)
-                Text("12 per minute").tag(12)
-            }
+            DhtCheckBudget(rate: Binding(get: { status.checksPerMinute }, set: { updateBudget($0) }))
             .disabled(busy || (!status.canCheck && status.checksPerMinute == 0))
             Text("When indexing is on, Swell can ask DHT nodes about public results with missing or hour-old estimates. Nodes see your address and the requested hashes. Recent searches get priority. Checks pause during downloads.")
                 .font(.callout).foregroundStyle(.secondary)

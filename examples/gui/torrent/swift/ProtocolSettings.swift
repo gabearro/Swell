@@ -1,212 +1,5 @@
 import AppKit
-import Combine
 import SwiftUI
-
-/// The first four tags are part of the existing GUIState contract.
-enum SettingsPane: Int, CaseIterable {
-    case general = 0, downloads = 4, bandwidth = 5, network = 1, nat = 2, bitTorrent = 3
-
-    var title: String {
-        switch self {
-        case .general: "General"
-        case .downloads: "Downloads"
-        case .bandwidth: "Bandwidth"
-        case .network: "Network"
-        case .nat: "NAT"
-        case .bitTorrent: "BitTorrent"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .general: "gearshape"
-        case .downloads: "folder"
-        case .bandwidth: "speedometer"
-        case .network: "network"
-        case .nat: "wifi.router"
-        case .bitTorrent: "point.3.connected.trianglepath.dotted"
-        }
-    }
-
-    var help: String {
-        switch self {
-        case .general: "Background transfers, notifications, feeds, updates and remote control"
-        case .downloads: "Download folders and completion behavior"
-        case .bandwidth: "Speed limits, download queue and schedules"
-        case .network: "Listen port, peer limits, encryption, proxy and disk settings"
-        case .nat: "Incoming connections and router port mappings"
-        case .bitTorrent: "Peer discovery, WebTorrent, trackers, web seeds, sharing and verification"
-        }
-    }
-
-    var id: NSToolbarItem.Identifier { .init("CpsTorrent.Settings.\(rawValue)") }
-
-    var height: CGFloat {
-        switch self {
-        case .general: 574
-        case .downloads: 410
-        case .bandwidth: 452
-        case .network: 530
-        case .nat: 632
-        case .bitTorrent: 574
-        }
-    }
-}
-
-/// Keep presentation separate from the library view's observation of live
-/// transfers. A bridge-initiated Settings action also uses this window.
-struct TorrentSettingsHosting: ViewModifier {
-    let store: GUIStore
-
-    func body(content: Content) -> some View {
-        content.onReceive(store.$state.map(\.showSettings).removeDuplicates()) { visible in
-            guard visible, !TorrentSettingsWindow.isPresented else { return }
-            // @Published delivers before the new draft is installed.
-            DispatchQueue.main.async { TorrentSettingsWindow.presentIfNeeded(store) }
-        }
-    }
-}
-
-@MainActor
-final class TorrentSettingsWindow: NSObject, NSToolbarDelegate, NSWindowDelegate {
-    private static let paneKey = "CpsTorrent.lastSettingsPane"
-    private static var current: TorrentSettingsWindow?
-    fileprivate static var isPresented: Bool { current != nil }
-
-    private let store: GUIStore
-    let window: NSWindow
-    private var visibility: AnyCancellable?
-
-    static func open(_ store: GUIStore, pane requested: SettingsPane? = nil) {
-        guard !store.state.showAddTorrent, !store.state.showRemoveConfirm,
-              current != nil || !NSApp.windows.contains(where: { $0.attachedSheet != nil }) else { return }
-        // ShowSettings reloads the committed values. Never send it over an
-        // existing draft, even if a nested editor currently has focus.
-        if !store.state.showSettings {
-            if let requested {
-                store.state.settingsTab = requested.rawValue
-                UserDefaults.standard.set(requested.rawValue, forKey: paneKey)
-            } else if let raw = UserDefaults.standard.object(forKey: paneKey) as? Int,
-                      let pane = SettingsPane(rawValue: raw) {
-                store.state.settingsTab = pane.rawValue
-            }
-            store.send(.showSettings)
-        }
-        if let current {
-            if let requested { current.select(requested) }
-            current.window.makeKeyAndOrderFront(nil)
-        } else {
-            presentIfNeeded(store)
-        }
-    }
-
-    fileprivate static func presentIfNeeded(_ store: GUIStore) {
-        guard store.state.showSettings, current == nil else { return }
-        let controller = TorrentSettingsWindow(store: store)
-        current = controller
-        controller.window.makeKeyAndOrderFront(nil)
-    }
-
-    private struct Root: View {
-        let store: GUIStore
-        @Environment(\.colorScheme) var scheme
-        var body: some View { Component_SettingsSheet(store: store, isDark: scheme == .dark) }
-    }
-
-    init(store: GUIStore) {
-        self.store = store
-        let pane = SettingsPane(rawValue: store.state.settingsTab) ?? .general
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 610, height: pane.height),
-                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        super.init()
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        window.tabbingMode = .disallowed
-        window.toolbarStyle = .preference
-        let toolbar = NSToolbar(identifier: "CpsTorrent.Settings")
-        toolbar.delegate = self
-        toolbar.allowsUserCustomization = false
-        if #available(macOS 15, *) { toolbar.allowsDisplayModeCustomization = false }
-        toolbar.displayMode = .iconAndLabel
-        window.toolbar = toolbar
-        window.showsToolbarButton = false
-        let host = NSHostingController(rootView: Root(store: store))
-        host.sizingOptions = []
-        window.contentViewController = host
-        select(pane, initial: true)
-        window.center()
-
-        // Observe through the lifetime of this window. Closing the library
-        // while background transfers run must not strand a Settings draft.
-        visibility = store.$state.map(\.showSettings).removeDuplicates()
-            .receive(on: RunLoop.main)
-            .sink { [weak self] visible in
-                guard let self, !visible, !self.store.state.showSettings else { return }
-                self.window.close()
-            }
-    }
-
-    private func select(_ pane: SettingsPane, initial: Bool = false) {
-        if !initial {
-            guard pane.rawValue != store.state.settingsTab, window.attachedSheet == nil,
-                  window.makeFirstResponder(nil) else { return }
-            store.state.settingsTab = pane.rawValue
-            UserDefaults.standard.set(pane.rawValue, forKey: Self.paneKey)
-        }
-        window.title = pane.title
-        window.toolbar?.selectedItemIdentifier = pane.id
-
-        // Keep the title bar in place as panes change. Forms scroll on
-        // smaller displays instead of pushing Save and Cancel off screen.
-        let rect = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 610, height: pane.height))
-        let screen = window.screen ?? NSScreen.main
-        let available = screen?.visibleFrame ?? rect
-        var target = window.frame
-        target.size = NSSize(width: rect.width, height: min(rect.height, available.height))
-        target.origin.y = max(available.minY, window.frame.maxY - target.height)
-        if target != window.frame {
-            window.setFrame(target, display: true,
-                            animate: !initial && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        }
-    }
-
-    private var identifiers: [NSToolbarItem.Identifier] { SettingsPane.allCases.map(\.id) }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        Array(identifiers.flatMap { [$0, .space] }.dropLast())
-    }
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        identifiers + [.space]
-    }
-    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { identifiers }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard let pane = SettingsPane.allCases.first(where: { $0.id == id }) else { return nil }
-        let item = NSToolbarItem(itemIdentifier: id)
-        item.isBordered = false
-        item.label = pane.title
-        item.image = NSImage(systemSymbolName: pane.symbol, accessibilityDescription: pane.title)
-        item.toolTip = pane.help
-        item.target = self
-        item.action = #selector(choosePane(_:))
-        return item
-    }
-
-    @objc private func choosePane(_ sender: NSToolbarItem) {
-        guard let pane = SettingsPane.allCases.first(where: { $0.id == sender.itemIdentifier }) else { return }
-        select(pane)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool { sender.attachedSheet == nil }
-
-    func windowWillClose(_ notification: Notification) {
-        visibility = nil
-        guard Self.current === self else { return }
-        Self.current = nil
-        if store.state.showSettings { store.send(.hideSettings) }
-    }
-}
 
 // Match the bridge's effective choices for older or unrecognized saved values.
 // Reading a picker must never change a draft or trigger a reconnect.
@@ -257,52 +50,129 @@ extension GUIState {
 }
 
 struct TorrentSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    @StateObject private var draft: SettingsDraft
+    @SwiftUI.State private var continuation: SettingsDestination?
+
+    init(store: GUIStore) {
+        self.store = store
+        _draft = StateObject(wrappedValue: SettingsDraft(observing: store))
+    }
+
+    private func field<Value>(_ key: WritableKeyPath<GUIState, Value>) -> Binding<Value> {
+        Binding(get: { store.state[keyPath: key] }, set: { store.state[keyPath: key] = $0 })
+    }
+
+    private func open(_ destination: SettingsDestination) {
+        if draft.changed(store.state) { continuation = destination }
+        else { TorrentSettingsWindow.finish(store, then: destination) }
+    }
+
+    private var pane: SettingsPane { SettingsPane(rawValue: store.state.settingsTab) ?? .general }
+
+    @ViewBuilder private var content: some View {
+        switch pane {
+        case .general:
+            Form {
+                TorrentDesktopSettings(store: store)
+                RecordingSettings(store: store)
+                SwellUpdateSettings()
+                RemoteSettingsSection(store: store)
+            }
+        case .library:
+            LibrarySettings(store: store, open: open)
+        case .search: DiscoverySettings(store: store, draft: draft, open: open)
+        case .downloads: downloads
+        case .bandwidth: bandwidth
+        case .seeding: SeedingSettings(store: store, draft: draft)
+        case .network: network
+        case .nat: PortMappingSettings(store: store)
+        case .bitTorrent: ProtocolSettings(store: store)
+        }
+    }
+
+    private func hint(edits: Set<SettingsPane>) -> String {
+        if !edits.isEmpty {
+            if pane == .general || pane == .library {
+                return "Changes here apply immediately. Save or cancel edits in other panes."
+            }
+            return edits.contains(pane)
+                ? "Unsaved changes" : "Other panes have unsaved changes."
+        }
+        switch pane {
+        case .general, .library: return "Changes apply immediately."
+        case .search: return "Save to apply index and search defaults."
+        case .seeding: return "Defaults apply to new transfers."
+        default: return "Changes apply when you save."
+        }
+    }
+
+    private func footer(edits: Set<SettingsPane>) -> some View {
+        let checking = store.state.checkingFolders
+        let changed = !edits.isEmpty
+        let message = draft.issue ?? store.state.settingsError
+        return HStack(spacing: 12) {
+            if checking {
+                ProgressView().controlSize(.small)
+                Text(store.state.settingsError).foregroundStyle(.secondary)
+            } else if !message.isEmpty {
+                Label {
+                    Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+            } else {
+                Text(hint(edits: edits))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if changed || checking || (pane != .general && pane != .library) {
+                Button("Cancel") { TorrentSettingsWindow.finish(store) }
+                    .keyboardShortcut(.cancelAction)
+                    .help("Discard pending edits in all marked panes")
+                Button("Save") { TorrentSettingsWindow.finish(store, saving: draft) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("s", modifiers: .command)
+                    .help("Save changes in all marked panes (⌘S or ⌘Return)")
+                    .disabled(checking || !changed)
+            } else {
+                Button("Done") { TorrentSettingsWindow.finish(store) }
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(.horizontal, 20).padding(.vertical, 14)
+    }
 
     var body: some View {
-        let checking = store.state.settingsError == "Checking download folders…"
+        let edits = draft.editedPanes(store.state)
         VStack(spacing: 0) {
-            Group {
-                switch SettingsPane(rawValue: store.state.settingsTab) ?? .general {
-                case .general:
-                    Form {
-                        TorrentDesktopSettings(store: store)
-                        SwellUpdateSettings()
-                        RemoteSettingsSection(store: store)
-                    }
-                case .downloads: downloads
-                case .bandwidth: bandwidth
-                case .network: network
-                case .nat: PortMappingSettings(store: store)
-                case .bitTorrent: ProtocolSettings(store: store)
-                }
-            }
-            .formStyle(.grouped)
-            .disabled(checking)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            content
+                .formStyle(.grouped)
+                .disabled(store.state.checkingFolders)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
-            HStack(spacing: 12) {
-                if checking {
-                    ProgressView().controlSize(.small)
-                    Text(store.state.settingsError).foregroundStyle(.secondary)
-                } else if !store.state.settingsError.isEmpty {
-                    Label {
-                        Text(store.state.settingsError).font(.callout)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    }
-                }
-                Spacer(minLength: 0)
-                Button("Cancel") { store.send(.hideSettings) }
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") { store.send(.saveSettings) }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(checking)
-            }
-            .padding(.horizontal, 20).padding(.vertical, 14)
+            footer(edits: edits)
+        }
+        .onChange(of: edits, initial: true) { _, panes in
+            TorrentSettingsWindow.track(draft, changes: panes, for: store)
+        }
+        .onChange(of: store.state.bandwidthState) { draft.updateBandwidth(store.state.effectiveBandwidth) }
+        .onChange(of: store.state.settingsOptions) {
+            draft.updateOptions(store.state.settingsOptions, queue: store.state.automaticQueue)
+        }
+        .onChange(of: store.state.automaticQueue) {
+            draft.updateOptions(store.state.settingsOptions, queue: store.state.automaticQueue)
+        }
+        .onChange(of: draft.value) { if draft.issue != nil { draft.issue = nil } }
+        .onChange(of: SettingsBase(store.state)) { if draft.issue != nil { draft.issue = nil } }
+        .alert(item: $continuation) { target in
+            Alert(title: Text("Save settings before continuing?"),
+                  message: Text("Swell will close Settings and open \(target.rawValue)."),
+                  primaryButton: .default(Text("Save and Continue")) {
+                      TorrentSettingsWindow.finish(store, saving: draft, then: target)
+                  },
+                  secondaryButton: .cancel(Text("Keep Editing")))
         }
     }
 
@@ -311,43 +181,105 @@ struct TorrentSettings: View {
             Section("Download folders") {
                 HStack(spacing: 12) {
                     Text("Default").frame(width: 84, alignment: .leading)
-                    TextField("Download folder", text: $store.state.downloadDir, prompt: Text("~/Downloads"))
+                    TextField("Download folder", text: field(\.downloadDir), prompt: Text("~/Downloads"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
                     DownloadFolderPicker(store: store)
                 }
                 CompletionFolderSettings(store: store)
+                LabeledContent("Space, file checks and safe ejection") {
+                    Button("Manage Drives…") { open(.drives) }
+                }
             }
+            DownloadQueueSettings(store: store, automatic: $draft.value.queue)
             Section {
-                Toggle("Pause after downloading the selected files", isOn: $store.state.pauseAfterDownload)
+                Toggle("Pause after downloading the selected files", isOn: field(\.pauseAfterDownload))
+                    .toggleStyle(.switch)
             } header: {
                 Text("When downloads finish")
             } footer: {
-                Text("Transfers pause when the last required piece arrives. Resume to share again.")
+                Text(store.state.pauseAfterDownload
+                     ? "Transfers pause as soon as the last required piece arrives. Resume to share again."
+                     : "Completed transfers keep sharing. Set goals for new transfers in Seeding.")
             }
         }
     }
 
+    private func rate(_ bytes: Int) -> String {
+        bytes > 0 ? formatRate(Double(bytes)) : "Unlimited"
+    }
+
     private var bandwidth: some View {
-        Form {
+        let live = draft.bandwidth
+        return Form {
             Section {
-                speed("Download", limit: $store.state.maxDownloadRate, unit: $store.state.downloadUnitChoice)
-                speed("Upload", limit: $store.state.maxUploadRate, unit: $store.state.uploadUnitChoice)
-                LabeledContent("Limit percentage") {
-                    HStack(spacing: 8) {
-                        Button("50%") { store.send(.setBandwidth50) }
-                        Button("80%") { store.send(.setBandwidth80) }
-                        Button("100%") { store.send(.setBandwidth100) }
-                        number("Speed limit percentage", value: $store.state.bandwidthPercent, prompt: "100")
-                        Text("%").foregroundStyle(.secondary)
+                Picker("Profile", selection: Binding(get: { draft.value.profile }, set: draft.selectProfile)) {
+                    Text("Settings and Schedule").tag("automatic")
+                    ForEach(live.choices) { choice in
+                        Text(choice.name).tag(choice.key)
                     }
                 }
+                if draft.value.profile == "custom" {
+                    custom("Download", limit: $draft.value.download)
+                    custom("Upload", limit: $draft.value.upload)
+                } else if let choice = live.choice(draft.value.profile) {
+                    LabeledContent("Download", value: rate(choice.download * 1024))
+                    LabeledContent("Upload", value: rate(choice.upload * 1024))
+                }
             } header: {
-                Text("Speed limits")
+                Text("Bandwidth profile")
             } footer: {
-                Text("Set either speed to 0 for unlimited transfers in that direction. The percentage applies to both limits.")
+                Text(draft.value.profile == "automatic" ?
+                     "Schedules replace both speed limits during their active hours." :
+                     "This profile overrides your usual limits. Choose Settings and Schedule to use them again.")
             }
-            Section("Download queue and schedule") {
-                TransferScheduleSettings(store: store)
+            if draft.value.profile == "automatic" || draft.editedSpeeds(store.state) {
+                Section {
+                    speed("Download", limit: field(\.maxDownloadRate), unit: field(\.downloadUnitChoice))
+                    speed("Upload", limit: field(\.maxUploadRate), unit: field(\.uploadUnitChoice))
+                    LabeledContent("Limit percentage") {
+                        HStack(spacing: 8) {
+                            Button("50%") { store.send(.setBandwidth50) }
+                            Button("80%") { store.send(.setBandwidth80) }
+                            Button("100%") { store.send(.setBandwidth100) }
+                            number("Speed limit percentage", value: field(\.bandwidthPercent), prompt: "100")
+                            Text("%").foregroundStyle(.secondary)
+                        }
+                    }
+                    TransferScheduleSettings(store: store)
+                } header: {
+                    Text(draft.value.profile == "automatic" ? "Speed limits" : "Limits for Settings and Schedule")
+                } footer: {
+                    Text("Set a speed to 0 for unlimited transfers in that direction. The percentage applies to both limits.")
+                }
+            }
+            Section {
+                LabeledContent("Download", value: rate(live.downloadBps))
+                LabeledContent("Upload", value: rate(live.uploadBps))
+                if live.pauseUntil > 0 {
+                    LabeledContent("Paused until", value: SwellProfiles.time(live.pauseUntil))
+                }
+                HStack {
+                    Text(live.limitUntil > 0 ? "\(live.currentName) until \(SwellProfiles.time(live.limitUntil))" :
+                         (live.current == "automatic" && !store.state.activeSchedule.isEmpty ?
+                            store.state.activeSchedule : live.currentName))
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    Spacer()
+                    SwellProfiles.menu(store: store, temporaryOnly: true).fixedSize()
+                        .disabled(live.choices.isEmpty)
+                }
+            } header: {
+                Text("Current limits")
+            } footer: {
+                Text("Temporary controls take effect immediately. Choose 15 minutes, an hour or until tomorrow.")
+            }
+        }
+    }
+
+    private func custom(_ title: String, limit: Binding<String>) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                number(title + " speed in KiB per second", value: limit, prompt: "0")
+                Text("KiB/s").foregroundStyle(.secondary)
             }
         }
     }
@@ -376,12 +308,12 @@ struct TorrentSettings: View {
         Form {
             Section {
                 LabeledContent("Listen port") {
-                    number("Listen port", value: $store.state.listenPort, prompt: "6881")
+                    number("Listen port", value: field(\.listenPort), prompt: "6881")
                 }
                 LabeledContent("Maximum peers per torrent") {
-                    number("Maximum peers per torrent", value: $store.state.maxPeers, prompt: "100")
+                    number("Maximum peers per torrent", value: field(\.maxPeers), prompt: "100")
                 }
-                Picker("Peer encryption (MSE)", selection: $store.state.encryptionChoice) {
+                Picker("Peer encryption (MSE)", selection: field(\.encryptionChoice)) {
                     ForEach(TorrentPeerEncryption.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
@@ -405,14 +337,39 @@ struct TorrentSettings: View {
 /// Only Save commits the protocol draft and decides whether to reconnect.
 struct ProtocolSettings: View {
     @ObservedObject var store: GUIStore
+    @Environment(\.settingsQuery) private var query
 
-    private enum Group: String, CaseIterable {
+    enum Group: String, CaseIterable {
         case peers = "Peers and transport"
         case discovery = "Distributed hash table"
         case trackers = "Trackers"
         case mirrors = "Web seeds"
         case sharing = "Sharing"
         case requests = "Requests and verification"
+
+        var keywords: String {
+            let words: String = switch self {
+            case .peers: "peer exchange pex local service discovery lsd magnet hints x.pe utp hole punching holepunch WebTorrent WebRTC bep 11 14 9 29 55"
+            case .discovery: "dht scrape data items sample requests read only bep 5 33 43 44 51"
+            case .trackers: "tracker scrape external IP hints udp URL data tracker exchange tex bep 48 24 41 28"
+            case .mirrors: "http seeds url seeds mirrors bep 17 19"
+            case .sharing: "initial seeding super seeding share mode target bep 16"
+            case .requests: "block racing optimistic verification"
+            }
+            return rawValue + " " + words
+        }
+
+        static func match(_ query: String) -> Group? {
+            let terms = SettingsPane.searchTerms(query)
+            guard !terms.isEmpty else { return nil }
+            return allCases.first { group in
+                let keywords = group.keywords
+                return terms.allSatisfy { term in
+                    if Int(term) != nil { return keywords.split(separator: " ").contains(Substring(term)) }
+                    return keywords.localizedStandardContains(term)
+                }
+            }
+        }
     }
 
     var body: some View {
@@ -438,6 +395,9 @@ struct ProtocolSettings: View {
                     mirrors
                     sharing
                     requests
+                }
+                .onChange(of: Group.match(query), initial: true) { _, target in
+                    if let target { reader.scrollTo(target, anchor: .top) }
                 }
             }
         }
@@ -569,9 +529,9 @@ struct ProtocolSettings: View {
                 }
             }
             Spacer(minLength: 0)
-            TextField("3", text: $store.state.shareTargetDefault)
-                .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
-                .monospacedDigit().frame(width: 74).accessibilityLabel("Share mode target upload ratio")
+            TextField("Share mode target upload ratio", text: $store.state.shareTargetDefault, prompt: Text("3"))
+                .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                .monospacedDigit().frame(width: 84)
                 .accessibilityHint("Enter a whole number from 2 to 10,000.")
         }
     }

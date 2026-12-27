@@ -268,6 +268,7 @@ struct SmartCollectionMenu: View {
 
 struct SmartCollectionEditor: View {
     @ObservedObject var controls: TorrentLibraryControls
+    let selectOnCreation: Bool
     @SwiftUI.State private var original: SmartCollection?
     private var editing: Bool { original != nil }
     @Environment(\.dismiss) private var dismiss
@@ -279,8 +280,9 @@ struct SmartCollectionEditor: View {
     @SwiftUI.State private var removing = false
     @SwiftUI.State private var preview: Int?
 
-    init(controls: TorrentLibraryControls, item: SmartCollection) {
+    init(controls: TorrentLibraryControls, item: SmartCollection, selectOnCreation: Bool = true) {
         self.controls = controls
+        self.selectOnCreation = selectOnCreation
         let previous = controls.smartCollections.contains { $0.id == item.id } ? item : nil
         _original = SwiftUI.State(initialValue: previous)
         _draft = SwiftUI.State(initialValue: item)
@@ -316,7 +318,7 @@ struct SmartCollectionEditor: View {
     private func save() {
         guard problem == nil, let value = candidate.normalized,
               controls.editCollection(original, to: value) else { return }
-        if !editing {
+        if !editing && selectOnCreation {
             controls.query = ""
             controls.showCollection(value.id)
         }

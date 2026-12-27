@@ -97,6 +97,8 @@ proc validateBackupSettings(settings, previous: JsonNode, restoreNetwork: bool) 
   checkBackup(settings != nil and settings.kind == JObject and previous != nil and previous.kind == JObject)
   settings.validateBackupPaths(["downloadDir", "incompleteDir", "completedDir"])
   discard parseSchedules(settings.shortString("scheduleRules", 65_536))
+  if settings.hasKey("seedingDefaults"):
+    discard parseSeedingDefaults(settings["seedingDefaults"])
   for (key, minimum, maximum) in [("maxConcurrent", 0, MaxQueueSize),
                                   ("maxPeers", 1, high(int32).int),
                                   ("bandwidthPercent", 1, 100)]:

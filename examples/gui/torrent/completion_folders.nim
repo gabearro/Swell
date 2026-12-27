@@ -62,7 +62,59 @@ proc checkCompletionFolders(draft: FolderCheck): FolderCheck {.gcsafe.} =
   result = FolderCheck(working: source.parent, completed: target.parent,
     workingVolume: source.volumeId, completedVolume: target.volumeId)
 
-proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keepProfile = false) =
+type LibraryPreferences = object
+  queue, indexing: bool
+  checks: int
+  seeds: SeedingDefaults
+  bandwidth: BandwidthChoices
+
+proc currentPreferences(): LibraryPreferences =
+  LibraryPreferences(queue: gRuntime.automaticQueue, indexing: gRuntime.indexEnabled,
+                     checks: gRuntime.indexChecksPerMinute, seeds: gRuntime.seedingDefaults,
+                     bandwidth: gRuntime.bandwidthChoices)
+
+proc installPreferences(value: LibraryPreferences) =
+  gRuntime.automaticQueue = value.queue
+  gRuntime.indexEnabled = value.indexing
+  gRuntime.indexChecksPerMinute = value.checks
+  gRuntime.seedingDefaults = value.seeds
+  gRuntime.bandwidthChoices = value.bandwidth
+
+proc editedPreferences(edits: JsonNode, keepProfile: bool): LibraryPreferences =
+  ## Only changed keys travel with Save. In particular a folder check must
+  ## not restore an expired timer, start a paused index or reset a profile.
+  result = currentPreferences()
+  if edits == nil: return
+  if edits.kind != JObject: raise newException(ValueError, "Check your library settings.")
+  for key, value in edits:
+    case key
+    of "automaticQueue":
+      if value.kind != JBool: raise newException(ValueError, "Choose a queue setting.")
+      result.queue = value.getBool
+    of "seedingDefaults": result.seeds = parseSeedingDefaults(value)
+    of "indexEnabled":
+      if value.kind != JBool: raise newException(ValueError, "Choose whether to index public swarms.")
+      result.indexing = value.getBool
+      if result.indexing and not gRuntime.indexEnabled:
+        if not gDhtEnabled: raise newException(ValueError, "Turn on DHT in BitTorrent before starting the index.")
+        if gRuntime.networkProfile.proxyKind != 0:
+          raise newException(ValueError, "DHT indexing is unavailable with a TCP proxy.")
+    of "indexChecks":
+      if value.kind != JInt or value.getInt notin IndexCheckRates:
+        raise newException(ValueError, "Choose a background check rate in Search.")
+      result.checks = value.getInt
+    of "profile":
+      if not keepProfile: result.bandwidth.selectProfile(%*{"key": value})
+    of "custom":
+      if value.kind != JObject or not value.hasKey("download") or not value.hasKey("upload"):
+        raise newException(ValueError, "Check the custom profile in Bandwidth.")
+      if not keepProfile:
+        result.bandwidth.selectProfile(%*{"key": "custom", "saveOnly": true,
+          "download": value{"download"}, "upload": value{"upload"}})
+    else: raise newException(ValueError, "Unrecognized library setting.")
+
+proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keepProfile = false,
+                           edits: JsonNode = nil) =
   # An admission can pin the default while a settings check is outstanding.
   gRuntime.defaultVolumeId = if sameParent(gDownloadDir, committed["downloadDir"].getStr):
                                jStr(committed, "volumeId", "")
@@ -87,7 +139,7 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keep
   ensureEventLoop()
   # Saving new base limits or a schedule deliberately returns to them.
   # An unrelated preference change leaves a live profile alone.
-  let previousChoices = gRuntime.bandwidthChoices
+  let previous = currentPreferences()
   let previousSchedule = gRuntime.activeProfile
   gRuntime.activeProfile = currentProfile(gRuntime.schedules, now())
   if not keepProfile:
@@ -102,6 +154,15 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keep
           except CatchableError: discard
         gRuntime.bandwidthChoices.automaticRates()
         break
+  try:
+    installPreferences(editedPreferences(edits, keepProfile))
+  except ValueError as err:
+    installPreferences(previous)
+    gRuntime.activeProfile = previousSchedule
+    restoreSettings(committed, fromDraft = true)
+    gRuntime.settingsError = err.msg
+    gShowSettings = true
+    return
   # Commit one command for the entire draft, including limits and NAT.
   # A failed validation or a full mailbox must leave running clients alone.
   let accepted = if protocolChanges(committed, settingsJson()):
@@ -111,7 +172,7 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keep
       incomingPeersEnabled: gRuntime.incomingPeersEnabled,
       portMappingEnabled: gRuntime.portMappingEnabled, pauseAfterDownload: gRuntime.pauseAfterDownload))
   if not accepted:
-    gRuntime.bandwidthChoices = previousChoices
+    installPreferences(previous)
     gRuntime.activeProfile = previousSchedule
     restoreSettings(committed, fromDraft = true)
     gRuntime.settingsError = gStatusText
@@ -119,18 +180,26 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keep
     return
   gRuntime.settingsError = ""
   gShowSettings = false
-  if checked != nil: markDirty(dmSettings)
+  if checked != nil or edits != nil: markDirty(dmSettings)
+  if previous.queue != gRuntime.automaticQueue: gRuntime.lastQueueService = -1
   showNotice("Settings saved")
   gRuntime.scheduleMinute = -1
   markDirty(dmSchedule)
   reconcileQueue()
   saveSession()
 
-proc saveFolderSettings(committed: JsonNode) =
+proc saveFolderSettings(committed: JsonNode, extra = "") =
   gRuntime.folderDraft = nil
   gDownloadDir = gDownloadDir.strip()
   let previous = committed["downloadDir"].getStr
   gRuntime.settingsError = validateSettings(previous)
+  var edits: JsonNode
+  if gRuntime.settingsError.len == 0 and extra.len > 0:
+    try:
+      edits = parseJson(extra)
+      discard editedPreferences(edits, false)
+    except ValueError as err: gRuntime.settingsError = err.msg
+    except CatchableError: gRuntime.settingsError = "Couldn’t read these settings. Reopen Settings and try again."
   if gRuntime.settingsError.len > 0:
     restoreSettings(committed, fromDraft = true)
     gShowSettings = true
@@ -139,7 +208,7 @@ proc saveFolderSettings(committed: JsonNode) =
   let oldCompleted = jStr(committed, "completedDir", "")
   if not automaticFolders() or (gRuntime.incompleteDir == oldWorking and
       gRuntime.completedDir == oldCompleted and sameParent(previous, gDownloadDir)):
-    applyDownloadSettings(committed)
+    applyDownloadSettings(committed, edits = edits)
     return
 
   # Keep the committed settings live while the worker checks the draft.
@@ -152,6 +221,7 @@ proc saveFolderSettings(committed: JsonNode) =
   route.workingVolume = previousVolume(route.working)
   route.completedVolume = previousVolume(route.completed)
   let draft = settingsJson()
+  if edits != nil: draft["settingsEdits"] = edits
   restoreSettings(committed, fromDraft = true)
   gShowSettings = true
   if sameParent(route.working, route.completed):
@@ -175,7 +245,8 @@ proc finishFolderSettings(evt: UiEvent) =
     return
   let committed = settingsJson()
   restoreSettings(draft, fromDraft = true)
-  applyDownloadSettings(committed, evt.folders, keepProfile = draft{"profileEdited"}.getBool)
+  applyDownloadSettings(committed, evt.folders, keepProfile = draft{"profileEdited"}.getBool,
+                        edits = draft{"settingsEdits"})
 
 proc selectionFinished(ts: TorrentState): bool =
   ts.pieceCount > 0 and ts.verifiedPieces > 0 and

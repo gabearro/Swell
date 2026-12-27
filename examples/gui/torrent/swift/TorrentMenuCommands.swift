@@ -429,6 +429,7 @@ struct TorrentMenuCommands: Commands {
                 .keyboardShortcut("s", modifiers: [.control, .command])
                 .disabled(library?.canPresent != true)
             Button("Filter Torrents") {
+                if TorrentSettingsWindow.focusSearch() { return }
                 if !store.state.sidebarVisible && library?.tableLayout == false { store.send(.toggleSidebar) }
                 library?.controls.searchFocus = true
             }

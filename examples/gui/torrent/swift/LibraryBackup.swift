@@ -13,10 +13,14 @@ struct BackupViewSettings: Codable {
     let table, compact, reversed: Bool
     let order: String
     let rules, collections: Data
+    // Older backups contain neither choice. Do not copy saved queries,
+    // notification permissions or the index itself.
+    let search: SearchDefaults?
 
     @MainActor init(defaults: UserDefaults) throws {
         table = defaults.bool(forKey: "library.tableLayout")
         compact = defaults.bool(forKey: "library.compactRows")
+        search = SearchDefaults(defaults)
         let sort = defaults.dictionary(forKey: "library.sort")
         reversed = sort?["reversed"] as? Bool ?? false
         order = sort?["order"] as? String ?? LibraryOrder.queue.rawValue
@@ -43,13 +47,14 @@ struct BackupViewSettings: Codable {
         return (sort, groups.compactMap(\.normalized), filters)
     }
 
-    @MainActor func apply(to controls: TorrentLibraryControls) throws {
+    @MainActor func apply(to controls: TorrentLibraryControls, defaults: UserDefaults) throws {
         let (sort, groups, filters) = try validated()
         controls.tableLayout = table
         controls.compactRows = compact
         controls.sort(by: sort, reversed: reversed)
         controls.setRules(groups)
         controls.setSmartCollections(filters)
+        search?.apply(changesFrom: SearchDefaults(defaults), to: defaults)
     }
 }
 
@@ -700,7 +705,7 @@ enum BackupArchive {
         let applied: Bool
         do {
             let preferences = try BackupArchive.read(file, max: 4 << 20)
-            try JSONDecoder().decode(BackupViewSettings.self, from: preferences).apply(to: controls)
+            try JSONDecoder().decode(BackupViewSettings.self, from: preferences).apply(to: controls, defaults: .standard)
             applied = true
         } catch { applied = false }
         alert.messageText = applied ? "Library restored" : "Library restored without view preferences"

@@ -210,6 +210,8 @@ proc handleLibraryCommand(raw, operation, value: string, indexed: bool,
     if operation == "automaticQueue":
       if raw.len > 0 or value notin ["on", "off"]: raise newException(ValueError, "Choose a queue setting.")
       gRuntime.automaticQueue = value == "on"
+      if gRuntime.folderDraft{"settingsEdits", "automaticQueue"} != nil:
+        gRuntime.folderDraft["settingsEdits"].delete("automaticQueue")
       gRuntime.lastQueueService = -1
       reconcileQueue()
       markDirty(dmLibraryState)

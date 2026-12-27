@@ -89,7 +89,8 @@ request("saveSettings", dialogs &
   " shareTargetDefault trackerExchangeDefault magnetPeersEnabled httpSeedsEnabled urlSeedsEnabled" &
   " trackerIpHintsEnabled trackerUrlDataEnabled dhtScrapeEnabled dhtItemsEnabled dhtSampleRepliesEnabled" &
   " optimisticVerificationEnabled blockRacingEnabled incomingPeersEnabled webTorrentEnabled",
-  "    if state.showAddTorrent {\n" & encode(draft, "      ") & "    }\n")
+  "    if state.showAddTorrent {\n" & encode(draft, "      ") & "    }\n" &
+  "    if !state.settingsEdits.isEmpty {\n" & encode("settingsEdits", "      ") & "    }\n")
 
 # Polls, commands without arguments, Swift-only actions and the two binary
 # message channels never need a state snapshot. Require a deliberate choice

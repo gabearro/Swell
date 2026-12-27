@@ -455,6 +455,8 @@ const
   fldDuplicateInfo = 117'u16
   fldUndoRevision = 118'u16
   fldSeedingReport = 119'u16
+  fldSettingsOptions = 120'u16
+  fldSettingsEdits = 121'u16
   fldActivitySample = 112'u16
   fldDriveReport = 113'u16
   fldBandwidthState = 114'u16
@@ -487,6 +489,7 @@ const
   dmArchive = 1'u32 shl 24  # Opt-in, requested only by the Activity recorder.
   dmSeedingReport = 1'u32 shl 25  # Only the selected Overview uses live demand.
   dmLibraryState = 1'u32 shl 28
+  dmSettingsOptions = 1'u32 shl 29  # Route and index changes leave open text fields alone.
   dmPieceMap = dmPieceCells or dmPieceAvailability or dmPieceRequests
   dmDetails = dmFiles or dmPeers or dmTrackers or dmPieceMap
   dmAll = dmTorrents or dmFiles or dmPeers or dmTrackers or dmPieceMap or
@@ -602,6 +605,8 @@ type
     pauseAfterDownload: bool
     portMappingEnabled: bool
     incomingPeersEnabled: bool
+    catalogEnabled: bool
+    catalogChecks: int
     expectedHash, verifiedSnapshot, magnetSource: string  # paused library metadata
     metadataGeneration: int
     location: LocationRequest
@@ -903,6 +908,7 @@ type
     activeLocations: HashSet[int]
     queueRetry: bool
     automaticQueue: bool
+    seedingDefaults: SeedingDefaults
     standbySerial: int
     selectionSerial: int
     lastQueueService: float
@@ -1072,6 +1078,7 @@ proc initRuntimeDefaults*(runtime: var BridgeRuntime) =
   runtime.activeLocations.clear()
   runtime.queueRetry = false
   runtime.automaticQueue = true
+  runtime.seedingDefaults = SeedingDefaults()
   runtime.lastQueueService = -1
   runtime.standbySerial = 0
   runtime.selectionSerial = 0
@@ -1374,6 +1381,7 @@ proc settingsJson(): JsonNode =
   settings["maxPeers"] = %gMaxPeers
   settings["maxConcurrent"] = %gRuntime.maxConcurrent
   settings["automaticQueue"] = %gRuntime.automaticQueue
+  settings["seedingDefaults"] = %gRuntime.seedingDefaults
   settings["scheduleRules"] = %gRuntime.scheduleRules
   settings["bandwidthProfiles"] = %gRuntime.bandwidthChoices
   for key, value in fieldPairs(gRuntime.protocols): settings[key] = %value
@@ -1570,6 +1578,13 @@ proc restoreSettings(s: JsonNode, fromDraft = false) =
   gRuntime.maxConcurrent = jStr(s, "maxConcurrent", LegacyLibraryDefaults.downloads)
   if not fromDraft:
     gRuntime.automaticQueue = jBool(s, "automaticQueue", true)
+    try:
+      gRuntime.seedingDefaults = if s.hasKey("seedingDefaults"):
+        parseSeedingDefaults(s["seedingDefaults"])
+      else:
+        SeedingDefaults()
+    except ValueError:
+      gRuntime.seedingDefaults = SeedingDefaults()
     gRuntime.bandwidthChoices = loadChoices(s{"bandwidthProfiles"}, getTime().toUnix.int)
   try:
     if parseInt(gRuntime.maxConcurrent) notin 0..MaxQueueSize: gRuntime.maxConcurrent = "0"
@@ -2098,6 +2113,11 @@ proc enqueueCommand(cmd: sink BridgeCommand, critical = false): bool {.discardab
   ## Under --mm:atomicArc, string/seq refcount ops are atomic, so cross-thread
   ## sharing is safe. The sink parameter moves the value directly — no deep-clone needed.
   let shutdown = cmd.kind == cmdShutdown
+  if cmd.kind in {cmdSaveSettings, cmdApplyNetwork}:
+    # Keep index consent, its rate and the route in the same mailbox entry.
+    # In particular, rate-only saves must not pause a running catalog.
+    cmd.catalogEnabled = gRuntime.indexEnabled
+    cmd.catalogChecks = gRuntime.indexChecksPerMinute
   if cmd.kind in {cmdAddTorrentFile, cmdAddTorrentMagnet, cmdResumeTorrent, cmdReadMetadata,
                   cmdPreview, cmdChangeLocation, cmdValidateImports}:
     cmd.indexExclusions = gRuntime.indexExclusions
@@ -4520,6 +4540,8 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
         transfers.applyRuntimeLimits(cmd)
         activeNetwork = activateProfile(cmd, activeNetwork)
         indexConfig = cmd.config
+        catalog.enabled = cmd.catalogEnabled
+        catalog.setCheckRate(cmd.catalogChecks)
         catalog.configureIndex(indexConfig)
         pushEvent(UiEvent(kind: uiConnection, connectionTask: cmd.connectionTask,
           text: gWorkerNetwork.profile.error))
@@ -4562,13 +4584,16 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
       of cmdSaveSettings:
         transfers.applyRuntimeLimits(cmd)
         if not gRuntime.shutdownRequested.load(moAcquire):
-          let updateIndex = indexConfig.enableDht != cmd.config.enableDht or
+          let updateIndex = catalog.enabled != cmd.catalogEnabled or
+            indexConfig.enableDht != cmd.config.enableDht or
             (when declared(DhtFeatures):
                indexConfig.dhtFeatures.disableScrape != cmd.config.dhtFeatures.disableScrape
              else: false) or
             indexConfig.encryptionMode != cmd.config.encryptionMode or
             indexConfig.maxPeers != cmd.config.maxPeers
           indexConfig = cmd.config
+          catalog.enabled = cmd.catalogEnabled
+          catalog.setCheckRate(cmd.catalogChecks)
           if updateIndex: catalog.configureIndex(indexConfig)
           updatePeerListeners(cmd)
 
@@ -6366,6 +6391,7 @@ proc decodeRequestEnvelope(payload: ptr uint8, payloadLen: uint32): DecodedReque
 
 type ActionInput = object
   staleFileOwner: bool
+  settingsEdits: string
   connectionRequest: string
   ids, operation, value, priorities, seedSource: string
   previewRequest, sources, folder, policy: string
@@ -6383,6 +6409,11 @@ proc syncFromRequestFields(payload: ptr uint8, payloadLen: uint32, tag: uint32,
        not (tag == tagSetDownloadDir and field.fieldId == fldDownloadDir):
       continue
     case field.fieldId
+    of fldSettingsEdits:
+      if tag == tagSaveSettings and input != nil:
+        input.settingsEdits = if field.valueType == bridgeTypeString and field.payload.len <= 2048:
+                                decodeStringBytes(field.payload)
+                              else: "invalid"
     of fldConnectionRequest:
       if tag == tagConnectionCommand and input != nil and field.valueType == bridgeTypeString:
         input.connectionRequest = decodeStringBytes(field.payload)
@@ -7061,6 +7092,12 @@ proc buildPatchBinary(includeEditableFields: bool, dirtyMask: uint32,
     addPatchBoolField(fields, fldShowSettings, gShowSettings)
     addPatchStringField(fields, fldSettingsError, gRuntime.settingsError)
 
+  if (dirtyMask and (dmSettings or dmSettingsOptions)) != 0:
+    addPatchStringField(fields, fldSettingsOptions, $(%*{
+      "seedingDefaults": gRuntime.seedingDefaults,
+      "indexEnabled": gRuntime.indexEnabled,
+      "indexChecks": gRuntime.indexChecksPerMinute,
+      "proxyActive": gRuntime.networkProfile.proxyKind != 0}))
   if (dirtyMask and dmSettings) != 0:
     addPatchStringField(fields, fldIncompleteDir, gRuntime.incompleteDir)
     addPatchStringField(fields, fldCompletedDir, gRuntime.completedDir)
@@ -7443,7 +7480,7 @@ proc addSource(source: string, magnet: bool, folder: string, paused: bool,
     let added = registerTorrent(name, "", paused, priorities,
       torrentPath = path, magnetUri = (if magnet: source else: ""), infoHash = infoHash,
       downloadDir = route.working, volumeId = route.workingVolume,
-      policy = TransferPolicy(tags: tags), probeVolume = probeVolume,
+      policy = gRuntime.seedingDefaults.newTransfer(tags), probeVolume = probeVolume,
       seedSource = seedSource, deferQueue = batch, hashV1 = aliases.v1, hashV2 = aliases.v2,
       privateTorrent = privateTorrent)
     if added < 0: return false
@@ -7861,7 +7898,7 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
     gShowRemoveConfirm = false
 
   of tagSaveSettings:
-    saveFolderSettings(committed)
+    saveFolderSettings(committed, input.settingsEdits)
     markDirty(dmDialogs or dmStatus)
 
   of tagSetBandwidth50:

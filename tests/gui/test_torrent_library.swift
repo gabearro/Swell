@@ -1833,6 +1833,7 @@ struct TorrentLibraryTests {
         try! testMountedPeerUpdates()
         testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
+        testSettingsBridge()
         testActivityBridge()
         testBridgeDialogInputs()
         testConnectionSettings()

@@ -22,6 +22,11 @@ type
     name*: string
     days*, start*, finish*, download*, upload*: int
 
+  SeedingDefaults* = object
+    protectLastSeed*: bool = true
+    seedRatio*: float
+    seedMinutes*, seedHealthyCopies*: int
+
 const
   # Never reinterpret a missing setting in an existing library as a
   # request for today's limits. The CLI shares the rate and peer settings.
@@ -109,6 +114,21 @@ proc withLimits*(policy: TransferPolicy, node: JsonNode): TransferPolicy =
   if result.seedRatio != policy.seedRatio or result.seedMinutes != policy.seedMinutes or
       result.seedHealthyCopies != policy.seedHealthyCopies:
     result.seedGoalMet = false
+
+proc parseSeedingDefaults*(node: JsonNode): SeedingDefaults =
+  ## Validate the same ranges as Transfer Limits. Defaults never inherit
+  ## elapsed time, temporary limits, overrides or completion flags.
+  if node == nil or node.kind != JObject or node.len != 4 or
+      not node.hasKey("protectLastSeed") or not node.hasKey("seedRatio") or
+      not node.hasKey("seedMinutes") or not node.hasKey("seedHealthyCopies"):
+    raise newException(ValueError, "Check the seeding defaults.")
+  let policy = TransferPolicy().withLimits(node)
+  SeedingDefaults(protectLastSeed: policy.protectLastSeed, seedRatio: policy.seedRatio,
+                  seedMinutes: policy.seedMinutes, seedHealthyCopies: policy.seedHealthyCopies)
+
+func newTransfer*(defaults: SeedingDefaults, tags: string): TransferPolicy =
+  TransferPolicy(tags: tags, protectLastSeed: defaults.protectLastSeed, seedRatio: defaults.seedRatio,
+                 seedMinutes: defaults.seedMinutes, seedHealthyCopies: defaults.seedHealthyCopies)
 
 proc parsePolicy*(node: JsonNode, position: int): TransferPolicy =
   # Older sessions have no switch. A Nim return slot may be zero-filled

@@ -3,21 +3,27 @@ import SwiftUI
 struct PortMappingSettings: View {
     @ObservedObject var store: GUIStore
 
+    // A grouped form can expose only the second Text as the switch's name.
+    // Keep the name stable when the mapping status changes the explanation.
+    private func preference(_ title: LocalizedStringKey, isOn: Binding<Bool>, hint: String) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title)
+            Text(hint).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityLabel(Text(title))
+        .accessibilityHint(hint)
+    }
+
     var body: some View {
         let state = store.state
         let detected = gatewayDetected(state.natProtocol)
         let mapping = state.mappingStatus
         Form {
             Section {
-                Toggle(isOn: $store.state.incomingPeersEnabled) {
-                    Text("Accept incoming connections")
-                    Text("Turning this off closes the TCP listener and declines WebRTC offers. Existing peers stay connected. Incoming uTP requires a confirmed hole punch.")
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Toggle(isOn: $store.state.portMappingEnabled) {
-                    Text("Automatic port mapping")
-                    Text(state.mappingPreferenceHint).fixedSize(horizontal: false, vertical: true)
-                }
+                preference("Accept incoming connections", isOn: $store.state.incomingPeersEnabled,
+                           hint: "Turning this off closes the TCP listener and declines WebRTC offers. Existing peers stay connected. Incoming uTP requires a confirmed hole punch.")
+                preference("Automatic port mapping", isOn: $store.state.portMappingEnabled,
+                           hint: state.mappingPreferenceHint)
             }
             .toggleStyle(.switch)
 

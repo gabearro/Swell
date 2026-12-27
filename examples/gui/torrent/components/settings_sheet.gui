@@ -1,4 +1,4 @@
-// The AppKit settings window owns category selection and its native toolbar.
+// The AppKit settings window owns category selection and the sidebar.
 // All panes share one draft and the same Save and Cancel actions.
 component SettingsSheet(isDark: Bool) {
   TorrentSettings(store: store)
