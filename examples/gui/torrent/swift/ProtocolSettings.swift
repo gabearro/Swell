@@ -212,7 +212,8 @@ struct TorrentSettings: View {
         let live = draft.bandwidth
         return Form {
             Section {
-                Picker("Profile", selection: Binding(get: { draft.value.profile }, set: draft.selectProfile)) {
+                // Swift 6.3 crashes generating the actor-isolated setter for a direct method reference.
+                Picker("Profile", selection: Binding(get: { draft.value.profile }, set: { draft.selectProfile($0) })) {
                     Text("Settings and Schedule").tag("automatic")
                     ForEach(live.choices) { choice in
                         Text(choice.name).tag(choice.key)
