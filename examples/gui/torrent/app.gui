@@ -21,7 +21,7 @@ app Swell {
     // and services keep the complete published state.
     scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,SelectedOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
-    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,addSwarmJSON,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
 
     color.accent = "#0A84FF"
@@ -294,6 +294,7 @@ app Swell {
     natIpv6Firewall: String = ""
     natInbound4: String = ""
     natInbound6: String = ""
+    addSwarmJSON: String = ""
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -388,6 +389,7 @@ app Swell {
       set addPreviewSource = ""
       set addPreviewJSON = ""
       set addPreviewError = ""
+      set addSwarmJSON = ""
       set addError = ""
       set addDownloadDir = downloadDir
       set addPaused = false
@@ -448,6 +450,7 @@ app Swell {
       set addPreviewSource = ""
       set addPreviewJSON = ""
       set addPreviewError = ""
+      set addSwarmJSON = ""
       set addMagnetLink = ""
       set addError = ""
       set addTorrentPath = path

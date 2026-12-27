@@ -322,17 +322,87 @@ struct ComposerSeed {
     }
 }
 
+/// A tracker and the DHT can describe the same participants. Pick one
+/// complete estimate, keeping the other available for the source breakdown.
+struct ComposerSwarm: Decodable, Equatable {
+    enum State: String, Decodable {
+        case checking, finished, disabled, unsupported, unavailable, interrupted
+        case privateTorrent = "private"
+    }
+
+    struct Estimate: Equatable {
+        let source: String
+        let seeds: Int
+        let downloading: Int
+        var total: Int { seeds + downloading }
+        var breakdown: String {
+            "\(seeds.formatted()) \(seeds == 1 ? "seed" : "seeds") · \(downloading.formatted()) downloading"
+        }
+    }
+
+    let state: State
+    let trackerReplies, trackerSeeds, trackerPeers: Int?
+    let dhtReplies, dhtSeeds, dhtPeers, observed: Int?
+
+    var estimates: [Estimate] {
+        guard state == .checking || state == .finished else { return [] }
+        var values = [Estimate]()
+        func add(_ name: String, _ replies: Int?, _ seeds: Int?, _ peers: Int?) {
+            guard (replies ?? 0) > 0, let seeds, let peers,
+                  UInt32(exactly: seeds) != nil, UInt32(exactly: peers) != nil else { return }
+            values.append(Estimate(source: name, seeds: seeds, downloading: peers))
+        }
+        add("Tracker", trackerReplies, trackerSeeds, trackerPeers)
+        add("DHT", dhtReplies, dhtSeeds, dhtPeers)
+        return values
+    }
+
+    var best: Estimate? { estimates.max { $0.total < $1.total } }
+
+    var summary: String {
+        switch state {
+        case .privateTorrent: return "Private torrent · check skipped"
+        case .disabled: return "Disabled in Settings"
+        case .unsupported: return "No supported swarm sources"
+        case .interrupted: return "Check interrupted"
+        case .unavailable: return "Estimate unavailable"
+        case .checking, .finished:
+            // Some DHT nodes only supply contacts, without a seed/peer split.
+            if let observed, observed > (best?.total ?? 0) {
+                return "At least \(observed.formatted()) \(observed == 1 ? "peer" : "peers") seen · DHT"
+            }
+            if let best {
+                let count = best.total == 1 ? "1 peer" : "\(best.total.formatted()) peers"
+                return "≈ \(count) · \(best.breakdown) · \(best.source)"
+            }
+            return state == .checking ? "Checking…" : "Estimate unavailable"
+        }
+    }
+
+    var explanation: String {
+        var lines = estimates.map { "\($0.source) · \($0.breakdown)" }
+        if (state == .checking || state == .finished), let observed, observed > 0 {
+            lines.append("Distinct DHT contacts · \(observed.formatted())")
+        }
+        if lines.isEmpty { return summary }
+        lines.append("Sources can overlap and counts may be out of date. Swell shows the largest estimate.")
+        return lines.joined(separator: "\n")
+    }
+}
+
 @MainActor
 final class ComposerReview: ObservableObject {
     @Published private(set) var source = ""
     private(set) var created: ComposerSeed?
     @Published private(set) var pending = false
+    @Published private(set) var swarm: ComposerSwarm?
     @Published private(set) var error = ""
     @Published private(set) var searching = false
     @Published var query = "" {
         didSet { search() }
     }
     private(set) var files: ComposerFiles?
+    private var automatic: Task<Void, Never>?
     private var decoding: Task<Void, Never>?
     private var filtering: Task<Void, Never>?
     private let dispatch: @MainActor (GUIStore, GUIAction) -> Void
@@ -389,21 +459,44 @@ final class ComposerReview: ObservableObject {
         store.state.addError = ""
         store.state.addFilePriorities = ""
         clearResponse(in: store)
-        if !store.state.addTorrentPath.isEmpty { request(in: store) }
+        swarm = nil
+        resume(in: store)
+    }
+
+    func resume(in store: GUIStore) {
+        guard !source.isEmpty, files == nil, !pending, automatic == nil,
+              source == Self.input(store.state) else { return }
+        if !store.state.addTorrentPath.isEmpty {
+            request(in: store)
+            return
+        }
+        // Validate the topic before starting network work and let a paste or
+        // a series of edits settle into a single request.
+        guard TorrentFeed.magnetKey(source, maxBytes: 65_536) != nil else { return }
+        automatic = Task { [weak self, weak store, source] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard !Task.isCancelled, let self, let store, self.source == source else { return }
+            self.automatic = nil
+            self.request(in: store)
+        }
     }
 
     private func clearResponse(in store: GUIStore) {
         store.state.addPreviewSource = ""
         store.state.addPreviewJSON = ""
         store.state.addPreviewError = ""
+        store.state.addSwarmJSON = ""
     }
 
     func request(in store: GUIStore) {
         guard !source.isEmpty, source == Self.input(store.state), !pending else { return }
+        automatic?.cancel()
+        automatic = nil
         if store.state.addTorrentPath.isEmpty { store.state.addMagnetLink = source }
         clearResponse(in: store)
         store.state.addError = ""
         error = ""
+        swarm = nil
         pending = true
         dispatch(store, .previewTorrent)
         acceptResponse(in: store)
@@ -411,7 +504,10 @@ final class ComposerReview: ObservableObject {
 
     func cancel(in store: GUIStore) {
         if !store.state.addSeedSource.isEmpty { store.state.addSeedSource = "" }
-        let requested = pending
+        automatic?.cancel()
+        automatic = nil
+        let requested = pending || swarm?.state == .checking
+        if swarm?.state == .checking { swarm = nil }
         pending = false
         if filtering != nil { query = "" }
         decoding?.cancel()
@@ -424,12 +520,16 @@ final class ComposerReview: ObservableObject {
 
     func stop(in store: GUIStore) {
         cancel(in: store)
-        if !store.state.addTorrentPath.isEmpty { error = "Reading the file list was stopped." }
+        error = store.state.addTorrentPath.isEmpty ? "Metadata lookup stopped." : "Reading the file list was stopped."
     }
 
     func acceptResponse(in store: GUIStore) {
-        guard pending, decoding == nil, store.state.addPreviewSource == source,
-              Self.input(store.state) == source else { return }
+        guard store.state.addPreviewSource == source, Self.input(store.state) == source else { return }
+        if (pending || swarm?.state == .checking), !store.state.addSwarmJSON.isEmpty {
+            swarm = try? JSONDecoder().decode(ComposerSwarm.self, from: Data(store.state.addSwarmJSON.utf8))
+            store.state.addSwarmJSON = ""
+        }
+        guard pending, decoding == nil else { return }
         if !store.state.addPreviewError.isEmpty {
             error = store.state.addPreviewError
             pending = false
@@ -480,13 +580,15 @@ final class ComposerReview: ObservableObject {
     }
 
     func canSubmit(_ state: GUIState) -> Bool {
-        !source.isEmpty && source == Self.input(state) && !pending &&
-            (state.addTorrentPath.isEmpty || files != nil) &&
+        !source.isEmpty && source == Self.input(state) &&
+            (state.addTorrentPath.isEmpty || (!pending && files != nil)) &&
             (files?.selectedCount != 0 || created?.mode(in: state) != nil)
     }
 
     func submit(in store: GUIStore) {
         guard canSubmit(store.state) else { return }
+        automatic?.cancel()
+        automatic = nil
         let seed = created?.mode(in: store.state) ?? ""
         let chosenFolder = store.state.addDownloadDir
         if !seed.isEmpty, let created { store.state.addDownloadDir = created.parent }
@@ -774,13 +876,21 @@ struct TorrentComposer: View {
         .frame(minWidth: 560, idealWidth: 640, maxWidth: 800, alignment: .leading)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .environmentObject(panels)
-        .onChange(of: source, initial: true) { _, value in review.changeSource(value, in: store) }
+        .onChange(of: source, initial: true) { _, value in
+            if !creating { review.changeSource(value, in: store) }
+        }
         .onChange(of: store.state.addPreviewSource) { _, _ in review.acceptResponse(in: store) }
         .onChange(of: store.state.addPreviewJSON) { _, _ in review.acceptResponse(in: store) }
         .onChange(of: store.state.addPreviewError) { _, _ in review.acceptResponse(in: store) }
+        .onChange(of: store.state.addSwarmJSON) { _, _ in review.acceptResponse(in: store) }
         .onChange(of: creating) { _, active in
-            if active { review.cancel(in: store) }
-            else if !path.isEmpty && review.files == nil { review.request(in: store) }
+            // A completed file list is bound to the reviewed hash in the
+            // bridge. Keep that binding while finishing a short swarm check.
+            if active {
+                if review.files == nil { review.cancel(in: store) }
+            }
+            else if review.source != source { review.changeSource(source, in: store) }
+            else { review.resume(in: store) }
         }
         .onDisappear {
             review.cancel(in: store)
@@ -852,21 +962,29 @@ struct TorrentComposer: View {
                     Spacer()
                     Button("Stop") { review.stop(in: store) }
                 }
-            } else if path.isEmpty && review.files == nil && !source.isEmpty {
-                HStack(spacing: 12) {
-                    Button("Fetch File List") { review.request(in: store) }
-                    Text("Checks the cache, then tries public HTTPS sources and peers. You can also add the magnet now.")
-                        .font(.callout).foregroundStyle(.secondary)
+            }
+            if let swarm = review.swarm {
+                HStack(spacing: 8) {
+                    if swarm.state == .checking && !review.pending {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "person.3").accessibilityHidden(true)
+                    }
+                    Text("Swarm").fontWeight(.medium)
+                    Text(swarm.summary)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .font(.callout)
+                .accessibilityElement(children: .combine)
+                .help(swarm.explanation)
             }
             if !review.error.isEmpty {
                 HStack(spacing: 12) {
                     TorrentSheetIssue(message: review.error)
-                    if !path.isEmpty {
-                        Spacer(minLength: 0)
-                        Button("Retry") { review.request(in: store) }
-                    }
+                    Spacer(minLength: 0)
+                    Button("Retry") { review.request(in: store) }
                 }
             }
         }

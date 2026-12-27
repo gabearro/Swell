@@ -82,8 +82,12 @@ proc retirePreview(preview: MetadataPreview, source: string) =
   let generation = preview.generation
   preview.generation = -1
   if source.len > 0 and preview.running != nil and not preview.running.finished:
-    pushEvent(UiEvent(kind: uiPreview, torrentId: -1, metadataGeneration: generation,
-      text: source, text3: "Connection settings changed. Retry the preview."))
+    if not preview.delivered:
+      pushEvent(UiEvent(kind: uiPreview, torrentId: -1, metadataGeneration: generation,
+        text: source, text3: "Connection settings changed. Retry the preview."))
+    if preview.swarmActive:
+      preview.swarm.publishSwarm("interrupted")
+  preview.swarm.stop()
   if preview.current != nil: preview.current.stop()
 
 proc applyRuntimeLimits(queue: TransferCommands, cmd: BridgeCommand) =

@@ -2,9 +2,8 @@
 ## takes a subscription to the app's DHT. Closing the search sheet retires
 ## its polling, not the subscription. All state below belongs to the single
 ## network executor except for the lock-protected private routing keys.
-import std/[json, monotimes, sets, times]
+import std/[deques, json, monotimes, sets, times]
 import cps/[runtime, eventloop, transform]
-import cps/concurrency/channels
 import cps/mt/mtruntime
 import cps/bittorrent/[client, metainfo, ratelimit, utils]
 import ./dht_catalog
@@ -13,20 +12,24 @@ import ./dht_exclusions
 export dht_exclusions
 
 const
-  # A full BEP 51 batch can be retained as 320 bytes of raw keys. Each
-  # resolver holds at most one more key outside the FIFO.
-  IndexQueueCapacity = 16
-  IndexWorkerLimit = 2
+  # At most 2.5 KiB of queued raw hashes. No peer sockets or metainfo
+  # are allocated until a worker has an admission slot.
+  IndexQueueCapacity = 128
+  IndexWorkerLimit = 8
 
 type
   IndexHash = array[20, byte]
+  IndexHeadroom* = proc(): tuple[slots: int, downloading: bool] {.closure.}
   IndexRun = ref object
     stop: CpsVoidFuture
     admitted: HashSet[IndexHash]  # Queued and resolving, across overlapping samples.
     resolving: int
     when declared(DhtSampleLease):
       lease: DhtSampleLease
-      queue: AsyncChannel[IndexHash]
+      queue: Deque[IndexHash]
+      ready: CpsVoidFuture
+      workers, allowed: int
+      headroom: IndexHeadroom
       retryAfter: MonoTime
       cfg: ClientConfig
       bandwidth: BandwidthLimiter
@@ -112,6 +115,36 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
   proc retryDelay(run: IndexRun): int =
     max(0, (run.retryAfter - getMonoTime()).inMilliseconds.int)
 
+  proc signalWorkers(run: IndexRun) =
+    let waiting = run.ready
+    run.ready = newCpsVoidFuture()
+    run.ready.ensureShared()
+    if waiting != nil and not waiting.finished: waiting.complete()
+
+  proc plan(run: IndexRun): tuple[workers, room, intervalMs: int] =
+    # Apply reductions on the next admission. Never discard a metadata
+    # exchange that has already started or evict queued hashes.
+    result.workers = run.workers
+    result.intervalMs = 1000
+    if run.headroom != nil:
+      let budget = run.headroom()
+      result.workers = min(result.workers, max(0, budget.slots) div run.cfg.maxPeers)
+      if budget.downloading:
+        result.workers = min(result.workers, IndexWorkerLimit div 2)
+        result.intervalMs = 2000
+    if run.bandwidth != nil:
+      let down = run.bandwidth.effectiveRate(Download)
+      if down > 0 and down < 512 * 1024:
+        result.workers = min(result.workers, max(1, down.int div (64 * 1024)))
+      if run.bandwidth.hasBandwidthWaiters(Download) or run.bandwidth.hasBandwidthWaiters(Upload):
+        result.workers = min(result.workers, 1)
+        result.intervalMs = 6000
+    let capacity = min(IndexQueueCapacity, result.workers * 16)
+    result.room = max(0, capacity - run.queue.len)
+    if result.room == 0: result.intervalMs = 1000
+    elif result.room <= capacity div 4: result.intervalMs = max(result.intervalMs, 4000)
+    elif result.room <= capacity div 2: result.intervalMs = max(result.intervalMs, 2000)
+
   proc resolveOne(index: DhtIndex, run: IndexRun, target: IndexHash): CpsVoidFuture {.cps.} =
     inc run.resolving
     try:
@@ -138,31 +171,39 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
       run.admitted.excl(target)
 
   proc resolveQueue(index: DhtIndex, run: IndexRun): CpsVoidFuture {.cps.} =
-    # Each worker takes the next key as soon as its own probe finishes.
-    # A peer withholding metadata cannot occupy both slots.
+    # The network executor owns the queue. Park excess workers without a
+    # timer. A finishing worker can immediately claim the next hash.
     while not run.stop.finished and run.lease.active:
-      var target: IndexHash
-      try:
-        target = await run.queue.recv()
-      except ChannelClosed:
-        break
-      # A sibling write may extend the backoff while this worker sleeps.
-      while not run.stop.finished and run.lease.active:
-        let delay = run.retryDelay()
-        if delay == 0: break
+      if run.queue.len > 0 and run.resolving < run.allowed:
+        # A transfer may have started while a sample or disk read was
+        # pending. Check for lost headroom before claiming the next hash.
+        run.allowed = min(run.allowed, run.plan().workers)
+      if run.queue.len == 0 or run.resolving >= run.allowed:
+        await run.ready
+        continue
+      let delay = run.retryDelay()
+      if delay > 0:
         await sleepOrSignal(delay, run.stop)
-      if run.stop.finished or not run.lease.active: break
+        continue
+      let target = run.queue.popFirst()
       await index.resolveOne(run, target)
 
   proc enqueue(run: IndexRun, missing: seq[IndexHash]) =
+    let before = run.queue.len
     for key in missing:
-      if run.stop.finished: break
-      if key in run.admitted: continue
-      # A handoff can run the resolver inline, including its final release.
-      run.admitted.incl(key)
-      if not run.queue.trySend(key):
-        run.admitted.excl(key)
-        break
+      if run.stop.finished or run.queue.len >= IndexQueueCapacity: break
+      if not run.admitted.containsOrIncl(key): run.queue.addLast(key)
+    if run.queue.len > before: run.signalWorkers()
+
+  proc requestSample(run: IndexRun, room, intervalMs: int): CpsFuture[seq[IndexHash]] =
+    when compiles(run.lease.sampleInfohashBatch(room, minIntervalMs = intervalMs)):
+      run.lease.sampleInfohashBatch(room, minIntervalMs = intervalMs)
+    else:
+      run.lease.sampleInfohashBatch(room)
+
+  when not declared(waitForSampleBootstrap):
+    proc waitForSampleBootstrap(lease: DhtSampleLease): CpsVoidFuture =
+      completedVoidFuture()
 
   proc collect(index: DhtIndex, run: IndexRun, previous: CpsVoidFuture): CpsVoidFuture {.cps.} =
     if previous != nil: await waitAll(previous)
@@ -170,23 +211,37 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
     var workers: seq[CpsVoidFuture]
     try:
       run.lease = run.cfg.sharedDht.openDhtSampleLease()
+      # Start when the DHT has routes. An offline network needs no
+      # polling from the worker pool.
+      await run.lease.waitForSampleBootstrap()
       # The producer and workers share one DHT lease and bandwidth budget.
       # Only hashes wait in the queue, never metadata or open peer sockets.
-      for i in 0 ..< min(IndexWorkerLimit, run.cfg.maxPeers):
+      run.signalWorkers()
+      for i in 0 ..< run.workers:
         workers.add(index.resolveQueue(run))
       while not run.stop.finished and run.lease.active:
-        let room = IndexQueueCapacity - run.queue.len
-        if room > 0 and run.retryDelay() == 0:
+        let started = getMonoTime()
+        let budget = run.plan()
+        let increased = budget.workers > run.allowed
+        run.allowed = budget.workers
+        if increased and run.queue.len > 0: run.signalWorkers()
+        if budget.room > 0 and run.retryDelay() == 0:
           # Ask only for hashes that can be admitted. The service enforces
-          # endpoint cooldowns and pacing independently of this local poll.
-          let sample = await run.lease.sampleInfohashBatch(room)
+          # endpoint cooldowns and pacing across every lease.
+          let sample = await run.requestSample(budget.room, budget.intervalMs)
           if run.stop.finished or not run.lease.active: break
           if sample.len > 0:
             index.sampled += sample.len
             let missing = await unknownKeys(index.path, sample, index.exclusions)
             if run.stop.finished or not run.lease.active: break
             run.enqueue(missing)
-        await sleepOrSignal(max(2500, run.retryDelay()), run.stop)
+        # Count network and catalog time toward the interval. A slow
+        # reply shouldn't require a second full wait before useful work.
+        let elapsed = (getMonoTime() - started).inMilliseconds.int
+        # Revisit admission even when the network deadline is further
+        # away. The engine enforces the full interval across all leases.
+        let delay = clamp(budget.intervalMs - elapsed, 100, 1000)
+        await sleepOrSignal(max(delay, run.retryDelay()), run.stop)
       if not run.stop.finished: index.problem = "DHT is unavailable. Pause and resume indexing to retry."
     except CatchableError:
       if not run.stop.finished: index.problem = "Couldn’t update the index. Pause and resume indexing to retry."
@@ -194,20 +249,21 @@ when declared(DhtSampleLease) and declared(newDhtMetadataClient):
       # Close parked receives and stop in-flight probes before retiring the
       # generation. Pause, clear and route changes also wait for disk writes.
       if not run.stop.finished: run.stop.complete()
-      run.queue.close()
+      run.signalWorkers()
       await waitAll(workers)
       if run.lease != nil: await waitAll(run.lease.close())
       if index.current == run: index.current = nil
 
-  proc startIndex*(index: DhtIndex, cfg: ClientConfig, bandwidth: BandwidthLimiter = nil) =
+  proc startIndex*(index: DhtIndex, cfg: ClientConfig, bandwidth: BandwidthLimiter = nil,
+                   headroom: IndexHeadroom = nil) =
     let previous = index.stopIndex()
     if not index.enabled or index.unavailable.len > 0 or not cfg.enableDht or cfg.sharedDht == nil or
         cfg.route.isProxied or cfg.maxPeers <= 0: return
     index.problem = ""
-    let run = IndexRun(stop: newCpsVoidFuture(), cfg: cfg, bandwidth: bandwidth,
-                       queue: newAsyncChannel[IndexHash](IndexQueueCapacity))
+    let run = IndexRun(stop: newCpsVoidFuture(), cfg: cfg, bandwidth: bandwidth, headroom: headroom)
     run.stop.ensureShared()
-    run.cfg.maxPeers = min(2, cfg.maxPeers)
+    run.cfg.maxPeers = if cfg.maxPeers < 4: 1 else: 2
+    run.workers = min(IndexWorkerLimit, cfg.maxPeers div run.cfg.maxPeers)
     index.current = run
     index.barrier = index.collect(run, previous)
 

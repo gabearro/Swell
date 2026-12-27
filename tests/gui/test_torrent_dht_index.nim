@@ -7,6 +7,7 @@ import cps/io/[udp, streams, buffered]
 import cps/bittorrent/[bencode, dht, peer_protocol]
 import cps/bittorrent/sha1 as digests
 import ../../examples/gui/torrent/dht_catalog
+import ../../examples/gui/torrent/dht_resolver
 
 const Loopback = "127.0.0.1"
 
@@ -194,7 +195,7 @@ proc catalogLifecycle(path: string): CpsVoidFuture {.cps.} =
 when declared(startIndex):
   type RootScript = ref object
     sampled, later, lookups, held: seq[NodeId]
-    heldPort: uint16
+    heldPort, fallbackPort: uint16
     invalid, samples: int
 
   proc serve(socket: UdpSocket, peerPort: uint16, script: RootScript, nodeIndex = 42) =
@@ -220,7 +221,9 @@ when declared(startIndex):
         of "get_peers":
           script.lookups.add(query.infoHash)
           if query.scrape: inc script.invalid
-          let port = if query.infoHash in script.held: script.heldPort else: peerPort
+          let port = if query.infoHash in script.held: script.heldPort
+                     elif script.fallbackPort > 0 and script.lookups.len > 3: script.fallbackPort
+                     else: peerPort
           response = encodeGetPeersResponse(id, node, "token", peers = @[(Loopback, port)])
         else:
           inc script.invalid
@@ -235,7 +238,8 @@ when declared(startIndex):
     let data = await reader.readExact(size)
     return decodeMessage(data)
 
-  proc answer(server: TcpListener, raw: string, keys: DhtExclusions, blockKey: NodeId): CpsVoidFuture {.cps.} =
+  proc answer(server: TcpListener, raw: string, keys: DhtExclusions, blockKey: NodeId,
+              delayMs = 0, drop = false): CpsVoidFuture {.cps.} =
     let connection = await server.accept()
     let stream = connection.AsyncStream
     let reader = newBufferedReader(stream, 4096)
@@ -251,11 +255,60 @@ when declared(startIndex):
     await stream.write(encodeMessage(extendedMsg(0, encodeExtHandshake(reg, raw.len))))
     let request = await reader.frame()
     doAssert decodeMetadataMsg(request.extPayload).msgType == mtRequest
+    if delayMs > 0: await cpsSleep(delayMs)
+    if drop:
+      stream.close()
+      return
     await stream.write(encodeMessage(extendedMsg(remote, encodeMetadataData(0, raw.len, raw))))
     let eof = reader.readExact(1)
     await waitAllOrTimeout([eof], 2000)
     doAssert eof.finished and (eof.hasError or eof.read().len == 0)
     stream.close()
+
+  when declared(scrapeDhtSwarm):
+    proc checkProbeFallback(): CpsVoidFuture {.cps.} =
+      # Each half of the shortlist knows a different metadata peer.
+      # A responsive first peer saves half the queries. Losing that peer
+      # while a block is outstanding must still reach the second group.
+      let first = tcpListen(Loopback, 0)
+      let backup = tcpListen(Loopback, 0)
+      let script = RootScript(fallbackPort: backup.localPort.uint16)
+      var nodes: seq[DhtNode]
+      var sockets: seq[UdpSocket]
+      for i in 1..6:
+        let socket = newUdpSocket()
+        socket.bindAddr(Loopback, 0)
+        sockets.add(socket)
+        nodes.add(DhtNode(id: sampleKey(i), ip: Loopback, port: socket.localPort.uint16))
+        socket.serve(first.localPort.uint16, script, i)
+      let service = newDhtService(bindAddress = Loopback, bootstrapNodes = nodes)
+      let lease = service.openDhtSampleLease()
+      while not service.dhtHealth.ready or service.dhtHealth.nodes4 < 6: await cpsSleep(10)
+      let stop = newCpsVoidFuture()
+      var cfg = defaultConfig()
+      cfg.sharedDht = service
+      cfg.encryptionMode = emPreferPlaintext
+      cfg.maxPeers = 2
+      for drop in [false, true]:
+        script.lookups.setLen(0)
+        let raw = infoBytes(if drop: "Fallback" else: "First")
+        let probe = resolveDhtMetadata(digests.sha1(raw), cfg, stop, 5000)
+        await first.answer(raw, nil, default(NodeId), 450, drop)
+        doAssert script.lookups.len == 3
+        if drop: await backup.answer(raw, nil, default(NodeId))
+        let meta = await probe
+        doAssert meta != nil and meta.info.infoHash == digests.sha1(raw)
+        doAssert script.lookups.len == (if drop: 6 else: 3)
+      doAssert script.invalid == 0
+      await lease.close()
+      await service.shutdown()
+      doAssert service.dhtHealth.pending == 0
+      for socket in sockets:
+        socket.cancelOnRecv()
+        socket.close()
+      first.close()
+      backup.close()
+      echo "PASS: an active metadata request defers redundant queries and a lost source resumes discovery"
 
   proc checkPreviewBudget(cfg: ClientConfig): CpsVoidFuture {.cps.} =
     let parent = gSharedBandwidthLimiter
@@ -363,6 +416,64 @@ when declared(startIndex):
     peer.close()
     echo "PASS: isolated DHT probes skip private aliases and pending keys, and persist only public metadata"
 
+  type Load = ref object
+    available: int
+    downloading: bool
+
+  proc headroom(load: Load): IndexHeadroom =
+    result = proc(): tuple[slots: int, downloading: bool] =
+      (load.available, load.downloading)
+
+  proc checkAdaptive(path: string): CpsVoidFuture {.cps.} =
+    let node = newUdpSocket()
+    node.bindAddr(Loopback, 0)
+    let service = newDhtService(bindAddress = Loopback,
+      bootstrapNodes = @[DhtNode(ip: Loopback, port: node.localPort.uint16)])
+    let server = tcpListen(Loopback, 0)
+    let script = RootScript()
+    for i in 1..16: script.sampled.add(sampleKey(i))
+    node.serve(server.localPort.uint16, script)
+    let load = Load()
+    let index = newDhtIndex(path, true)
+    var cfg = defaultConfig()
+    cfg.sharedDht = service
+    cfg.maxPeers = 50
+    cfg.encryptionMode = emPreferPlaintext
+    index.startIndex(cfg, headroom = load.headroom())
+    while not service.dhtHealth().ready: await cpsSleep(10)
+    await cpsSleep(250)
+    doAssert script.samples == 0 and index.indexStatus()["pending"].getInt == 0
+    load.available = 16
+    load.downloading = true
+    var held: seq[TcpStream]
+    for i in 0 ..< 4:
+      let next = await server.accept()
+      held.add(next)
+    doAssert index.indexStatus()["resolving"].getInt == 4
+    load.downloading = false
+    for i in 4 ..< 8:
+      let next = await server.accept()
+      held.add(next)
+    doAssert index.indexStatus()["resolving"].getInt == 8
+    # Keep the existing connections open as the available budget drops.
+    # Replacements may start only after foreground traffic releases slots.
+    load.available = 0
+    doAssert index.indexStatus()["resolving"].getInt == 8
+    for socket in held: socket.close()
+    while index.indexStatus()["resolving"].getInt > 0: await cpsSleep(10)
+    doAssert index.indexStatus()["pending"].getInt == 8
+    load.available = 2
+    let replacement = await server.accept()
+    doAssert index.indexStatus()["resolving"].getInt == 1
+    await index.stopIndex()
+    replacement.close()
+    await service.shutdown()
+    doAssert script.samples == 1 and script.invalid == 0 and service.dhtHealth().pending == 0
+    server.close()
+    node.cancelOnRecv()
+    node.close()
+    echo "PASS: index pauses at zero headroom, scales from four to eight probes and resumes within budget"
+
   proc nextSampleDue(service: DhtService) =
     # Advance only this isolated service's next poll. Leave both contacts'
     # advertised cooldowns intact so the other contact must supply batch two.
@@ -399,6 +510,7 @@ when declared(startIndex):
     index.startIndex(cfg)
     doAssert not index.indexStatus()["running"].getBool and script.samples == 0
     cfg.route = NetworkRoute()
+    cfg.maxPeers = 4 # Two concurrent probes with room for two endpoints each.
     index.startIndex(cfg)
     let parked = await waiting.accept()
     let slow = newBufferedReader(parked.AsyncStream, 4096)
@@ -419,13 +531,13 @@ when declared(startIndex):
     doAssert before["count"].getInt == 2 and before["resolving"].getInt == 2
     doAssert before["pending"].getInt == 14 and before["sampled"].getInt == 16
     service.nextSampleDue()
-    # Both resolvers are parked but the sampler can fill the four remaining
-    # FIFO slots. It must not issue another peer lookup or consume extra keys.
-    while index.indexStatus()["pending"].getInt < 18: await cpsSleep(10)
+    # Both resolvers are parked but the sampler can take a full second
+    # response without issuing a third peer lookup.
+    while index.indexStatus()["pending"].getInt < 30: await cpsSleep(10)
     let status = index.indexStatus()
     doAssert script.samples == 2 and script.invalid == 0
-    doAssert status["sampled"].getInt == 20 and status["resolving"].getInt == 2
-    doAssert status["pending"].getInt == 18 and status["nodes"].getInt == 2
+    doAssert status["sampled"].getInt == 32 and status["resolving"].getInt == 2
+    doAssert status["pending"].getInt == 30 and status["nodes"].getInt == 2
     doAssert status["nodes4"].getInt == 2 and status["nodes6"].getInt == 0
     when compiles(service.dhtHealth().recentContacts):
       doAssert status["recentContacts"].getInt == 2
@@ -458,7 +570,7 @@ when declared(startIndex):
     b.cancelOnRecv()
     a.close()
     b.close()
-    echo "PASS: a blocked peer permits two verified results and a second sample, with 16 queued hashes and two probes"
+    echo "PASS: a blocked peer permits two verified results and a second sample, with 28 queued hashes and two probes"
 
 proc main() =
   let root = createTempDir("cps-index-test-", "").expandFilename
@@ -484,6 +596,13 @@ proc main() =
       let pipeline = withTimeout(checkPipeline(root / "pipeline.sqlite"), 12000)
       runCps(pipeline)
       pipeline.read()
+      when declared(checkProbeFallback):
+        let adaptive = withTimeout(checkAdaptive(root / "adaptive.sqlite"), 15000)
+        runCps(adaptive)
+        adaptive.read()
+        let backup = withTimeout(checkProbeFallback(), 10000)
+        runCps(backup)
+        backup.read()
   finally:
     shutdownMtRuntime(loop)
     gEventLoopRunning = false

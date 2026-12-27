@@ -166,8 +166,8 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
         return url
     }
 
-    private static func magnetKey(_ raw: String) -> String? {
-        guard raw.utf8.count <= 8192, raw.lowercased().hasPrefix("magnet:?"),
+    static func magnetKey(_ raw: String, maxBytes: Int = 8192) -> String? {
+        guard raw.utf8.count <= maxBytes, raw.prefix(8).lowercased() == "magnet:?",
               let items = URLComponents(string: raw)?.queryItems else { return nil }
         for item in items where item.name.lowercased() == "xt" {
             guard let xt = item.value?.lowercased() else { continue }

@@ -1,14 +1,14 @@
-version = "1.1.4"
+version = "1.1.5"
 author = "Gabriel Arrouye"
 description = "Swell is a native macOS app built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"
 srcDir = "."
-skipDirs = @["tests", "benchmarks", ".github", "scripts"]
+skipDirs = @["tests", "benchmarks", ".github", "scripts", "docs"]
 
 requires "nim >= 2.0.0"
 requires "https://github.com/gabearro/cps-runtime == 2.1.4"
 requires "https://github.com/gabearro/cps-tls == 2.1.4"
-requires "https://github.com/gabearro/cps-bittorrent == 1.1.4"
+requires "https://github.com/gabearro/cps-bittorrent == 1.1.5"
 requires "https://github.com/gabearro/cps-native-gui == 1.1.0"
 
 import std/strutils

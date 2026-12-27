@@ -19,6 +19,7 @@ extension TorrentLibraryTests {
         drafts.state.addDownloadDir = "/Elsewhere"
         precondition(CompletionFolders(drafts.state, readOnly: false) == nil)
         testPreviewLifecycle()
+        try testAutomaticSwarmPreview()
         try testCreatedSeed()
         try testTorrentCreation()
         precondition(TorrentCreator().format == .v1)
@@ -156,7 +157,7 @@ extension TorrentLibraryTests {
         review.request(in: store)
         review.request(in: store)
         precondition(commands == ["preview"] && store.state.addMagnetLink == first)
-        precondition(!review.canSubmit(store.state))
+        precondition(review.pending && review.canSubmit(store.state))
         store.state.addMagnetLink = second
         review.changeSource(second, in: store)
         review.request(in: store)
@@ -184,6 +185,77 @@ extension TorrentLibraryTests {
         review.request(in: store)
         precondition(review.pending && review.error.isEmpty)
         review.cancel(in: store)
+    }
+
+    @MainActor private static func testAutomaticSwarmPreview() throws {
+        let store = GUIStore()
+        var previews = [String]()
+        var cancellations = 0
+        let review = ComposerReview { store, action in
+            switch action {
+            case .previewTorrent: previews.append(store.state.addMagnetLink)
+            case .cancelPreview: cancellations += 1
+            case .addTorrentFromMagnet: break
+            default: preconditionFailure("Unexpected automatic preview action")
+            }
+        }
+        func input(_ text: String) {
+            store.state.addMagnetLink = text
+            review.changeSource(ComposerReview.input(store.state), in: store)
+        }
+        func run(until done: () -> Bool, for timeout: TimeInterval = 2) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !done(), Date() < deadline {
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
+        let first = "magnet:?xt=urn:btih:" + String(repeating: "a", count: 40)
+        let last = "magnet:?dn=X&xt=urn%3Abtmh%3A1220" + String(repeating: "f", count: 64)
+        input(String(first.dropLast()))
+        run(until: { !previews.isEmpty }, for: 0.4)
+        precondition(previews.isEmpty && !review.pending)
+        input(first)
+        input(last)
+        run(until: { review.pending })
+        precondition(previews == [last] && review.pending && review.canSubmit(store.state))
+        store.state.addPreviewSource = first
+        store.state.addSwarmJSON = #"{"state":"private"}"#
+        review.acceptResponse(in: store)
+        precondition(review.swarm == nil)
+        store.state.addPreviewSource = last
+        store.state.addSwarmJSON = #"{"state":"checking","trackerReplies":2,"trackerSeeds":12,"trackerPeers":7}"#
+        store.state.addPreviewJSON = #"{"name":"x","infoHash":"01","files":[{"path":"a","length":1}]}"#
+        review.acceptResponse(in: store)
+        run(until: { !review.pending })
+        precondition(review.files?.name == "x" && review.swarm?.best?.total == 19)
+        review.apply("skip")
+        precondition(!review.canSubmit(store.state))
+        store.state.addPreviewSource = last
+        store.state.addSwarmJSON = #"{"state":"finished","trackerReplies":2,"trackerSeeds":12,"trackerPeers":7,"dhtReplies":3,"dhtSeeds":8,"dhtPeers":18}"#
+        review.acceptResponse(in: store)
+        precondition(review.swarm?.best?.total == 26 && review.swarm?.best?.seeds == 8)
+        precondition(review.swarm?.explanation.contains("Tracker") == true)
+        precondition(review.files?.selectedCount == 0 && !review.canSubmit(store.state))
+        input(first)
+        precondition(review.swarm == nil)
+        review.cancel(in: store)
+        input(last)
+        review.submit(in: store)
+        run(until: { previews.count > 1 }, for: 0.4)
+        precondition(previews == [last] && cancellations == 0)
+
+        func swarm(_ json: String) throws -> ComposerSwarm {
+            try JSONDecoder().decode(ComposerSwarm.self, from: Data(json.utf8))
+        }
+        let zero = try swarm(#"{"state":"finished","trackerReplies":1,"trackerSeeds":0,"trackerPeers":0}"#)
+        let missing = try swarm(#"{"state":"finished","trackerReplies":0,"trackerSeeds":0,"trackerPeers":0}"#)
+        let fallback = try swarm(#"{"state":"finished","observed":5}"#)
+        let invalid = try swarm(#"{"state":"finished","dhtReplies":1,"dhtSeeds":-1,"dhtPeers":7}"#)
+        let hidden = try swarm(#"{"state":"private","dhtReplies":1,"dhtSeeds":2,"dhtPeers":7}"#)
+        precondition(zero.best?.total == 0 && zero.summary != missing.summary)
+        precondition(missing.best == nil && fallback.summary.contains("At least 5"))
+        precondition(invalid.best == nil && hidden.best == nil && hidden.summary.contains("Private"))
+        print("PASS: automatic magnet preview, cancellation, private and empty swarms, overlap and late replies")
     }
 
     private static func testFileSelection() throws {

@@ -1,11 +1,16 @@
 ## Network executor services for adding a torrent and verified-only playback.
 ## Both are cancelable. Late completions carry a generation/token, and cannot
 ## mutate the selected torrent or overwrite a newer sheet's file choices.
+include ./swarm_preview
+
 type
   MetadataPreview = ref object
     generation: int
     current: TorrentClient
     running: CpsVoidFuture
+    latest: BridgeCommand
+    swarm: SwarmPreview
+    delivered: bool
 
   PlaybackService = ref object
     generation: int
@@ -54,11 +59,20 @@ proc previewJSON(info: TorrentInfo, selected: seq[int]): string =
     result.add("\"}")
   result.add("]}")
 
+proc swarmActive(service: MetadataPreview): bool =
+  service.swarm != nil and service.swarm.running != nil and not service.swarm.running.finished
+
 when declared(cekMetadataReady):
-  proc waitForMetadata(tc: TorrentClient): CpsVoidFuture {.cps.} =
+  proc waitForMetadata(tc: TorrentClient, service: MetadataPreview,
+                       cmd: BridgeCommand): CpsVoidFuture {.cps.} =
     var failure = "Could not obtain torrent metadata. Try again or add the magnet directly."
     while true:
       let event = await tc.events.recv()
+      # cekStarted follows the exact HTTPS source check, including its
+      # privacy decision. A peer lookup can now proceed alongside the count.
+      if event.kind == cekStarted and service.swarm == nil and
+          service.generation == cmd.metadataGeneration and not gClosingNetwork:
+        service.swarm = beginSwarm(cmd, tc.metainfo)
       if event.kind == cekMetadataReady: return
       if event.kind == cekError: failure = event.errMsg
       if event.kind == cekStopped: raise newException(ValueError, failure)
@@ -69,10 +83,13 @@ when declared(cekMetadataReady):
     client.bandwidthLimiter = transferBandwidth()
     service.current = client
     let started = client.start()
-    let received = withTimeout(waitForMetadata(client), 45_000)
+    let received = withTimeout(waitForMetadata(client, service, cmd), 45_000)
     await waitAll(received)
     # A stopped announce can take seconds. Protect both identities first.
     cmd.indexExclusions.excludeMetadata(client.metainfo.info)
+    if client.metainfo.info.isPrivate and service.swarm != nil:
+      service.swarm.publishSwarm("private")
+      service.swarm.stop()
     client.stop()
     await waitAll(started)
     if service.current == client: service.current = nil
@@ -94,8 +111,7 @@ proc formatPreview(source: PreparedSource): CpsFuture[string] =
   spawnBlocking(proc(): string {.gcsafe.} =
     previewJSON(source.meta.info, source.magnet.selectedFiles))
 
-proc previewTask(service: MetadataPreview, cmd: BridgeCommand, previous: CpsVoidFuture): CpsVoidFuture {.cps.} =
-  if previous != nil: await waitAll(previous)
+proc previewTask(service: MetadataPreview, cmd: BridgeCommand): CpsVoidFuture {.cps.} =
   if service.generation != cmd.metadataGeneration or gClosingNetwork: return
   var response = UiEvent(kind: uiPreview, torrentId: -1,
                          metadataGeneration: cmd.metadataGeneration, text: cmd.text)
@@ -104,6 +120,7 @@ proc previewTask(service: MetadataPreview, cmd: BridgeCommand, previous: CpsVoid
     if service.generation == cmd.metadataGeneration and not gClosingNetwork and source.meta == nil:
       await previewMagnet(service, cmd, source)
     if source.meta != nil and service.generation == cmd.metadataGeneration and not gClosingNetwork:
+      if service.swarm == nil: service.swarm = beginSwarm(cmd, source.meta[])
       var formatted = await formatPreview(source)
       response.text2 = move formatted
       response.expectedLayout = source.meta.info.magnetCacheKey
@@ -111,13 +128,28 @@ proc previewTask(service: MetadataPreview, cmd: BridgeCommand, previous: CpsVoid
       (response.hashV1, response.hashV2) = verifiedAliases(source.meta.info)
   except CatchableError as err:
     response.text3 = err.msg
-  if service.generation == cmd.metadataGeneration and not gClosingNetwork: pushEvent(move response)
+  if service.generation == cmd.metadataGeneration and not gClosingNetwork:
+    service.delivered = true
+    pushEvent(move response)
+  # Files and choices are already usable while slow scrapes drain.
+  if service.swarmActive: await waitAll(service.swarm.running)
+  service.swarm = nil
+
+proc drainPreviews(service: MetadataPreview): CpsVoidFuture {.cps.} =
+  # Keep one worker and at most one replacement during rapid source edits.
+  while not gClosingNetwork and service.latest.text.len > 0 and
+      service.latest.metadataGeneration == service.generation:
+    let cmd = move(service.latest)
+    await service.previewTask(cmd)
 
 proc schedulePreview(service: MetadataPreview, cmd: BridgeCommand) =
   service.generation = cmd.metadataGeneration
+  service.latest = cmd
+  service.delivered = false
+  service.swarm.stop()
   if service.current != nil: service.current.stop()
-  if cmd.text.len > 0:
-    service.running = previewTask(service, cmd, service.running)
+  if cmd.text.len > 0 and (service.running == nil or service.running.finished):
+    service.running = service.drainPreviews()
 
 proc playbackRead(text: string): PlaybackRead =
   if text.len > 2048: raise newException(ValueError, "Invalid media range.")

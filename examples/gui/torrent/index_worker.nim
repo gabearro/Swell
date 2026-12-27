@@ -1,6 +1,13 @@
 ## Included by bridge.nim on the network executor. A search stays available
 ## when offline or behind a proxy. Only indexing needs a live DHT route.
 
+proc indexHeadroom(): tuple[slots: int, downloading: bool] =
+  result.slots = gPeerBudget.sparePeerSlots()
+  for client in gClients.values:
+    if client.state in {csStarting, csDownloading}:
+      result.downloading = true
+      break
+
 proc configureIndex(index: DhtIndex, snapshot: ClientConfig) =
   # Retire the old lease before attaching a new binding. A profile failure
   # must not silently restart on the default route.
@@ -21,7 +28,7 @@ proc configureIndex(index: DhtIndex, snapshot: ClientConfig) =
         gWorkerNetwork.applyNetwork(cfg, sessionDir.expandTilde)
         cfg.useSharedDht()
         # All concurrent probes share one background allocation.
-        index.startIndex(cfg, transferBandwidth())
+        index.startIndex(cfg, transferBandwidth(), indexHeadroom)
       except CatchableError:
         index.unavailable = "Couldn’t open the DHT. Check your connection settings."
   else:

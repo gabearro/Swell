@@ -3,8 +3,137 @@
 ## -d:testPublicMagnet opts into fetching Sintel's HTTPS metadata only.
 import std/tempfiles
 import cps/bittorrent/sha1 as digests
+import cps/io/buffered
+from cps/io/streams import AsyncStream, write, close
 include ../../examples/gui/torrent/bridge
 include "bridge_actions.nim.inc"
+
+when declared(scrapeDhtSwarm):
+  import cps/io/udp
+  from cps/bittorrent/dht import DhtNode, DhtFilters, decodeDhtMessage, encodePingResponse,
+    encodeFindNodeResponse, encodeGetPeersResponse, addScrapeIp
+
+  proc checkPreviewDhtOnly(): CpsVoidFuture {.cps.} =
+    const local = "127.0.0.1"
+    let node = newUdpSocket()
+    node.bindAddr(local, 0)
+    let root = DhtNode(id: digests.sha1("preview root"), ip: local, port: node.localPort.uint16)
+    let cfg = ClientConfig(enableDht: true, route: NetworkRoute(bindAddress: local))
+    doAssert gDht == nil
+    gDht = newDhtService(bindAddress = local, route = cfg.route, bootstrapNodes = @[root])
+    let cmd = BridgeCommand(text: "trackerless.torrent", config: cfg, metadataGeneration: 33,
+                            indexExclusions: newDhtExclusions())
+    let target = digests.sha1("trackerless fixture")
+    let check = beginSwarm(cmd, TorrentMetainfo(info: TorrentInfo(infoHash: target)))
+    doAssert check.running != nil
+    var answered = false
+    while not answered:
+      let packet = await node.recvFrom(4096)
+      let query = decodeDhtMessage(packet.data)
+      var response: string
+      case query.queryType
+      of "ping": response = encodePingResponse(query.transactionId, root.id)
+      of "find_node": response = encodeFindNodeResponse(query.transactionId, root.id, @[])
+      of "get_peers":
+        doAssert query.scrape and not query.noSeed and query.infoHash == target
+        var counts: DhtFilters
+        counts.peers.addScrapeIp("192.0.2.1")
+        counts.seeds.addScrapeIp("192.0.2.2")
+        counts.seeds.addScrapeIp("192.0.2.3")
+        response = encodeGetPeersResponse(query.transactionId, root.id, "token", filters = counts)
+        answered = true
+      else: doAssert false, "unexpected pre-add DHT query"
+      doAssert node.trySendToAddr(response, local, packet.port)
+    await check.running
+    let events = gEventQueue.drainAll()
+    doAssert events.len >= 3 and events[^1].kind == uiSwarm and events[^1].metadataGeneration == 33
+    let partial = parseJson(events[^2].text2)
+    let summary = parseJson(events[^1].text2)
+    doAssert partial["state"].getStr == "checking" and partial["dhtReplies"].getInt == 1
+    doAssert summary["state"].getStr == "finished" and summary["trackerReplies"].getInt == 0
+    doAssert summary["dhtPeers"].getInt == 1 and summary["dhtSeeds"].getInt == 2
+    doAssert gTorrents.len == 0 and gDht.dhtHealth().pending == 0
+    await gDht.shutdown()
+    gDht = nil
+    node.close()
+    echo "PASS: trackerless Add preview delivers live and final counts from a loopback DHT"
+
+  proc answerScrape(listener: TcpListener): CpsVoidFuture {.cps.} =
+    let socket = await listener.accept()
+    let stream = socket.AsyncStream
+    let reader = newBufferedReader(stream, 4096)
+    let line = await reader.readLine("\r\n")
+    doAssert line.startsWith("GET /scrape?") and "info_hash=" in line
+    doAssert "peer_id=" notin line and "port=" notin line
+    while true:
+      let header = await reader.readLine("\r\n")
+      if header.len == 0: break
+    let data = "d5:filesd20:" & repeat('x', 20) &
+      "d8:completei12e10:downloadedi4e10:incompletei7eeee"
+    await stream.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " &
+      $data.len & "\r\n\r\n" & data)
+    stream.close()
+
+  proc checkPreviewSwarm() =
+    let counts = SwarmPreview()
+    doAssert not counts.takeTrackerReply(-1, 200) and counts.trackerReplies == 0
+    doAssert counts.takeTrackerReply(0, 0) and counts.trackerReplies == 1
+    doAssert counts.takeTrackerReply(30, 2) and counts.takeTrackerReply(8, 25)
+    doAssert counts.trackerSeeds == 8 and counts.trackerPeers == 25
+    doAssert counts.takeTrackerReply(16, 17) and counts.trackerSeeds == 16 and counts.trackerPeers == 17
+    let listener = tcpListen("127.0.0.1", 0)
+    defer: listener.close()
+    let url = "http://127.0.0.1:" & $listener.localPort & "/announce"
+    var config = ClientConfig(enableTrackerScrape: true, route: NetworkRoute(bindAddress: "127.0.0.1"))
+    var meta = TorrentMetainfo(announce: url,
+      announceList: @[@[url, url], @["wss://web.invalid", "https://a.invalid/no-scrape"]])
+    for i in 0 ..< 20: meta.info.infoHash[i] = byte('x')
+    doAssert previewTrackers(meta, config) == @[url]
+    var many = meta
+    for i in 0 ..< 100:
+      many.announceList.add(@["udp://tracker" & $i & ".invalid:8000/path"])
+    doAssert previewTrackers(many, config).len == MaxPreviewTrackers
+    config.disableTrackerUrlData = true
+    doAssert previewTrackers(many, config) == @[url]
+    config.enableTrackerScrape = false
+    doAssert previewTrackers(many, config).len == 0
+    let cmd = BridgeCommand(text: "draft.torrent", config: config, metadataGeneration: 32,
+                            indexExclusions: newDhtExclusions())
+    let disabled = beginSwarm(cmd, meta)
+    doAssert disabled.running == nil
+    doAssert parseJson(gEventQueue.drainAll()[0].text2)["state"].getStr == "disabled"
+    var enabled = cmd
+    enabled.config.enableTrackerScrape = true
+    let response = answerScrape(listener)
+    let check = beginSwarm(enabled, meta)
+    doAssert check.running != nil
+    let completed = withTimeout(check.running, 6000)
+    runCps(completed)
+    completed.read()
+    doAssert response.finished and not response.hasError
+    let events = gEventQueue.drainAll()
+    doAssert events.len >= 2 and events[^1].kind == uiSwarm and events[^1].metadataGeneration == 32
+    let summary = parseJson(events[^1].text2)
+    doAssert summary["state"].getStr == "finished" and summary["trackerReplies"].getInt == 1
+    doAssert summary["trackerSeeds"].getInt == 12 and summary["trackerPeers"].getInt == 7
+    doAssert url notin events[^1].text2 and gTorrents.len == 0
+    let cancelled = beginSwarm(enabled, meta)
+    cancelled.stop()
+    runCps(withTimeout(cancelled.running, 1000))
+    doAssert cancelled.running.finished
+    let partial = gEventQueue.drainAll()
+    doAssert partial.len == 1 and parseJson(partial[0].text2)["state"].getStr == "checking"
+    meta.info.isPrivate = true
+    doAssert beginSwarm(enabled, meta).running == nil
+    doAssert parseJson(gEventQueue.drainAll()[0].text2) == %*{"state": "private"}
+    meta.info.isPrivate = false
+    enabled.indexExclusions.excludePrivate(bytesToHex(meta.info.infoHash), "", "")
+    doAssert beginSwarm(enabled, meta).running == nil
+    doAssert parseJson(gEventQueue.drainAll()[0].text2) == %*{"state": "private"}
+    echo "PASS: pre-add loopback scrape, overlapping counts, tracker limits, privacy and cancellation"
+    let dhtCheck = withTimeout(checkPreviewDhtOnly(), 7000)
+    runCps(dhtCheck)
+    dhtCheck.read()
 
 proc seekCancellation() =
   # Stand in for a delayed disk read. Superseding it must neither wait
@@ -118,6 +247,7 @@ proc previewChecks() =
   defer: gLogFile.close()
   ensureInit()
   when declared(playbackDeadlines): playbackDeadlines(home)
+  when declared(checkPreviewSwarm): checkPreviewSwarm()
   gSharedListener = tcpListen("127.0.0.1", 0)
   gRuntime.portMappingEnabled = false
   gUtpEnabled = false
@@ -167,6 +297,7 @@ proc previewChecks() =
   issue(tagPreviewTorrent, [input(fldAddTorrentPath, ""), input(fldAddMagnetLink, magnet)])
   let cached = parseJson(awaitField(fldAddPreviewJSON))
   doAssert gRuntime.addPreviewSource == magnet
+  doAssert parseJson(gRuntime.addSwarmJSON)["state"].getStr == "private"
   doAssert cached["infoHash"].getStr == key and cached["files"].len == 2
   doAssert cached["files"][0]["priority"].getStr == "skip"
   doAssert not dirExists(folder / "media") and gTorrents.len == 0
@@ -175,6 +306,7 @@ proc previewChecks() =
   issue(tagPreviewTorrent, [input(fldAddTorrentPath, source), input(fldAddMagnetLink, "")])
   let local = parseJson(awaitField(fldAddPreviewJSON))
   doAssert local["files"][0]["priority"].getStr == "normal" and not dirExists(folder / "media")
+  doAssert parseJson(gRuntime.addSwarmJSON)["state"].getStr == "private"
   issue(tagAddTorrentFromFile, [input(fldAddTorrentPath, source), input(fldAddPaused, true),
     input(fldAddDownloadDir, folder), input(fldAddFilePriorities, """["high","skip"]""")])
   eventually(gTorrents.len == 1 and gTorrents[0].fileInfo.len == 2)

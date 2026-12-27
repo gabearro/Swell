@@ -442,6 +442,7 @@ const
   fldNatIpv6Firewall = 108'u16
   fldNatInbound4 = 109'u16
   fldNatInbound6 = 110'u16
+  fldAddSwarmJSON = 111'u16
 
 const
   dmTorrents = 1'u32 shl 0
@@ -467,6 +468,7 @@ const
   dmFolderReply = 1'u32 shl 20
   dmConnectionReply = 1'u32 shl 21
   dmTrackerExchange = 1'u32 shl 22  # A counter change needn't resend tracker rows.
+  dmSwarm = 1'u32 shl 23  # Independent of the potentially large file preview.
   dmPieceMap = dmPieceCells or dmPieceAvailability or dmPieceRequests
   dmDetails = dmFiles or dmPeers or dmTrackers or dmPieceMap
   dmAll = dmTorrents or dmFiles or dmPeers or dmTrackers or dmPieceMap or
@@ -573,7 +575,7 @@ type
     uiRouterCheck, uiNatStatus,  # independent diagnostic and live mapping status
     uiLocationProgress, uiLocationPrepared, uiLocationFinished, uiPreview, uiPlayback, uiAllocation,
     uiVolumeChecked, uiImportsChecked, uiConnection, uiNetworkReady, uiSelectionApplied,
-    uiEffectFinished, uiReactorLag
+    uiEffectFinished, uiReactorLag, uiSwarm
 
   ActivityMetrics = object
     requests, requestTarget, sampled, spacing: int
@@ -877,7 +879,7 @@ type
     addDownloadDir: string
     addPaused: bool
     previewGeneration: int
-    addPreviewSource, addPreviewJSON, addPreviewError: string
+    addPreviewSource, addPreviewJSON, addPreviewError, addSwarmJSON: string
     previewHash: string
     previewAliases: VerifiedAliases
     previewPrivate: bool
@@ -1024,6 +1026,7 @@ proc initRuntimeDefaults*(runtime: var BridgeRuntime) =
   runtime.addPreviewSource = ""
   runtime.addPreviewJSON = ""
   runtime.addPreviewError = ""
+  runtime.addSwarmJSON = ""
   runtime.previewHash = ""
   runtime.previewAliases = default(VerifiedAliases)
   runtime.previewPrivate = false
@@ -3577,6 +3580,8 @@ proc discoveryClient(cmd: BridgeCommand, magnet: SourceMagnet, preview = false):
       config.maxPeers = min(16, config.maxPeers)
       config.enableWebSeed = false
       config.enableTrackerScrape = false
+      when compiles(config.publicTrackersOnly):
+        config.publicTrackersOnly = not config.route.isProxied
   when declared(MagnetLink):
     var link = magnet
     when compiles(link.peerHints):
@@ -4212,7 +4217,7 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
         transfers.stopForNetworkChange(cmd.pauseIds)
         var retiring = networkJobs()
         retiring.add(catalog.stopIndex())
-        if preview.current != nil: retiring.add(preview.running)
+        if preview.current != nil or preview.swarmActive: retiring.add(preview.running)
         else: transfers.trackPreparation(preview.running)
         preview.retirePreview(previewSource)
         playback.withdrawRead()
@@ -4878,6 +4883,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
         of uiAllocation, uiSelectionApplied, uiReactorLag: 0'u32
         of uiImportsChecked: dmCheckedImports
         of uiPreview: dmPreview
+        of uiSwarm: dmSwarm
         of uiPlayback: dmPlayback
       if evt.kind in {uiClientReady, uiClientError, uiTorrentRemoved, uiTorrentPaused} and
          gRuntime.addingId == evt.torrentId and gRuntime.addingId >= 0:
@@ -4914,6 +4920,11 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
         if ts == nil or not ts[].finishVolumeCheck(evt[]): continue
         if evt.text.len > 0: showNotice(evt.text, torrentId = ts.id)
         sessionChanged = true
+      of uiSwarm:
+        if evt.metadataGeneration != gRuntime.previewGeneration: continue
+        # A late count must never replace a file selection's hash binding.
+        gRuntime.addPreviewSource = evt.text
+        gRuntime.addSwarmJSON = move evt.text2
       of uiPreview:
         if evt.metadataGeneration != gRuntime.previewGeneration: continue
         gRuntime.addPreviewSource = evt.text
@@ -6161,8 +6172,11 @@ proc buildPatchBinary(includeEditableFields: bool, dirtyMask: uint32,
     else:
       addPatchJsonStringField(fields, fldTorrents, w.finish())
 
-  if (dirtyMask and dmPreview) != 0:
+  if (dirtyMask and (dmPreview or dmSwarm)) != 0:
     addPatchStringField(fields, fldAddPreviewSource, gRuntime.addPreviewSource)
+  if (dirtyMask and dmSwarm) != 0:
+    addPatchStringField(fields, fldAddSwarmJSON, gRuntime.addSwarmJSON)
+  if (dirtyMask and dmPreview) != 0:
     addPatchStringField(fields, fldAddPreviewJSON, gRuntime.addPreviewJSON)
     addPatchStringField(fields, fldAddPreviewError, gRuntime.addPreviewError)
   if (dirtyMask and dmActivity) != 0:
@@ -6743,23 +6757,26 @@ proc previewSource(cancel: bool) =
   gRuntime.addPreviewSource = ""
   gRuntime.addPreviewJSON = ""
   gRuntime.addPreviewError = ""
+  gRuntime.addSwarmJSON = ""
   gRuntime.previewHash = ""
   gRuntime.previewAliases = default(VerifiedAliases)
   gRuntime.previewPrivate = false
-  markDirty(dmPreview)
+  markDirty(dmPreview or dmSwarm)
   let path = gAddTorrentPath.strip()
   let source = if cancel: "" elif path.len > 0: path else: gAddMagnetLink.strip()
   var originalPrivate = false
   if path.len == 0 and source.len > 0:
-    try:
-      let idx = findExistingTorrentIdx("", parseSourceMagnet(source).sourceKey)
-      originalPrivate = idx >= 0 and gTorrents[idx].protocol.isPrivate and gTorrents[idx].magnetUri == source
-    except ValueError: discard  # the preview reader reports malformed input
+    # Only an exact saved private URI can use its original tracker. Keep
+    # parsing (including expansion of large so= ranges) on the reader.
+    for torrent in gTorrents:
+      if torrent.protocol.isPrivate and torrent.magnetUri == source:
+        originalPrivate = true
+        break
   if not cancel: ensureEventLoop()
   if (not cancel or gEventLoopRunning) and not enqueueCommand(BridgeCommand(
       kind: cmdPreview, metadataGeneration: gRuntime.previewGeneration, text: source,
       originalPrivateMagnet: originalPrivate,
-      config: configSnapshot(), boolParam: path.len == 0)):
+      config: configSnapshot(), boolParam: path.len == 0), critical = cancel):
     gRuntime.addPreviewSource = source
     gRuntime.addPreviewError = gStatusText
 

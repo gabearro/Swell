@@ -16,6 +16,14 @@ details show where a transfer is making progress or slowing down.
 [Connections](#connections-and-resource-use) · [Web UI and API](REMOTE_CONTROL.md) ·
 [Engine](https://github.com/gabearro/cps-bittorrent)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview-light.png" alt="Swell showing an Ubuntu download, the transfer sidebar and a two-minute graph of download, upload and verification rates.">
+</picture>
+
+*Example library · [Review a torrent](#first-transfer) ·
+[Explore the piece map](#monitor-organize-and-play) · [Inspect peers](#peer-and-tracker-controls)*
+
 ## Install the Mac app
 
 Swell runs on Apple silicon Macs with macOS 14 or later. Download the
@@ -84,6 +92,14 @@ and destination in the Add sheet. To use an external SSD, select a folder
 on that volume. To change the destination of an existing transfer, use
 the folder controls in **Overview**. See [Manage transfers](#manage-transfers)
 for moving data and locating an existing copy.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-dark.png">
+  <img src="docs/screenshots/add-light.png" alt="Review Torrent showing the estimated swarm, 11 selected files in Sintel, file priorities and the download folder.">
+</picture>
+
+The **Swarm** estimate can change as replies arrive. You can choose files
+and add the transfer while Swell checks the swarm.
 
 A new library uses these defaults. Existing libraries keep their settings.
 
@@ -319,10 +335,25 @@ Two sources can open concurrently. You can pause a pending start or
 remove it before the read finishes. With **Pause All**, each entry switches
 to Paused as soon as its own connections close.
 
-In **Add Torrent**, select a file to review its contents and estimated
-space needs. Use **Start paused** to save those choices without starting a
-download. For an uncached magnet, **Fetch File List** requests metadata
-only. You can also add a magnet directly and choose files later.
+In **Add Torrent**, select a `.torrent` file or paste a magnet link to
+review the file list and estimated space needs. Swell checks its cache
+and automatically requests missing magnet metadata. You can stop or retry
+that lookup, or add the magnet immediately and choose files later.
+**Start paused** saves your choices without starting a payload download.
+
+The **Swarm** row estimates how many peers are seeding and downloading
+before you add a transfer. Swell uses enabled DHT lookups and HTTP, HTTPS
+or UDP tracker scrapes. Hover over the estimate for a source breakdown.
+The row shows the largest complete report because the same peers can appear
+in multiple sources. If DHT nodes only supply contacts, Swell can show a
+lower bound without a seed count. Missing replies leave the estimate
+unavailable. The file list and **Add** button work independently of the count.
+
+Swarm checks disclose the torrent hash to the services queried and skip
+known private torrents. A magnet's private flag may be unknown until its
+metadata arrives. Retrieving missing metadata can also contact trackers
+and peers before you add the transfer.
+
 The Overview shows peer discovery and received metadata blocks separately
 from file progress. The app caches verified information in its `Metadata`
 directory so you can inspect files while paused and skip the metadata
@@ -332,7 +363,7 @@ magnet from the library also removes its cached metadata.
 
 Magnet links can supply trackers (`tr`), web seeds (`ws`) or an exact
 metadata source (`xs`). For a public HTTPS source, Swell requests the
-`.torrent` when you start the transfer or fetch the file list. The source
+`.torrent` during automatic preview or when you start the transfer. The source
 server can see the request. Swell verifies the magnet hashes before using
 the metadata and keeps only eligible tracker and web seed suggestions.
 Manual tracker edits take precedence. If the source fails, Swell tries
@@ -416,6 +447,11 @@ can arrive before completion. A group can start while requests are still
 queued, then useful replies earn the next group.
 
 ## Monitor, organize and play
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/pieces-dark.png">
+  <img src="docs/screenshots/pieces-light.png" alt="The Pieces tab showing 1,860 of 2,920 pieces verified, with active requests marked by dots in the grid.">
+</picture>
 
 - **Overview** graphs transfer rates, verification, disk reads and writes,
   active requests, peers and write pressure. Open diagnostics for the current
@@ -581,9 +617,14 @@ terms stay on this Mac. Contacted nodes and peers can see the client's
 address and the hashes it asks about. Indexing starts off and requires
 DHT and a direct connection.
 
-Closing Search leaves indexing running. The index queues up to 16 sampled
-hashes and checks up to two at a time. It can resolve v1 torrents and
-the v1 side of hybrid torrents. Pure v2 torrents are outside this search.
+Closing Search leaves indexing running. With room to spare, Swell can
+request a sample every second, queue 128 hashes and check eight at a
+time. It respects each node's refresh interval. Active downloads reduce
+the limit to four checks. Bandwidth pressure, a growing queue or a low
+peer limit slow collection further. With no spare connection slots,
+Swell finishes current work and waits before starting another lookup.
+It can resolve v1 torrents and the v1 side of hybrid torrents. Pure v2
+torrents are outside this search.
 The search window shows the queue and lookup activity. The routing table
 keeps a small set of useful contacts per bucket. Its size may stay steady
 while the crawler is still talking to new nodes and checking new hashes.
@@ -597,6 +638,12 @@ not announce this client as a downloader. Search by name or hash for
 up to 100 matches. Choose **Review & Add…** to open the magnet, inspect files and choose a
 destination. **Pause** keeps results searchable. **Clear Index** stops
 collection and clears the local catalog without changing the library.
+
+To measure indexing locally, run
+`nim c -r -d:release --threads:on --mm:atomicArc benchmarks/dht_index_throughput.nim`.
+The fixture uses six loopback nodes and delayed metadata replies. It
+reports verified records, requests, time to first result and shutdown
+latency. Real swarms may return duplicate hashes or no reachable peers.
 
 The other sources are Library, Torrent Folder, saved feeds and HTTPS
 Provider. A provider can be an RSS, Atom or Torznab endpoint.
@@ -674,6 +721,16 @@ network,country,provider
 ```
 
 ### Peer and tracker controls
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/peers-dark.png">
+  <img src="docs/screenshots/peers-light.png" alt="Ten example peers with their clients, connection sources, protocols, transfer rates and progress.">
+</picture>
+
+In this example, six peers send Ubuntu data at a combined **16.5 MiB/s**
+and two receive a combined **2.5 MiB/s** from Swell. The sidebar shows the
+selected torrent’s download speed. The status bar totals all eight transfers
+at **27.0 MiB/s down** and **8.0 MiB/s up**. The peer addresses are examples.
 
 **WebTorrent** is on by default for public v1 and hybrid torrents with
 `ws://` or `wss://` trackers. The tracker introduces peers, including
@@ -865,7 +922,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.4`) in the
+Swell sends its name and app version (for example, `Swell/1.1.5`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

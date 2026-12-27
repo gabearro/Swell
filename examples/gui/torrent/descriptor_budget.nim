@@ -70,6 +70,12 @@ proc peerSlots*[T](budget: PeerBudget[T]): int =
 proc occupied[T](client: T): int {.inline.} =
   client.connectedPeerCount + client.halfOpenCount
 
+proc sparePeerSlots*[T](budget: PeerBudget[T]): int =
+  ## Background lookups can use idle capacity without forcing peers out.
+  result = budget.peerSlots()
+  for entry in budget.entries: result -= entry.client.occupied()
+  result = max(0, result)
+
 template requestedSlots(entry: untyped): int =
   (if entry.limit > 0: entry.limit else: entry.requested)
 

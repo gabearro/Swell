@@ -69,6 +69,7 @@ block normalSession:
     active.connectedPeerCount = 350
     active.halfOpenCount = 50
   doAssert budget.peerSlots == 1760
+  doAssert budget.sparePeerSlots == 160  # Established and half-open peers both consume room.
   let fifth = transfer(400)
   budget.registerTransfer(fifth)
   doAssert fifth.config.maxPeers == budget.peerSlots - 1600
