@@ -33,6 +33,7 @@ component TorrentDetail(isDark: Bool) {
   VStack(spacing: 0) {
     TransferTabPicker(store: store, active: detailTab)
     TransferPanes(store: store, tab: detailTab, isDark: isDark, selectedID: selectedTorrentId, torrents: torrents, files: files, peers: peers, trackers: trackers, exchange: trackerExchangeReport)
+      .equatable()
       .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
   .background(bgColor)

@@ -176,7 +176,7 @@ struct PaneRows {
 /// One lazy host per tab. AppKit can keep native table cells attached
 /// between visits. Overview and Pieces observe live state directly, so
 /// detach those hosts when inactive, including their asynchronous tasks.
-struct TransferPanes: NSViewRepresentable {
+struct TransferPanes: NSViewRepresentable, Equatable {
     let store: GUIStore
     let tab: Int
     let isDark: Bool
@@ -186,6 +186,24 @@ struct TransferPanes: NSViewRepresentable {
     let peers: [PeerInfo]
     let trackers: [TrackerInfo]
     let exchange: String
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.store === rhs.store, lhs.tab == rhs.tab, lhs.selectedID == rhs.selectedID,
+              lhs.isDark == rhs.isDark else { return false }
+        // Overview and Pieces observe their own fields. Only push a new
+        // root into a table host when the visible table or its owner changed.
+        switch TransferTab(rawValue: lhs.tab) ?? .overview {
+        case .overview, .pieces: return true
+        case .files:
+            guard LibraryIndex.sharesStorage(lhs.files, rhs.files) else { return false }
+        case .peers:
+            guard LibraryIndex.sharesStorage(lhs.peers, rhs.peers) else { return false }
+        case .trackers:
+            guard LibraryIndex.sharesStorage(lhs.trackers, rhs.trackers), lhs.exchange == rhs.exchange else { return false }
+        }
+        return LibraryIndex.sharesStorage(lhs.torrents, rhs.torrents) ||
+            lhs.torrents.first { $0.id == lhs.selectedID } == rhs.torrents.first { $0.id == rhs.selectedID }
+    }
 
     func rows(for tab: TransferTab) -> PaneRows {
         var rows = PaneRows(id: selectedID, torrent: torrents.first { $0.id == selectedID })

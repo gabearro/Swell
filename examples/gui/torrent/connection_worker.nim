@@ -136,8 +136,9 @@ proc networkReport(): JsonNode =
 type
   OutstandingBlock = object
     piece, offset: int
-    age, deadline: float
+    age, deadline, sentAt, receivedAt: float
     length: int
+    stage: string
   ConnectionSample = object
     client, ip, address, direction, transport, encryption, via, country, provider: string
     idVersion, idClient: string
@@ -149,7 +150,11 @@ type
     score, responseMs, completed, rejected, timedOut: int
     reliability: float
     supported, negotiated: seq[string]
-    requests, uploads: seq[OutstandingBlock]
+    requests, uploads, recentUploads, recentDownloads: seq[OutstandingBlock]
+    uploadRequested, uploadSent, uploadCancelled, uploadDeclined: int64
+    uploadStatsAvailable, seeding, peerInterested: bool
+    when declared(PeerRecord):
+      history: seq[PeerRecord]
 
 proc findConnection(client: TorrentClient, task: ConnectionTask): PeerConn =
   for peer in client.activePeers:
@@ -177,6 +182,8 @@ proc sampleConnection(client: TorrentClient, p: PeerConn): ConnectionSample =
   result.remotePort = int(p.remoteListenPort)
   result.choking = p.amChoking
   result.choked = p.peerChoking
+  result.seeding = client.state == csSeeding
+  result.peerInterested = p.peerInterested
   result.fast = p.peerSupportsFastExt
   result.uploadOnly = p.peerUploadOnly
   when compiles(p.peerShareMode): result.shareMode = p.peerShareMode
@@ -227,11 +234,36 @@ proc sampleConnection(client: TorrentClient, p: PeerConn): ConnectionSample =
     var deadline = 0.0
     when declared(pieceDeadline): deadline = client.pieceDeadline(req.pieceIdx)
     var pending = OutstandingBlock(piece: req.pieceIdx, offset: req.offset, deadline: deadline)
+    if client.pieceMgr != nil: pending.length = client.pieceMgr.blockLength(req.pieceIdx, req.offset)
     when compiles(p.requestAge(i, now)): pending.age = p.requestAge(i, now)
     result.requests.add(pending)
-  when compiles(p.queuedUploadBlocks()):
-    for req in p.queuedUploadBlocks():
-      result.uploads.add(OutstandingBlock(piece: req.piece, offset: req.offset, length: req.length))
+  when compiles(p.recentDownloads()):
+    for req in p.recentDownloads():
+      result.recentDownloads.add(OutstandingBlock(piece: req.piece, offset: req.offset,
+        length: req.length, receivedAt: req.receivedAt, stage: "Received"))
+  when compiles(client.peerUploadSnapshot(p)):
+    let up = client.peerUploadSnapshot(p)
+    result.uploadStatsAvailable = true
+    result.uploadRequested = up.requested
+    result.uploadSent = up.sent
+    result.uploadCancelled = up.cancelled
+    result.uploadDeclined = up.declined
+    for req in up.pending:
+      result.uploads.add(OutstandingBlock(piece: req.piece, offset: req.offset, length: req.length,
+        stage: req.stage, age: if req.requestedAt > 0: max(0.0, now - req.requestedAt) else: 0.0))
+    for req in up.recent:
+      result.recentUploads.add(OutstandingBlock(piece: req.piece, offset: req.offset, length: req.length,
+        stage: req.stage, sentAt: req.sentAt,
+        age: if req.requestedAt > 0: max(0.0, req.sentAt - req.requestedAt) else: 0.0))
+    result.history = client.peerEventsFor(p, up)
+  else:
+    when compiles(p.queuedUploadBlocks()):
+      for req in p.queuedUploadBlocks():
+        result.uploads.add(OutstandingBlock(piece: req.piece, offset: req.offset, length: req.length,
+                                           stage: "Queued"))
+    when declared(PeerRecord):
+      for entry in client.recentPeerEvents():
+        if p.cachedAddr in [entry.endpoint, entry.via]: result.history.add(entry)
 
 proc connectionAction(id: int, client: TorrentClient, task: ConnectionTask,
                       reply: var UiEvent, sample: var ConnectionSample) =
@@ -287,8 +319,12 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
         var granted, slots: int
       when declared(PeerRecord):
         var records: seq[PeerRecord]
+        when declared(olderWebRtcEvents):
+          var older: seq[PeerRecord]
       when declared(DhtPeerDials):
         var dials: DhtPeerDials
+      when declared(WebTorrentStats):
+        var web: WebTorrentStats
       await lock(client.mtx)
       try:
         connectionAction(id, client, task, reply, sample)
@@ -297,19 +333,25 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
             granted = client.unchokedPeerCount
             slots = client.uploadSlotLimit
         when declared(PeerRecord):
-          if task.operation in ["history", "inspect"]:
+          if task.operation == "history":
             records = client.recentPeerEvents()
+            when declared(olderWebRtcEvents): older = client.olderWebRtcEvents()
+          when declared(WebTorrentStats):
+            if task.operation == "history": web = client.webTorrentStats()
+          if task.operation in ["history", "inspect"]:
             when declared(DhtPeerDials): dials = client.dhtDials
       finally:
         unlock(client.mtx)
       if task.operation in ["inspect", "history"]:
         var report = if task.operation == "inspect": %sample else: newJObject()
-        var history = newJArray()
-        when declared(PeerRecord):
-          for entry in records:
-            if task.operation == "history" or task.address in [entry.endpoint, entry.via]:
-              history.add(%entry)
-        report["history"] = history
+        if task.operation == "history":
+          when declared(DhtPeerDials): report["recentDhtFailures"] = %recentDhtFailures(records)
+          when declared(olderWebRtcEvents): records.includeWebHistory(older)
+          when declared(PeerRecord): report["history"] = %records
+          else: report["history"] = newJArray()
+          when declared(WebTorrentStats):
+            if web.offersSent > 0 or web.offersReceived > 0 or web.channelsOpened > 0:
+              report["webTorrent"] = %web
         report["limit"] = %client.config.maxPeers
         when declared(uploadSlotLimit):
           report["uploadSlots"] = %slots
@@ -317,8 +359,6 @@ proc performConnectionTask(id: int, client: TorrentClient, task: ConnectionTask)
           report["automaticSlots"] = %(client.config.uploadSlots == 0)
         when declared(DhtPeerDials):
           report["dhtDials"] = %dials
-          if task.operation == "history":
-            report["recentDhtFailures"] = %recentDhtFailures(records)
         when declared(dhtScrape):
           report["swarm"] = %client.dhtScrape()
           report["dht"] = %client.dhtHealth()

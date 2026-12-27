@@ -45,9 +45,15 @@ component SelectionProgress(torrent: Torrent, isDark: Bool) {
 component DetailOverview(isDark: Bool) {
   let selectedID = selectedTorrentId
   let torrent = torrents.first(where: { $0.id == selectedID })
+
+  SelectedOverview(isDark: isDark, selected: torrent, history: transferActivity)
+    .equatable()
+}
+
+component SelectedOverview(isDark: Bool, selected: Torrent?, history: String) {
   let cardBg = isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)
 
-  if let torrent = torrent {
+  if let torrent = selected {
     ScrollView {
       VStack(alignment: HorizontalAlignment.leading, spacing: 16) {
 
@@ -159,7 +165,7 @@ component DetailOverview(isDark: Bool) {
           SelectionProgress(torrent: torrent, isDark: isDark)
         }
 
-        TransferActivity(torrent: torrent, encoded: transferActivity, isDark: isDark)
+        TransferActivity(torrent: torrent, encoded: history, isDark: isDark)
           .equatable()
 
         TransferInformation(store: store, torrent: torrent)

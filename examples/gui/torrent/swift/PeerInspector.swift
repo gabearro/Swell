@@ -64,6 +64,7 @@ struct PeerActivity {
     let dhtAttempts, dhtHandshakes: Int
     let dhtErrorSummary: String?
     let uploadSummary: String?
+    let webSummary: String?
     let ready: Bool
 
     private static func count(_ value: Int, _ noun: String, plural: String? = nil) -> String {
@@ -99,6 +100,12 @@ struct PeerActivity {
         } else {
             uploadSummary = nil
         }
+        if let web = data["webTorrent"] as? [String: Int] {
+            webSummary = "WebRTC · " + Self.count(web["channelsOpened"] ?? 0, "data channel") +
+                " · " + Self.count(web["handshakes"] ?? 0, "successful handshake")
+        } else {
+            webSummary = nil
+        }
         let dht = data["dht"] as? [String: Any]
         nodes4 = dht?["nodes4"] as? Int ?? 0
         nodes6 = dht?["nodes6"] as? Int ?? 0
@@ -111,6 +118,27 @@ struct PeerActivity {
         seeds = swarm?["seeds"] as? Int ?? 0
         peers = swarm?["peers"] as? Int ?? 0
         responses = swarm?["responses"] as? Int ?? 0
+    }
+}
+
+private struct PeerEmptyState: View {
+    let title: String
+    let icon: String
+    var explanation: String? = nil
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 30)).foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+            Text(title).font(.headline)
+            if let explanation {
+                Text(explanation).font(.callout).foregroundStyle(.secondary).frame(maxWidth: 350)
+            }
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 16)
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 }
 
@@ -133,6 +161,10 @@ struct PeerHistoryView: View {
             if let uploads = activity.uploadSummary {
                 Text(uploads)
                     .help("A grant lets a peer request blocks. The peer may not be transferring yet. This limit only affects uploads.")
+            }
+            if let web = activity.webSummary {
+                Text(web)
+                    .help("Totals for this run. A WebRTC data channel must also complete a BitTorrent handshake to become a connected peer.")
             }
             if dhtEnabled && activity.dhtAttempts > 0 {
                 Text(activity.dialSummary)
@@ -189,8 +221,8 @@ struct PeerHistoryView: View {
         VStack(alignment: .leading, spacing: 8) {
             if !singlePeer { summary }
             if activity.events.isEmpty {
-                ContentUnavailableView("No Recent Events", systemImage: "clock",
-                    description: Text("Failed connection attempts, hole punches and disconnects will appear here."))
+                PeerEmptyState(title: "No Recent Events", icon: "clock",
+                    explanation: "Connection activity will appear here.")
             } else {
                 HStack(spacing: 12) {
                     Text("Time").frame(width: 86, alignment: .trailing)
@@ -205,7 +237,7 @@ struct PeerHistoryView: View {
                             if i != activity.events.indices.last { Divider() }
                         }
                     }
-                    .padding(.trailing, 6)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                     .textSelection(.enabled)
                 }
                 Text(singlePeer ? "Includes earlier connections at this address and introductions made by this peer." :
@@ -214,7 +246,7 @@ struct PeerHistoryView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -244,13 +276,13 @@ struct PeerTarget: Identifiable {
 
 struct PeerInspection {
     struct Block: Identifiable {
-        // Both queues share a LazyVStack. Reusing the same indices for both
-        // sections lets SwiftUI discard upload rows with a matching index.
-        enum ID: Hashable { case download(Int), upload(Int) }
+        // Keep live queues and completed blocks distinct as a peer changes roles.
+        enum ID: Hashable { case download(Int), upload(Int), sent(Int), received(Int) }
         let id: ID
         let piece, offset, length: Int
         let age: Double
-        let deadline: Date?
+        let deadline, sentAt, receivedAt: Date?
+        let stage: String
 
         var ageText: String {
             guard age.isFinite, age > 0 else { return "—" }
@@ -269,11 +301,16 @@ struct PeerInspection {
             age = data["age"] as? Double ?? 0
             let time = data["deadline"] as? Double ?? 0
             deadline = time > 0 && time.isFinite ? Date(timeIntervalSince1970: time) : nil
+            let sent = data["sentAt"] as? Double ?? 0
+            sentAt = sent > 0 && sent.isFinite ? Date(timeIntervalSince1970: sent) : nil
+            let received = data["receivedAt"] as? Double ?? 0
+            receivedAt = received > 0 && received.isFinite ? Date(timeIntervalSince1970: received) : nil
+            stage = data["stage"] as? String ?? "Queued"
         }
     }
 
     private let data: [String: Any]
-    let requests, uploads: [Block]
+    let requests, uploads, recentUploads, recentDownloads: [Block]
     let activity: PeerActivity
     init(_ data: [String: Any]) {
         self.data = data
@@ -283,6 +320,12 @@ struct PeerInspection {
         uploads = (data["uploads"] as? [[String: Any]] ?? []).enumerated().compactMap {
             Block($0.element, id: .upload($0.offset))
         }
+        recentUploads = (data["recentUploads"] as? [[String: Any]] ?? []).enumerated().compactMap {
+            Block($0.element, id: .sent($0.offset))
+        }
+        recentDownloads = (data["recentDownloads"] as? [[String: Any]] ?? []).enumerated().compactMap {
+            Block($0.element, id: .received($0.offset))
+        }
         activity = PeerActivity(data)
     }
 
@@ -291,6 +334,16 @@ struct PeerInspection {
     func text(_ key: String) -> String { data[key] as? String ?? "" }
     func list(_ key: String) -> [String] { data[key] as? [String] ?? [] }
     func flag(_ key: String) -> Bool { data[key] as? Bool ?? false }
+    var showsDownloads: Bool {
+        !flag("seeding") || !flag("uploadStatsAvailable") || !requests.isEmpty ||
+            ["pending", "completed", "rejected", "timedOut", "downloaded"].contains { number($0) > 0 }
+    }
+    var showsUploads: Bool {
+        flag("uploadStatsAvailable") && (flag("seeding") || flag("peerInterested") ||
+            number("uploadRequested") > 0 || hasUploadBlocks)
+    }
+    var hasUploadBlocks: Bool { !uploads.isEmpty || !recentUploads.isEmpty }
+    var hasDownloadBlocks: Bool { !requests.isEmpty || !recentDownloads.isEmpty }
     func isHolepunched(_ peer: PeerTarget) -> Bool {
         if text("transport") == "WebRTC" { return false }
         if let current = data["holepunched"] as? Bool { return current }
@@ -431,7 +484,7 @@ struct PeerInspector: View {
                 copied = false
             }
         }
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 20)
         .padding(.top, 18)
     }
 
@@ -451,9 +504,9 @@ struct PeerInspector: View {
                     case .history: PeerHistoryView(activity: sample.activity, dhtEnabled: false, address: peer.address)
                     }
                 } else if reader.error.isEmpty { ProgressView("Reading connection details…") }
-                else { ContentUnavailableView("Peer Unavailable", systemImage: "network.slash") }
+                else { PeerEmptyState(title: "Peer Unavailable", icon: "network.slash") }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .padding(.horizontal, 20)
             if !reader.error.isEmpty || !commands.error.isEmpty {
                 HStack(spacing: 8) {
@@ -514,7 +567,7 @@ struct PeerInspector: View {
             Text(value).font(.title3.weight(.semibold)).monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .help(help.isEmpty ? key : help)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(key))
@@ -551,7 +604,7 @@ struct PeerInspector: View {
     private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     statistic("Downloaded", formatBytes(Double(sample.number("downloaded"))),
                               icon: "arrow.down.circle.fill", color: .accentColor)
                     statistic("Uploaded", formatBytes(Double(sample.number("uploaded"))),
@@ -588,11 +641,20 @@ struct PeerInspector: View {
                     if !sample.location.isEmpty { metric("Local address lookup", sample.location) }
                 }
                 section("Performance") {
-                    let response = sample.number("responseMs")
-                    metric("Block response", response > 0 ? "\(response) ms" : "—",
-                           help: "Smoothed request to block time, including the peer’s queue.")
-                    metric("Delivery score", sample.scoreText,
-                           help: "A scheduling estimate based on useful transfer rate, response time and reliability.")
+                    if sample.showsUploads {
+                        metric("Blocks sent", sample.number("uploadSent").formatted())
+                        if let last = sample.recentUploads.first {
+                            metric("Last upload response", last.ageText,
+                                   help: "Time from the peer’s request to our completed write, including local queues. This does not measure delivery to the peer.")
+                        }
+                    }
+                    if sample.showsDownloads {
+                        let response = sample.number("responseMs")
+                        metric("Download response", response > 0 ? "\(response) ms" : "—",
+                               help: "Smoothed request to block time, including the peer’s queue.")
+                        metric("Delivery score", sample.scoreText,
+                               help: "A scheduling estimate based on useful transfer rate, response time and reliability.")
+                    }
                     if sample.number("bytesPerSecond") > 0 {
                         metric("Recent delivery rate", formatRate(Double(sample.number("bytesPerSecond"))),
                                help: "Rate during the most recent burst of useful downloads.")
@@ -601,44 +663,57 @@ struct PeerInspector: View {
                            help: "Excludes time waiting on local bandwidth or processing capacity.")
                 }
             }
-            .padding(.trailing, 6)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
 
+    private enum Queue: String {
+        case upload = "Uploading", download = "Downloading", sent = "Recently sent", received = "Recently received"
+        var outbound: Bool { self == .upload || self == .sent }
+        var lastColumn: String {
+            switch self {
+            case .download: "Deadline"
+            case .upload: "Stage"
+            case .sent: "Sent at"
+            case .received: "Received at"
+            }
+        }
+    }
 
-    @ViewBuilder private func queue(_ title: String, blocks: [PeerInspection.Block], uploads: Bool) -> some View {
+    private func blockRow(_ block: PeerInspection.Block, in queue: Queue) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Piece \(block.piece + 1)").frame(maxWidth: .infinity, alignment: .leading)
+            Text(block.offset, format: .number).frame(width: 124, alignment: .trailing)
+                .accessibilityLabel("Offset \(block.offset) bytes")
+            Text(queue == .download ? block.ageText : formatBytes(Double(block.length)))
+                .frame(width: 90, alignment: .trailing)
+            Group {
+                if queue == .upload {
+                    Text(block.stage).help("Requested \(block.ageText) ago")
+                } else if let date = block.sentAt ?? block.receivedAt ?? block.deadline {
+                    Text(date, format: .dateTime.hour().minute().second())
+                        .help(queue == .sent ? "Request to write · \(block.ageText)" : date.formatted())
+                } else {
+                    Text("—").foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 112, alignment: .trailing)
+        }
+        .monospacedDigit().textSelection(.enabled).padding(.vertical, 4)
+    }
+
+    @ViewBuilder private func queue(_ kind: Queue, blocks: [PeerInspection.Block]) -> some View {
         if !blocks.isEmpty {
             Section {
-                ForEach(blocks) { block in
-                    HStack(spacing: 8) {
-                        Text("Piece \(block.piece + 1)").frame(maxWidth: .infinity, alignment: .leading)
-                        Text(block.offset, format: .number).frame(width: 132, alignment: .trailing)
-                            .accessibilityLabel("Offset \(block.offset) bytes")
-                        if uploads {
-                            Text(formatBytes(Double(block.length))).frame(width: 150, alignment: .trailing)
-                        } else {
-                            Text(block.ageText).frame(width: 80, alignment: .trailing)
-                            Group {
-                                if let deadline = block.deadline {
-                                    Text(deadline, format: .dateTime.hour().minute().second())
-                                } else { Text("—").foregroundStyle(.secondary) }
-                            }.frame(width: 112, alignment: .trailing)
-                        }
-                    }
-                    .monospacedDigit().textSelection(.enabled).padding(.vertical, 4)
-                }
+                ForEach(blocks) { block in blockRow(block, in: kind) }
             } header: {
-                HStack(spacing: 8) {
-                    Label("\(title) (\(blocks.count))", systemImage: uploads ? "arrow.up" : "arrow.down")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Label("\(kind.rawValue) (\(blocks.count))", systemImage: kind.outbound ? "arrow.up" : "arrow.down")
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Offset (bytes)").frame(width: 132, alignment: .trailing)
-                    if uploads {
-                        Text("Size").frame(width: 150, alignment: .trailing)
-                    } else {
-                        Text("Age").frame(width: 80, alignment: .trailing)
-                        Text("Deadline").frame(width: 112, alignment: .trailing)
-                    }
+                    Text("Offset (bytes)").frame(width: 124, alignment: .trailing)
+                    Text(kind == .download ? "Age" : "Size").frame(width: 90, alignment: .trailing)
+                    Text(kind.lastColumn).frame(width: 112, alignment: .trailing)
                 }
                 .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                 .padding(.vertical, 6)
@@ -647,36 +722,78 @@ struct PeerInspector: View {
         }
     }
 
-    private var outstanding: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                statistic("In flight / target", "\(sample.number("pending")) / \(sample.number("target"))")
-                statistic("Received", sample.number("completed").formatted())
-                statistic("Rejected", sample.number("rejected").formatted())
-                statistic("Timed out", sample.number("timedOut").formatted())
-            }
-            HStack(spacing: 12) {
-                let limit = sample.number("queueLimit")
-                Text("Peer limit \u{2002}\(limit > 0 ? String(limit) : "Not advertised")")
-                Spacer(minLength: 0)
-                Text(sample.flag("choked") ? "Download choked" : "Download open")
+    private var uploadStats: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Uploads").font(.headline).foregroundStyle(.primary).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(sample.flag("peerInterested") ? "Peer interested" : "Peer not interested")
                 Divider().frame(height: 12)
                 Text(sample.flag("choking") ? "Upload choked" : "Upload open")
             }
             .font(.callout).foregroundStyle(.secondary)
-            .help("Choked means that block requests in this direction are temporarily suspended.")
-            if sample.requests.isEmpty && sample.uploads.isEmpty {
-                ContentUnavailableView("No Outstanding Blocks", systemImage: "square.stack.3d.up")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
-                        queue("Downloading", blocks: sample.requests, uploads: false)
-                        queue("Queued for upload", blocks: sample.uploads, uploads: true)
-                    }
-                    .padding(.trailing, 10)
+            if sample.flag("uploadStatsAvailable") {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    statistic("Requested", sample.number("uploadRequested").formatted(),
+                              help: "Block requests from this peer during this connection, including retries.")
+                    statistic("Sent", sample.number("uploadSent").formatted(),
+                              help: "Blocks written to this connection.")
+                    statistic("Cancelled", sample.number("uploadCancelled").formatted(),
+                              help: "Requests the peer cancelled before they were sent.")
+                    statistic("Declined", sample.number("uploadDeclined").formatted(),
+                              help: "Requests we could not serve.")
                 }
             }
         }
+    }
+
+    private var downloadStats: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Downloads").font(.headline).foregroundStyle(.primary).accessibilityAddTraits(.isHeader)
+                Spacer()
+                let limit = sample.number("queueLimit")
+                Text("Peer limit \u{2002}\(limit > 0 ? String(limit) : "Not advertised")")
+                Divider().frame(height: 12)
+                Text(sample.flag("choked") ? "Download choked" : "Download open")
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if sample.flag("seeding") {
+                    statistic("In flight", sample.number("pending").formatted())
+                } else {
+                    statistic("In flight / target", "\(sample.number("pending")) / \(sample.number("target"))")
+                }
+                statistic("Received", sample.number("completed").formatted())
+                statistic("Rejected", sample.number("rejected").formatted())
+                statistic("Timed out", sample.number("timedOut").formatted())
+            }
+        }
+    }
+
+    private func blockList(upload: Bool) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                queue(upload ? .upload : .download, blocks: upload ? sample.uploads : sample.requests)
+                queue(upload ? .sent : .received, blocks: upload ? sample.recentUploads : sample.recentDownloads)
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .accessibilityLabel(upload ? "Upload blocks" : "Download blocks")
+    }
+
+    private var outstanding: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            uploadStats
+            if sample.hasUploadBlocks { blockList(upload: true) }
+            Divider()
+            downloadStats
+            if sample.hasDownloadBlocks { blockList(upload: false) }
+            if !sample.hasUploadBlocks && !sample.hasDownloadBlocks {
+                PeerEmptyState(title: "No Outstanding Blocks", icon: "square.stack.3d.up")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var capabilities: some View {
@@ -703,7 +820,7 @@ struct PeerInspector: View {
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
-            .padding(.trailing, 6)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
     }
 
@@ -711,7 +828,8 @@ struct PeerInspector: View {
         VStack(alignment: .leading, spacing: 7) {
             Text(title).font(.headline).accessibilityAddTraits(.isHeader)
             if values.isEmpty { Text("None negotiated.").foregroundStyle(.secondary) }
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 7) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .topLeading), count: 2),
+                      alignment: .leading, spacing: 7) {
                 ForEach(values.indices, id: \.self) { i in
                     let name = values[i]
                     let description = PeerInspection.extensionName(name)

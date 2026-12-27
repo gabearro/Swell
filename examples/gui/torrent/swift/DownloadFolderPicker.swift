@@ -309,7 +309,7 @@ final class TorrentLocationFlow: ObservableObject {
 }
 
 struct TorrentLocationButton: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     let torrent: Torrent
     @EnvironmentObject private var location: TorrentLocationFlow
 

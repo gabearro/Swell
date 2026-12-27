@@ -305,8 +305,8 @@ struct LibrarySelection: Equatable {
 final class TorrentLibraryControls: ObservableObject {
     @Published var query = ""
     @Published var filter = LibraryFilter.all
-    @Published var order = LibraryOrder.queue
-    @Published var reversed = false
+    @Published var order: LibraryOrder { didSet { saveOrder() } }
+    @Published var reversed: Bool { didSet { saveOrder() } }
     @Published var showSearch = false
     @Published var presentation = LibraryPresentation.split
     @Published var searchFocus = false
@@ -318,6 +318,10 @@ final class TorrentLibraryControls: ObservableObject {
     }
     @Published var compactRows: Bool {
         didSet { defaults?.set(compactRows, forKey: "library.compactRows") }
+    }
+
+    private func saveOrder() {
+        defaults?.set(["order": order.rawValue, "reversed": reversed], forKey: "library.sort")
     }
 
     func sort(by order: LibraryOrder, reversed: Bool = false) {
@@ -340,6 +344,10 @@ final class TorrentLibraryControls: ObservableObject {
 
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
+        let saved = defaults?.dictionary(forKey: "library.sort")
+        let savedOrder = (saved?["order"] as? String).flatMap(LibraryOrder.init(rawValue:))
+        order = savedOrder ?? .queue
+        reversed = savedOrder != nil && saved?["reversed"] as? Bool == true
         tableLayout = defaults?.bool(forKey: "library.tableLayout") ?? false
         compactRows = defaults?.bool(forKey: "library.compactRows") ?? false
         rules = LibraryRule.load(defaults)

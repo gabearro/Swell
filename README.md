@@ -8,7 +8,8 @@ and move transfers between drives. Follow a torrent in the sidebar or
 compare the whole library in the table. Live charts, piece maps and peer
 details show where a transfer is making progress or slowing down.
 
-[Download the macOS preview](https://github.com/gabearro/Swell/releases/tag/preview) ·
+[Download for macOS](https://github.com/gabearro/Swell/releases/latest) ·
+[Rolling preview](https://github.com/gabearro/Swell/releases/tag/preview) ·
 [Build from source](#build-and-run) · [Keyboard shortcuts](#navigate-the-mac-app) ·
 [Transfer settings](#limits-sources-and-background-operation) ·
 [DHT search](#find-torrents-and-control-the-library) ·
@@ -17,22 +18,27 @@ details show where a transfer is making progress or slowing down.
 
 ## Install the Mac app
 
-The **[rolling preview](https://github.com/gabearro/Swell/releases/tag/preview)**
-is an Apple silicon build targeting macOS 14 or later. Each successful
-`master` build updates the same GitHub prerelease. The release page links
-to the exact source commit and CI run.
+Swell runs on Apple silicon Macs with macOS 14 or later. Download the
+[latest numbered release](https://github.com/gabearro/Swell/releases/latest)
+or try the [rolling preview](https://github.com/gabearro/Swell/releases/tag/preview).
+Every successful `master` build replaces the preview. Numbered releases
+keep their original ZIP and checksum.
 
 1. Download `Swell-macOS-arm64.zip` and `Swell-macOS-arm64.zip.sha256`
-   from the same preview build.
+   from the same release.
 2. In the folder containing both files, run
    `shasum -a 256 -c Swell-macOS-arm64.zip.sha256`. Check for `OK`.
 3. Unzip the archive and move `Swell.app` to Applications.
 
-The preview includes OpenSSL and needs no separate compiler or Homebrew
+The app includes OpenSSL and needs no separate compiler or Homebrew
 installation. It is **ad hoc signed** and has no Apple Developer ID
 signature or notarization. macOS may block it on first launch.
 
 ### Keeping Swell up to date
+
+Both downloads use the rolling preview for automatic updates. To stay
+on numbered releases, turn off automatic checks and download new versions
+from the [releases page](https://github.com/gabearro/Swell/releases/latest).
 
 Choose **Swell → Check for Updates…** to check the rolling preview now.
 In **Settings → General → Software Update**, you can see the build and
@@ -218,6 +224,10 @@ use the arrow beside it to go directly to a pane.
 transfers. Choose **View → Layout → Torrent Sidebar** to return. Both use
 the same filters and selection. **View → Filter and Sort → Compact Rows**
 fits more transfers in the same window. Layout and density are saved locally.
+The sidebar remembers **Sort By** and **Reverse Order** across launches.
+The **Peers** table remembers its own column and direction across torrents
+and launches. If the window is too narrow to show the sorted column,
+hover over its grouped header to check the active sort.
 
 | Task | Shortcut |
 | --- | --- |
@@ -663,6 +673,12 @@ browsers. Metadata and file data travel over a direct WebRTC connection.
 Check the **Protocol** column in **Peers** for active WebRTC connections.
 The **Client** column identifies the software. A peer running WebTorrent
 can also connect by TCP or uTP. The peer inspector shows WebRTC and DTLS.
+Double-click a peer and open **Requests** to see both upload and download
+queues, plus recently sent and received blocks. While seeding, the peer
+can request blocks from you even when your download queue is empty.
+**History** includes WebRTC setup, handshake and disconnect events.
+The torrent's 64-event history keeps up to six recent WebRTC events
+visible when many other peers disconnect.
 ICE checks work independently of automatic port mapping. The tracker and
 peers can see your public address, as can Google's STUN service. Prefer
 `wss://` to authenticate the tracker. Up to eight WebSocket trackers are
@@ -822,7 +838,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.2`) in the
+Swell sends its name and app version (for example, `Swell/1.1.3`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.
@@ -906,6 +922,14 @@ The `activeInbound` and `activeOutbound` counts use the same confirmed
 uTP introductions as the Peers tab and group them by socket direction.
 The DHT subset covers requests without a PEX hint and counts completed
 introductions separately. A direct win can also have a relay decline.
+With an engine that exposes `uploadScheduling()`, the same flag includes
+the last upload decision. `sending` counts grants that delivered data,
+`pending` counts grants waiting on local work and `idle` counts grants
+that were silent for two observations. `waiting` counts interested peers
+without a slot. `untried` and `returning` distinguish new interest from
+peers with prior demand among those waiting.
+`target`, `chokes` and `unchokes` describe the decision that followed.
+Check `rateLimited` and `queuePressure` before raising a limit.
 The `[PEERS]` report groups the last 64 history events by source, transport,
 connection stage and outcome. It omits endpoints and raw errors. Other
 debug messages can still identify a torrent or a connection.

@@ -52,7 +52,7 @@ struct TorrentPeerList: View, Equatable {
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                PeerTable(peers: peers, torrent: torrent, inspector: $inspector)
+                PeerTable(peers: peers, torrent: torrent, inspector: $inspector, defaults: .standard)
                 Divider()
                 PeerSummary(peers: peers)
             }

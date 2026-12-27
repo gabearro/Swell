@@ -38,6 +38,13 @@ extension TorrentLibraryTests {
         let target = PeerTarget(peer, torrent: 7)
         precondition(!inspection.isHolepunched(target) && inspection.direction(target) == "Incoming")
         precondition(inspection.introduction(target) == "Available over uTP only")
+        let web = PeerActivity(["webTorrent": ["channelsOpened": 2, "handshakes": 1],
+            "history": [["timestamp": 123.0, "endpoint": "", "detail": "WebRTC connection failed",
+                         "transport": "WebRTC", "phase": "Data channel setup"] as [String: Any]]])
+        precondition(web.webSummary == "WebRTC · 2 data channels · 1 successful handshake")
+        precondition(web.events.first?.endpoints(relativeTo: nil) == [])
+        precondition(web.events.first?.context == "WebRTC · Data channel setup")
+        precondition(inspection.activity.webSummary == nil)
         print("PASS: WebTorrent tracker editing, redaction, privacy, transport counts and WebRTC encryption")
     }
 
@@ -237,6 +244,25 @@ extension TorrentLibraryTests {
         precondition(Set(blocks.map(\.id)).count == 2, "Download and upload rows need distinct SwiftUI IDs")
         precondition(model.requests.first?.ageText == "1.50 s")
         precondition(model.uploads.first?.ageText == "—")
+        let duplex = PeerInspection([
+            "uploadStatsAvailable": true, "seeding": false, "peerInterested": true,
+            "requests": [["piece": 1, "offset": 42, "length": 256]],
+            "uploads": [["piece": 8, "offset": 0, "length": 12, "stage": "Writing"] as [String: Any]],
+            "recentUploads": [["piece": 4, "offset": 0, "length": 4, "sentAt": 5.0] as [String: Any]],
+            "recentDownloads": [["piece": 7, "offset": 0, "length": 8, "receivedAt": 3.0] as [String: Any]]
+        ])
+        let allBlocks = duplex.requests + duplex.uploads + duplex.recentDownloads + duplex.recentUploads
+        precondition(Set(allBlocks.map(\.id)).count == 4)
+        precondition(duplex.hasDownloadBlocks && duplex.hasUploadBlocks)
+        precondition(duplex.showsUploads && duplex.showsDownloads)
+        precondition(duplex.uploads.first?.stage == "Writing")
+        precondition(duplex.recentUploads.first?.sentAt == Date(timeIntervalSince1970: 5))
+        precondition(duplex.recentDownloads.first?.receivedAt == Date(timeIntervalSince1970: 3))
+        let drained = PeerInspection(["seeding": true, "uploadStatsAvailable": true, "uploadSent": 100,
+            "recentUploads": [["piece": 22, "offset": 0, "length": 4]]])
+        precondition(drained.uploads.isEmpty && drained.hasUploadBlocks && drained.showsUploads)
+        precondition(!drained.hasDownloadBlocks && !drained.showsDownloads)
+        print("PASS: live and completed blocks remain distinct in both directions after a queue drains")
         precondition(PeerInspection.extensionName("lt_tex (15)") == "Tracker exchange")
         precondition(PeerInspection.extensionName("ut_holepunch (3)") == "Hole punching")
         precondition(PeerInspection.extensionName("ut_pex_vendor (5)") == nil)
@@ -272,6 +298,9 @@ extension TorrentLibraryTests {
         print("PASS: inspector identity, tracker tiers, connection replies and transient bridge messages")
     }
     @MainActor static func testPeerTable() {
+        let suite = "dev.cps.cpstorrent.test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         var peers = [
             PeerInfo(address: "[2001:db8::1]:6881", client: "Alpha", downloadRate: 4096,
                      progress: 0.125, flags: "HPTX", source: "Incoming", transport: "uTP",
@@ -282,7 +311,7 @@ extension TorrentLibraryTests {
         let target = CurrentValueSubject<PeerTarget?, Never>(nil)
         let binding = Binding<PeerTarget?>(get: { target.value }, set: { target.send($0) })
         func view(_ torrent: Int = 6) -> PeerTable {
-            PeerTable(peers: peers, torrent: torrent, inspector: binding)
+            PeerTable(peers: peers, torrent: torrent, inspector: binding, defaults: defaults)
         }
         let coordinator = view().makeCoordinator()
         let scroll = coordinator.make()
@@ -423,6 +452,42 @@ extension TorrentLibraryTests {
         precondition(coordinator.rows.map(\.connectionID) == ["b", "c", "a"])
         resize(824, .standard)
         precondition(coordinator.rows.first?.connectionID == "a" && table.selectedRow == 0)
-        print("PASS: live peer cell updates, responsive columns, connection identity and sorting")
+        // Switch in place, then recreate the entire table as happens when
+        // selection goes through an empty peer list or a different tab.
+        for ascending in [false, true] {
+            let sort = NSSortDescriptor(key: PeerTable.Column.up.rawValue, ascending: ascending)
+            table.sortDescriptors = [sort]
+            coordinator.update(view(ascending ? 9 : 8), table: table)
+            let expected = ascending ? ["a", "c", "b"] : ["b", "c", "a"]
+            precondition(coordinator.rows.map(\.connectionID) == expected && table.selectedRow == -1)
+            resize(460, .compact)
+            let rateColumn = table.tableColumn(withIdentifier: PeerTable.Column.down.identifier)!
+            let direction = ascending ? "ascending" : "descending"
+            precondition(rateColumn.headerToolTip?.contains("Sorted by Upload, \(direction)") == true)
+            precondition(coordinator.rows.map(\.connectionID) == expected)
+            resize(824, .standard)
+            precondition(rateColumn.headerToolTip == nil && table.sortDescriptors == [sort])
+            let rebuilt = view(10).makeCoordinator()
+            let restored = rebuilt.make().documentView as! PeerTable.Table
+            precondition(restored.sortDescriptors == [sort] && rebuilt.rows.map(\.connectionID) == expected)
+        }
+        let nextSuite = suite + ".next"
+        let nextDefaults = UserDefaults(suiteName: nextSuite)!
+        defer { nextDefaults.removePersistentDomain(forName: nextSuite) }
+        let nextTarget = CurrentValueSubject<PeerTarget?, Never>(nil)
+        let nextBinding = Binding<PeerTarget?>(get: { nextTarget.value }, set: { nextTarget.send($0) })
+        target.send(nil)
+        coordinator.update(PeerTable(peers: peers, torrent: 9, inspector: nextBinding,
+                                     defaults: nextDefaults), table: table)
+        coordinator.inspect(0)
+        precondition(nextTarget.value != nil && target.value == nil)
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.down.rawValue, ascending: false)]
+        precondition(nextDefaults.dictionary(forKey: "library.peerSort")?["column"] as? String == PeerTable.Column.down.rawValue)
+        precondition(defaults.dictionary(forKey: "library.peerSort")?["column"] as? String == PeerTable.Column.up.rawValue)
+        defaults.set(["column": "Obsolete", "ascending": true], forKey: "library.peerSort")
+        let reset = view().makeCoordinator()
+        let initial = reset.make().documentView as! PeerTable.Table
+        precondition(initial.sortDescriptors.isEmpty && reset.rows.map(\.connectionID) == ["a", "b", "c"])
+        print("PASS: live peer cell updates, responsive columns, connection identity and persistent sorting")
     }
 }

@@ -6,6 +6,8 @@ struct PeerTable: NSViewRepresentable {
     let peers: [PeerInfo]
     let torrent: Int
     @Binding var inspector: PeerTarget?
+    let defaults: UserDefaults?
+    private static let sortKey = "library.peerSort"
 
     enum Layout {
         case compact, medium, standard, wide
@@ -67,6 +69,28 @@ struct PeerTable: NSViewRepresentable {
         private var previousWidth: CGFloat = -1
         private var adjusting = false
 
+        func refreshSortHints() {
+            // A narrow table folds several columns into one. Keep the saved
+            // key and describe its direction on the header that now owns it.
+            let rateHint = mode.combinedRates ? "Sort by combined download and upload speed" : nil
+            for field in [Column.address, .source, .signals, .down] {
+                tableColumn(withIdentifier: field.identifier)?.headerToolTip = field == .down ? rateHint : nil
+            }
+            guard let sort = sortDescriptors.first, let key = sort.key,
+                  let hidden = Column(rawValue: key), hidden.width(in: mode) == nil else { return }
+            let visible: Column
+            switch hidden {
+            case .client: visible = .address
+            case .up, .progress: visible = .down
+            case .source, .transport: visible = mode == .compact ? .signals : .source
+            default: return
+            }
+            let direction = sort.ascending ? "ascending" : "descending"
+            let action = visible == .down ? "combined download and upload speed" : visible.rawValue
+            tableColumn(withIdentifier: visible.identifier)?.headerToolTip =
+                "Sorted by \(key), \(direction). Click to sort by \(action)."
+        }
+
         override func menu(for event: NSEvent) -> NSMenu? {
             owner?.menu(row: row(at: convert(event.locationInWindow, from: nil)))
         }
@@ -96,12 +120,10 @@ struct PeerTable: NSViewRepresentable {
                 for field in Column.allCases {
                     guard let c = tableColumn(withIdentifier: field.identifier) else { continue }
                     c.title = field.title(in: mode)
-                    if field == .down {
-                        c.headerToolTip = mode.combinedRates ? "Sort by combined download and upload speed" : nil
-                    }
                     c.isHidden = field.width(in: mode) == nil
                     if let target = field.width(in: mode) { c.width = target }
                 }
+                refreshSortHints()
                 if sortTransfer, let owner { owner.update(owner.snapshot, table: self, resort: true) }
                 owner?.refresh(self, previous: [])
             }
@@ -385,6 +407,15 @@ struct PeerTable: NSViewRepresentable {
                 if field.numeric { column.headerCell.alignment = .right }
                 table.addTableColumn(column)
             }
+            // A torrent with no peers temporarily removes this table. Restore
+            // the header and the very first snapshot before AppKit draws it.
+            if let saved = snapshot.defaults?.dictionary(forKey: PeerTable.sortKey),
+               let key = saved["column"] as? String, Column(rawValue: key) != nil,
+               let ascending = saved["ascending"] as? Bool {
+                table.sortDescriptors = [NSSortDescriptor(key: key, ascending: ascending)]
+                sortRows(in: table)
+            }
+            table.refreshSortHints()
             table.delegate = self
             table.dataSource = self
             let scroll = table.insideScrollingList()
@@ -394,18 +425,24 @@ struct PeerTable: NSViewRepresentable {
 
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
-        func update(_ next: PeerTable, table: Table, resort: Bool = false) {
-            let switched = snapshot.torrent != next.torrent
-            guard switched || resort || !LibraryIndex.sharesStorage(snapshot.peers, next.peers) else { return }
-            let previous = rows
-            let selected = !switched && rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
-            snapshot = next
-            rows = next.peers
+        private func sortRows(in table: Table) {
             if let descriptor = table.sortDescriptors.first, let key = descriptor.key,
                let field = Column(rawValue: key) {
                 let mode = table.mode
                 rows.sort { descriptor.ascending ? field.less($0, $1, in: mode) : field.less($1, $0, in: mode) }
             }
+        }
+
+        func update(_ next: PeerTable, table: Table, resort: Bool = false) {
+            let switched = snapshot.torrent != next.torrent
+            let refreshRows = switched || resort || !LibraryIndex.sharesStorage(snapshot.peers, next.peers)
+            // SwiftUI can replace the inspector binding while sharing the same rows.
+            snapshot = next
+            guard refreshRows else { return }
+            let previous = rows
+            let selected = !switched && rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
+            rows = next.peers
+            sortRows(in: table)
             if previous.count != rows.count { table.noteNumberOfRowsChanged() }
             refresh(table, previous: switched ? [] : previous)
             let index = selected.flatMap { id in rows.firstIndex { $0.id == id } }
@@ -416,7 +453,14 @@ struct PeerTable: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-            if let table = tableView as? Table { update(snapshot, table: table, resort: true) }
+            guard let table = tableView as? Table else { return }
+            if let first = table.sortDescriptors.first, let key = first.key, Column(rawValue: key) != nil {
+                snapshot.defaults?.set(["column": key, "ascending": first.ascending], forKey: PeerTable.sortKey)
+            } else {
+                snapshot.defaults?.removeObject(forKey: PeerTable.sortKey)
+            }
+            table.refreshSortHints()
+            update(snapshot, table: table, resort: true)
         }
 
         func refresh(_ table: Table, previous: [PeerInfo]) {

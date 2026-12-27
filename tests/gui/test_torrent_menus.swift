@@ -152,6 +152,7 @@ extension TorrentLibraryTests {
                 precondition(controls.filter == filter && checked(status()) == [candidate.title])
             }
             controls.clearFilters()
+            controls.sort(by: .speed, reversed: true)
             let single = menu(context().selectedCommands)
             let priority = single.item(withTitle: "Queue Priority")!.submenu!
             let tags = single.item(withTitle: "Tags")!.submenu!
@@ -160,6 +161,8 @@ extension TorrentLibraryTests {
             precondition(checked(priority) == ["Normal"] && checked(tags) == ["Linux"])
             choose(priority, "Finish First")
             precondition(store.state.libraryOperation == "priority" && store.state.libraryValue == "first")
+            precondition(controls.order == .speed && controls.reversed)
+            controls.sort(by: .queue)
             choose(tags, "Linux")
             precondition(store.state.libraryOperation == "removeTag" && store.state.libraryIds == "12")
             controls.select([a.id, b.id], rows: context().rows, store: store)

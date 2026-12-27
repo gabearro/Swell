@@ -499,6 +499,40 @@ proc liveConnections() =
     let rtc = sampleConnection(tc, p)
     doAssert rtc.transport == "WebRTC" and rtc.encryption == "DTLS"
     doAssert not rtc.holepunched and rtc.via.len == 0
+    when declared(recentDownloads):
+      privateAccess(TorrentClient)
+      p.peerInterested = true
+      p.timeline.channelAt = 30
+      p.timeline.establishedAt = 31
+      p.timeline.firstRequestAt = 33
+      p.timeline.requested = 3
+      p.timeline.declined = 1
+      p.timeline.cancelled = 1
+      p.noteReceivedBlock(0, 0, 4, 32)
+      runCps(p.sendPieceBlock(0, 0, "data", 33))
+      let duplex = runTask(id, tc, queued(id, "inspect", peer))
+      doAssert duplex["peerInterested"].getBool and duplex["uploadStatsAvailable"].getBool
+      doAssert not duplex["seeding"].getBool and duplex["uploadRequested"].getInt == 3
+      doAssert duplex["uploadCancelled"].getInt == 1 and duplex["uploadDeclined"].getInt == 1
+      doAssert duplex["uploadSent"].getInt == 0 and duplex["recentUploads"].len == 0
+      doAssert duplex["uploads"].len == 1 and duplex["requests"].len == 1
+      doAssert duplex["uploads"][0]["stage"].getStr == "Queued"
+      doAssert duplex["requests"][0]["length"].getInt == 4
+      doAssert duplex["recentDownloads"][0]["receivedAt"].getFloat == 32
+      doAssert duplex["history"][0]["detail"].getStr == "Peer requested its first block"
+      doAssert duplex["history"][1]["detail"].getStr == "First block received"
+      doAssert duplex["history"][2]["detail"].getStr == "WebTorrent peer connected"
+      doAssert duplex["history"][3]["detail"].getStr == "WebRTC data channel opened"
+      when defined(cpsWebTorrent):
+        tc.webCounters = WebTorrentStats(offersSent: 3, channelsOpened: 1, handshakes: 1)
+        tc.peerHistory.addLast(PeerRecord(timestamp: 31, endpoint: p.cachedAddr,
+          detail: "WebTorrent peer connected", transport: "WebRTC", generation: p.connGeneration))
+        let session = runTask(id, tc, queued(id, "history"))
+        doAssert session["webTorrent"]["handshakes"].getInt == 1
+        doAssert session["history"][0]["transport"].getStr == "WebRTC"
+        doAssert "recentUploads" notin buildSessionJson() and "recentDownloads" notin buildSessionJson()
+      doAssert p.cancelUpload(0, 0, 4)
+      echo "PASS: inspector keeps both block directions and WebRTC session history separate"
     var rates: PeerRates
     var metrics: ActivityMetrics
     var update = UiEvent(kind: uiProgress)

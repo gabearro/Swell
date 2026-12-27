@@ -549,6 +549,14 @@ struct TransferTable: NSViewRepresentable {
                 // too, keeping the progress hosts and any open menu intact.
                 table.enumerateAvailableRowViews { view, row in
                     guard after.rows.indices.contains(row) else { return }
+                    if !densityChanged && old.isDark == next.isDark && before.rows.indices.contains(row) {
+                        // A speed sort can move a few rows without changing
+                        // the rest. Compare the same visible position using
+                        // each snapshot's own offsets and group labels.
+                        let prior = before.rows[row], current = after.rows[row]
+                        if prior.id == current.id && prior.groups == current.groups &&
+                            old.torrents[prior.offset] == next.torrents[current.offset] { return }
+                    }
                     for (i, column) in table.tableColumns.enumerated() where !column.isHidden {
                         guard let cell = view.view(atColumn: i) as? NSView else { continue }
                         configure(cell, column: column, row: row)

@@ -1,6 +1,15 @@
 import Foundation
 import SwiftUI
 
+// The library publishes one array. Keep another transfer's rate update
+// from rebuilding this scroll view, including the graph and protocol labels.
+extension Component_SelectedOverview: Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.isDark == rhs.isDark &&
+            lhs.selected == rhs.selected && lhs.history == rhs.history
+    }
+}
+
 struct TransferInformation: View {
     let store: GUIStore
     let torrent: Torrent

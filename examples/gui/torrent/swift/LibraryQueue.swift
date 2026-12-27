@@ -425,7 +425,6 @@ struct LibraryCommands: View {
             let matches = entries.lazy.filter { (TransferPriority(rawValue: $0.queuePriority) ?? .normal) == priority }.count
             return Item(title: priority.title, selection: matches == entries.count ? .on : matches > 0 ? .mixed : .off) {
                 current { _ in
-                    controls.sort(by: .queue)
                     store.send(.library(ids, "priority", priority.rawValue))
                 }
             }

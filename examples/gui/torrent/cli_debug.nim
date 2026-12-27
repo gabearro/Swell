@@ -948,12 +948,28 @@ proc persistMetadata(client: TorrentClient): CpsFuture[bool] =
     cacheMagnetInfo(sessionDir.expandTilde, key, raw, layers, hints))
 
 type PeerSummarySnapshot = object
+  when declared(UploadSchedulingStats):
+    upload: UploadSchedulingStats
   when declared(DhtPeerDials):
     dials: DhtPeerDials
     closures: seq[PeerRecord]
   when declared(HolepunchExchange):
     exchange: HolepunchExchange
     capable, punchedInbound, punchedOutbound: int
+
+when declared(UploadSchedulingStats):
+  proc uploadSummary(s: UploadSchedulingStats): string =
+    # Counts describe the demand seen before this decision. Keep the
+    # chosen target and successful transitions separate from those counts.
+    if s.intervalSeconds <= 0: return ""
+    " | upload interested=" & $s.interested & " granted=" & $s.granted &
+      " sending=" & $s.sending & " pending=" & $s.pending & " idle=" & $s.idle &
+      " waiting=" & $s.waiting & " untried=" & $s.untried & " returning=" & $s.returning &
+      " deferred=" & $s.deferred &
+      " payloadBps=" & $int64(s.payloadBytes.float / s.intervalSeconds) &
+      " rateLimited=" & $s.rateLimited & " queuePressure=" & $s.queuePressure &
+      " target=" & $s.target & " chokes=" & $s.chokes & " unchokes=" & $s.unchokes &
+      " probing=" & $s.probing
 
 when declared(HolepunchExchange):
   proc countRoute(s: var PeerSummarySnapshot, p: PeerConn) =
@@ -1020,6 +1036,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient, unresolved = false
           if gPeerStats:
             diagnostics.dials = client.dhtDials
             diagnostics.closures = client.recentPeerEvents()
+            when declared(uploadScheduling):
+              diagnostics.upload = client.uploadScheduling()
             when declared(HolepunchExchange):
               diagnostics.exchange = client.hp.exchange
         if client.pieceMgr != nil:
@@ -1043,6 +1061,8 @@ proc drainClientEvents(torrentId: int, client: TorrentClient, unresolved = false
           var summary: string = peerSummary(diagnostics.dials, diagnostics.closures)
           when declared(HolepunchExchange):
             summary.add(holepunchSummary(diagnostics))
+          when declared(UploadSchedulingStats):
+            summary.add(uploadSummary(diagnostics.upload))
           if summary != lastPeerSummary:
             lastPeerSummary = summary
             log "[PEERS " & $torrentId & "] " & summary

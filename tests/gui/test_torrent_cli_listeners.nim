@@ -21,6 +21,17 @@ when declared(DhtPeerDials):
     doAssert "DHT/TCP/BitTorrent handshake/reset=1" in stats and "DHT/TCP/Connecting/timeout=1" in stats
     echo "PASS: peer summary separates stages without including addresses or raw errors"
 
+when declared(UploadSchedulingStats):
+  block uploadDecision:
+    doAssert uploadSummary(default(UploadSchedulingStats)) == ""
+    let stats = uploadSummary(UploadSchedulingStats(intervalSeconds: 2, payloadBytes: 65536,
+      interested: 9, granted: 5, sending: 2, pending: 1, idle: 2, waiting: 4, untried: 3,
+      returning: 1, deferred: 1, queuePressure: true, target: 4, chokes: 2, unchokes: 1, probing: true))
+    doAssert "upload interested=9 granted=5 sending=2 pending=1 idle=2" in stats
+    doAssert "waiting=4 untried=3 returning=1 deferred=1 payloadBps=32768" in stats
+    doAssert "rateLimited=false queuePressure=true target=4 chokes=2 unchokes=1 probing=true" in stats
+    echo "PASS: peer stats separate measured upload demand from the next grant budget"
+
 when declared(HolepunchExchange) and compiles(default(PeerConn).pendingIntroductions):
   block liveRoutes:
     let remote = PeerConn(inbound: true, transport: ptUtp, source: srcIncoming,

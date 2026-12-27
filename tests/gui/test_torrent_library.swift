@@ -943,6 +943,19 @@ struct TorrentLibraryTests {
         let before = TransferSnapshot(store: store, controls: controls, location: location).context
         let summary = LibrarySummary(before, total: 0)
         precondition(!before.compactRows)
+        controls.reversed = true
+        precondition(TorrentLibraryControls(defaults: defaults).reversed)
+        for order in LibraryOrder.allCases {
+            for reverse in [true, false] {
+                controls.sort(by: order, reversed: reverse)
+                let restored = TorrentLibraryControls(defaults: defaults)
+                precondition(restored.order == order && restored.reversed == reverse)
+            }
+        }
+        defaults.set(["order": "Obsolete", "reversed": true], forKey: "library.sort")
+        let fallback = TorrentLibraryControls(defaults: defaults)
+        precondition(fallback.order == .queue && !fallback.reversed)
+        controls.sort(by: .queue)
         controls.compactRows = true
         precondition(TorrentLibraryControls(defaults: defaults).compactRows)
         precondition(before != before.current)
