@@ -1006,14 +1006,17 @@ to pass.
 CI caches the installed Nimble packages and registry index by OS,
 architecture, tool versions, manifest, lockfile and setup files. Each job
 verifies the cached files and regenerates its paths. An incomplete restore
-falls back to a clean install. Test jobs also use [ccache](https://ccache.dev/)
-for C compilation, with a 96 MB limit per job and separate caches for each
-platform, compiler and test group. Every selected test runs on a cache hit.
-The static OpenSSL build is keyed by its pinned build script, architecture,
-macOS SDK and Clang version. Jobs check the library hashes before linking.
-The release bridge compiles from scratch. The signed app, Sparkle signing
-tools and keys stay out of the caches. **Run workflow** in GitHub Actions
-repeats the tests and packaging without publishing a preview.
+falls back to a clean install. The static OpenSSL cache key includes the
+pinned build script, architecture, macOS SDK and Clang version. Each job
+checks the library hashes before linking.
+
+Nim generates C sources in a fresh directory at a consistent path.
+[ccache](https://ccache.dev/) reuses matching compilations, with a 96 MB
+limit per job. Release objects have their own cache, separate from tests
+and keyed by the macOS SDK and compiler. Every build links a new bridge,
+packages a new app and runs the checks. The app, signing tools and keys
+stay out of the caches. A successful master push signs and publishes a new
+update. **Run workflow** repeats the checks without publishing.
 
 To repeat one group, use its one-based index and group count, for example
 `CPS_TEST_SHARD=2/3 nimble test`. This runs tests 2, 5, 8 and so on. Leave

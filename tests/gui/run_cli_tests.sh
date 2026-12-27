@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/cps-torrent-cli.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-nim c --parallelBuild:2 --hints:off -d:cliLogPath:"$work/cli.log" --nimcache:"$work/cache" -o:"$work/cli_debug" examples/gui/torrent/cli_debug.nim
+nim c --parallelBuild:2 --hints:off -d:cliLogPath:"$work/cli.log" --nimcache:"${CPS_CI_NIMCACHE:-$work}/cache" -o:"$work/cli_debug" examples/gui/torrent/cli_debug.nim
 
 cd "$work"
 export HOME="$work/home"

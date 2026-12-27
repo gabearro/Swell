@@ -39,7 +39,7 @@ xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
   "${flags[@]}" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
 nim c "${bridge_flags[@]}" --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
   --passL:-Wl,-install_name,@rpath/libgui_bridge_latest.dylib \
-  --nimcache:"$work/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim
+  --nimcache:"${CPS_CI_NIMCACHE:-$work}/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

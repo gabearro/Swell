@@ -12,6 +12,8 @@ permissions:
 jobs:
   openssl:
     runs-on: macos-latest
+    outputs:
+      toolchain: ${{ steps.apple.outputs.id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -71,8 +73,10 @@ jobs:
       - uses: ./.github/actions/setup-cps
         with:
           publish-packages: ${{ matrix.suite == 'package' }}
-          # Only test jobs can reuse C objects. Compile the release bridge afresh.
-          objects: ${{ matrix.suite != 'package' && format('{0}-{1}', matrix.suite, matrix.shard) || '' }}
+          # Release objects have a separate partition tied to the macOS SDK.
+          objects: >-
+            ${{ matrix.suite == 'package' && format('release-{0}', needs.openssl.outputs.toolchain)
+                || format('{0}-{1}', matrix.suite, matrix.shard) }}
       - name: Check the release architecture and Swift toolchain
         run: |
           swift --version

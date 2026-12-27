@@ -50,7 +50,7 @@ if [[ ${1:-} == --benchmark || ${1:-} == --render ]]; then
   "$work/$bench"
   exit
 fi
-nim c --nimcache:"$work/nimcache" --parallelBuild:2 --threads:on --mm:atomicArc --app:lib -d:sessionDir="$work/session" --out:"$work/test.dylib" examples/gui/torrent/bridge.nim
+nim c --nimcache:"${CPS_CI_NIMCACHE:-$work}/nimcache" --parallelBuild:2 --threads:on --mm:atomicArc --app:lib -d:sessionDir="$work/session" --out:"$work/test.dylib" examples/gui/torrent/bridge.nim
 xcrun swiftc -swift-version 6 -parse-as-library -whole-module-optimization \
   -target "$(uname -m)-apple-macosx14.0" "$work"/*.swift tests/gui/test_torrent_{library,menus,activity,composer,drives,playback,sources,connections,inspector,file_table}.swift -o "$work/tests"
 "$work/tests" "$work/test.dylib"

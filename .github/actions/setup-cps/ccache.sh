@@ -27,7 +27,11 @@ tar -xzf "$name.tar.gz" "$name/ccache"
 ln -s ccache "$bin/$compiler"
 ln -s ccache "$bin/cc"
 echo "$bin" >> "$GITHUB_PATH"
+# ccache keys include source paths. Start with a new directory at the same
+# location on each runner. Only cps-ccache is saved between jobs.
+mkdir "$RUNNER_TEMP/cps-nimcache"
 {
+  echo "CPS_CI_NIMCACHE=$RUNNER_TEMP/cps-nimcache"
   echo "CCACHE_DIR=$RUNNER_TEMP/cps-ccache"
   echo "CCACHE_COMPILERCHECK=content"
   echo "CCACHE_MAXSIZE=96M"
