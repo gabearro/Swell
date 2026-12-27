@@ -32,7 +32,8 @@ intents=0
 if xcrun --find appintentsmetadataprocessor >/dev/null 2>&1 && xcrun xcodebuild -version >/dev/null 2>&1; then
   intents=1
   echo '["AppIntent", "AppEnum", "AppShortcutsProvider"]' > "$work/intent-protocols.json"
-  flags+=(-Xfrontend -const-gather-protocols-list -Xfrontend "$work/intent-protocols.json"
+  # Swift 6.3 and 6.4 both accept the file option. The list alias requires 6.4.
+  flags+=(-Xfrontend -const-gather-protocols-file -Xfrontend "$work/intent-protocols.json"
           -emit-const-values-path "$work/Swell.swiftconstvalues")
 else
   echo "Xcode's metadata processor is unavailable. This build omits Shortcuts integration." >&2
