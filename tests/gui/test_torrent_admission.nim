@@ -146,6 +146,54 @@ when defined(macosx) and declared(storageVolumeId):
     library("0", "resume")
     doAssert gCommandQueue.drainAll()[0].config.expectedVolumeId == Volume
 
+    # Never parse the same file concurrently in the metadata reader and
+    # the starting client. A queued file still needs one metadata read.
+    for occupied in [false, true]:
+      resetAdmission()
+      gRuntime.maxConcurrent = "1"
+      if occupied:
+        discard registerTorrent("busy", "", false, @[], torrentPath = "busy.torrent")
+        discard gCommandQueue.drainAll()
+      gDownloadDir = Folder
+      issue(tagDropTorrentFile, [input(fldAddTorrentPath, "next.torrent")])
+      let probe = gCommandQueue.drainAll()
+      doAssert probe.len == 1 and probe[0].kind == cmdReadVolume
+      let next = ord(occupied)
+      deliver(volumeResult(next))
+      let actions = gCommandQueue.drainAll()
+      doAssert actions.len == 1 and actions[0].intParam == next
+      doAssert actions[0].kind == (if occupied: cmdReadMetadata else: cmdResumeTorrent)
+      doAssert gTorrents[next].metadataRequested == occupied
+      doAssert gTorrents[next].clientActive != occupied
+
+    # A completed preview can supply a queued magnet's files from the
+    # cache. An admitted magnet already reads that cache during startup.
+    for slots in ["0", "1"]:
+      for occupied in [false, true]:
+        for preview in [false, true]:
+          resetAdmission()
+          gRuntime.maxConcurrent = slots
+          if occupied:
+            discard registerTorrent("busy", "", false, @[], torrentPath = "busy.torrent")
+            discard gCommandQueue.drainAll()
+          let next = ord(occupied)
+          let waiting = occupied and slots == "1"
+          if preview:
+            deliver(UiEvent(kind: uiPreview, text: uri, expectedLayout: repeat("12", 20)))
+          issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, uri), input(fldAddPaused, false),
+            input(fldAddDownloadDir, Folder)])
+          let probe = gCommandQueue.drainAll()
+          doAssert probe.len == 1 and probe[0].kind == cmdReadVolume
+          deliver(volumeResult(next))
+          let actions = gCommandQueue.drainAll()
+          doAssert gTorrents[next].clientActive != waiting
+          if waiting and not preview:
+            doAssert actions.len == 0
+          else:
+            doAssert actions.len == 1 and actions[0].intParam == next
+            doAssert actions[0].kind == (if waiting: cmdReadMetadata else: cmdAddTorrentMagnet)
+          doAssert gTorrents[next].metadataRequested == (waiting and preview)
+
     resetAdmission()
     importTransfers($(%*[uri]), Folder, """{"paused":true}""")
     doAssert parseJson(gRuntime.importResult)["outcomes"][0].getStr == "accepted"

@@ -81,10 +81,18 @@ proc connectionOptions(ts: TorrentState): JsonNode =
     result["tiers"] = if ts.connections.overrideTrackers: %ts.connections.tiers else: %original
 
 proc enqueueNetworkChange(task: ConnectionTask): bool =
-  var ids: seq[int]
-  for ts in gTorrents:
+  # A rejected Save must leave even unconfirmed goal checks in flight.
+  # The main thread is the only producer of commands during this call.
+  if gCommandQueue.count.load(moAcquire) >= MailboxMaxCapacity:
+    showNotice("Command queue is full. Please retry.")
+    return
+  var ids, goalStops: seq[int]
+  for ts in gTorrents.mitems:
     if ts.clientActive and not ts.pausePending and not ts.removalPending and ts.location == nil:
-      ids.add(ts.id)
+      # Resolve the claim before sending IDs to the worker. Its stop may
+      # already have finished by the time the network command is drained.
+      if ts.cancelSeedCheck(): ids.add(ts.id)
+      else: goalStops.add(ts.id)
   if not enqueueCommand(BridgeCommand(kind: cmdApplyNetwork, connectionTask: task,
       config: configSnapshot(), incomingPeersEnabled: gRuntime.incomingPeersEnabled,
       portMappingEnabled: gRuntime.portMappingEnabled,
@@ -92,6 +100,9 @@ proc enqueueNetworkChange(task: ConnectionTask): bool =
     return
   # The worker accepted one indivisible command. Restore the user's queue
   # intent on stop and on quit, even if a slow disk delays acknowledgment.
+  # Already claimed goals use the normal final-stop path without sending
+  # another stop or granting a restart on the new network.
+  if goalStops.len > 0: discard queuePause(goalStops, forQueue = true)
   for id in ids:
     let ts = findTorrentById(id)
     ts.pausePending = true
@@ -131,14 +142,18 @@ proc finishConnection(evt: UiEvent): uint32 =
     if gRuntime.pendingNetwork != task.token: return
     gRuntime.pendingNetwork = ""
     finishNetworkSetup(task, evt.text)
-  connectionReply(task.token, evt.text, evt.text2)
+  if task.mergingDuplicate:
+    if evt.text.len > 0: showNotice("Could not merge trackers. Try again from the Trackers tab.")
+  else:
+    connectionReply(task.token, evt.text, evt.text2)
   if evt.text.len > 0: return
   let ts = findTorrentById(evt.torrentId)
   if ts == nil or ts.removalPending: return
   case task.operation
   of "set-trackers":
-    if ts.protocol.isPrivate: return
+    if ts.protocol.isPrivate or (task.editTarget >= 0 and task.editTarget != evt.torrentId): return
     ts[].setEditedTrackers(task)
+    if task.mergingDuplicate: showNotice("Trackers merged")
     result = dmTorrents or dmTrackers
   of "ban":
     if evt.text3.len > 0 and evt.text3 notin ts.connections.bans:
@@ -216,12 +231,25 @@ proc handleConnectionCommand(raw: string) =
     let data = if input.hasKey("data"): input["data"] else: newJObject()
     if data.kind != JObject: raise newException(ValueError, "Invalid connection options.")
     let id = input.number("id", -1, high(int32).int, -1)
-    let indexAction = op in ["index-search", "index-start", "index-pause", "index-clear"]
+    let indexAction = op in ["index-search", "index-start", "index-pause", "index-clear",
+                             "index-budget", "index-check"]
     if indexAction:
       if id != -1: raise newException(ValueError, "Index commands apply to the entire library.")
       if op == "index-search":
         task.query = data.shortString("query", 512)
         task.revision = data.shortString("revision", 24)
+        task.indexOrder = data.shortString("order", 24)
+        task.includeFiles = data{"includeFiles"}.getBool
+        task.prioritizeResults = data{"prioritize"}.getBool
+        task.indexedSince = data.number("since", 0, high(int))
+      if op == "index-budget":
+        task.checksPerMinute = data.number("checksPerMinute", 0, 12)
+        if task.checksPerMinute notin IndexCheckRates:
+          raise newException(ValueError, "Choose an availability check budget.")
+      if op == "index-check":
+        task.query = data.shortString("hash", 40)
+        if task.query.len != 40 or not task.query.allCharsInSet(HexDigits):
+          raise newException(ValueError, "Choose a public index result.")
       if op == "index-start":
         loadSession()
         if not gDhtEnabled: raise newException(ValueError, "Enable DHT in Settings first.")
@@ -246,6 +274,10 @@ proc handleConnectionCommand(raw: string) =
         connectionReply(token)
         return
       of "set-trackers":
+        for pending in gRuntime.connectionRequests.values:
+          if pending.operation == "set-trackers" and pending.editTarget == id:
+            raise newException(ValueError, "Wait for the current tracker edit to finish.")
+        task.editTarget = id
         if ts.protocol.isPrivate or ts.metadataPending or ts.pieceCount <= 0:
           raise newException(ValueError, "Wait for verified public torrent metadata before editing trackers.")
         task.restore = data{"restore"}.getBool()
@@ -281,8 +313,12 @@ proc handleConnectionCommand(raw: string) =
       raise newException(ValueError, gStatusText)
     gRuntime.connectionRequests[token] = task
     if op == "apply-profile": gRuntime.pendingNetwork = token
-    if indexAction and op != "index-search":
+    if op == "index-budget":
+      gRuntime.indexChecksPerMinute = task.checksPerMinute
+      saveSession()
+    if op in ["index-start", "index-pause", "index-clear"]:
       gRuntime.indexEnabled = op == "index-start"
+      if op == "index-clear": gRuntime.indexChecksPerMinute = 0
       saveSession()
   except CatchableError as err:
     if token.len > 0: connectionReply(token, err.msg)

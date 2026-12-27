@@ -24,7 +24,19 @@ bash scripts/generate_app.sh "$work" "$work/generated" --configuration Release
 swift="$work/generated/Swell/App/Generated"
 # The standalone compiler doesn't have Xcode's SwiftUI preview plug-in.
 sed -i '' '/^#Preview {$/,/^}$/d' "$swift/GUI.generated.swift"
-flags=(-target "$(uname -m)-apple-macosx14.0")
+triple="$(uname -m)-apple-macosx14.0"
+flags=(-target "$triple" -module-name Swell)
+# App Intents need Swift's constant metadata as well as a linked executable.
+# The standalone Command Line Tools may lack Xcode's extraction tool.
+intents=0
+if xcrun --find appintentsmetadataprocessor >/dev/null 2>&1 && xcrun xcodebuild -version >/dev/null 2>&1; then
+  intents=1
+  echo '["AppIntent", "AppEnum", "AppShortcutsProvider"]' > "$work/intent-protocols.json"
+  flags+=(-Xfrontend -const-gather-protocols-list -Xfrontend "$work/intent-protocols.json"
+          -emit-const-values-path "$work/Swell.swiftconstvalues")
+else
+  echo "Xcode's metadata processor is unavailable. This build omits Shortcuts integration." >&2
+fi
 if [[ -n ${SWELL_SPARKLE_DIR:-} ]]; then
   # A local source build must never silently replace itself with a preview.
   [[ ${GITHUB_RUN_NUMBER:-} =~ ^[1-9][0-9]*$ && ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]] || {
@@ -37,6 +49,9 @@ if [[ -n ${SWELL_SPARKLE_DIR:-} ]]; then
 fi
 xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
   "${flags[@]}" -o "$app/Contents/MacOS/Swell" "$swift"/*.swift
+if [[ $intents == 1 ]]; then
+  bash scripts/extract_app_intents.sh "$swift" "$work" "$app" "$triple"
+fi
 nim c "${bridge_flags[@]}" --parallelBuild:2 --threads:on --mm:atomicArc --app:lib \
   --passL:-Wl,-install_name,@rpath/libgui_bridge_latest.dylib \
   --nimcache:"${CPS_CI_NIMCACHE:-$work}/bridge" --out:"$bridge" examples/gui/torrent/bridge.nim

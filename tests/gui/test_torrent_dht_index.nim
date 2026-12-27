@@ -26,10 +26,53 @@ proc infoBytes(name: string, restricted = false): string =
   if restricted: node["private"] = bInt(1)
   encode(node)
 
+proc folderBytes(name: string): string =
+  let node = bDict()
+  let first = bDict()
+  first["path"] = bList(bStr("Reports"), bStr("October.pdf"))
+  first["length"] = bInt(1)
+  let second = bDict()
+  second["path"] = bList(bStr("Reports"), bStr("November.pdf"))
+  second["length"] = bInt(1)
+  node["name"] = bStr(name)
+  node["files"] = bList(first, second)
+  node["piece length"] = bInt(16384)
+  node["pieces"] = bStr(newString(20))
+  encode(node)
+
 proc resetLibrary(root: string) =
   bridgeResetForTest()
   gEventLoopRunning = true  # keep every UI command in its manual mailbox
   gDownloadDir = root
+
+proc discoveryCommands(root: string) =
+  resetLibrary(root)
+  doAssert gRuntime.indexChecksPerMinute == 0 and not gRuntime.indexEnabled
+  for rate in [-1, 2, 60]:
+    handleConnectionCommand($(%*{"token": "invalid", "operation": "index-budget",
+                                  "data": {"checksPerMinute": rate}}))
+    doAssert gCommandQueue.drainAll().len == 0 and gRuntime.indexChecksPerMinute == 0
+  handleConnectionCommand($(%*{"token": "change", "operation": "index-budget",
+                                "data": {"checksPerMinute": 4}}))
+  doAssert gCommandQueue.drainAll()[0].connectionTask.checksPerMinute == 4
+  doAssert gRuntime.indexChecksPerMinute == 4 and not gRuntime.indexEnabled
+  let saved = parseJson(buildSessionJson())
+  resetLibrary(root)
+  discard restoreSessionFromJson(saved)
+  doAssert gRuntime.indexChecksPerMinute == 4 and not gRuntime.indexEnabled
+  handleConnectionCommand($(%*{"token": "lookup", "operation": "index-search",
+    "data": {"query": "reports", "order": "availability", "includeFiles": true, "since": 42}}))
+  let task = gCommandQueue.drainAll()[0].connectionTask
+  doAssert task.includeFiles and task.indexOrder == "availability" and task.indexedSince == 42
+  doAssert not task.prioritizeResults
+  handleConnectionCommand($(%*{"token": "bad", "operation": "index-check", "data": {"hash": "bad"}}))
+  doAssert gCommandQueue.drainAll().len == 0
+  handleConnectionCommand($(%*{"token": "clear", "operation": "index-clear"}))
+  doAssert gCommandQueue.drainAll()[0].connectionTask.operation == "index-clear"
+  doAssert gRuntime.indexChecksPerMinute == 0 and not gRuntime.indexEnabled
+  restoreSettings(%*{"dhtIndexChecksPerMinute": 3})
+  doAssert gRuntime.indexChecksPerMinute == 0
+  echo "PASS: index budget round trip, invalid values, query controls and Clear"
 
 proc libraryKeys(root: string) =
   resetLibrary(root)
@@ -169,7 +212,12 @@ proc catalogLifecycle(path: string): CpsVoidFuture {.cps.} =
   doAssert page["results"].len == 1 and page["count"].getInt == 1
   let revision = page["revision"].getStr
   let tick = await index.searchIndex("fixture", revision)
-  doAssert not tick.hasKey("results")
+  # A clock-minute boundary can legitimately expire the cached page.
+  doAssert not tick.hasKey("results") or tick["revision"].getStr != revision
+  let different = await index.searchIndex("other", revision)
+  doAssert different["results"].len == 0 and different["revision"].getStr != revision
+  let changed = await index.searchIndex("fixture", revision, "size", true)
+  doAssert changed["results"].len == 1 and changed["revision"].getStr != revision
   exclusions.excludePrivate("", "", v2(2))
   let hidden = await index.searchIndex("fixture", revision)
   doAssert hidden["results"].len == 0 and hidden["revision"].getStr != revision
@@ -178,9 +226,19 @@ proc catalogLifecycle(path: string): CpsVoidFuture {.cps.} =
   index.enabled = true
   let pending = newCpsVoidFuture()
   index.holdWrite(pending)
+  let another = DhtEntry(name: "Public second fixture", infoHash: bytesToHex(sampleKey(11)), files: 1)
+  await spawnBlocking(proc() {.gcsafe.} = catalogStore(path, another))
+  # A reply already dispatched to the disk executor must not publish
+  # pre-clear matches to a saved-search monitor. Reads initiated while
+  # clearing must wait for the destructive operation to retire.
+  let priorRead = index.searchIndex("", "", prioritize = true)
   let pause = indexRequest(index, ClientConfig(), ConnectionTask(operation: "index-pause"))
   let clear = indexRequest(index, ClientConfig(), ConnectionTask(operation: "index-clear"))
+  let concurrent = index.searchIndex("second", "")
   doAssert not pause.finished and not clear.finished and not index.enabled
+  doAssert not concurrent.finished
+  let cancelled = await priorRead
+  doAssert cancelled["results"].len == 0 and cancelled["revision"].getStr == ""
   pending.complete()
   await waitAll([pause, clear])
   pause.read()
@@ -189,6 +247,8 @@ proc catalogLifecycle(path: string): CpsVoidFuture {.cps.} =
   doAssert replies.len == 2 and replies[0].text.len == 0 and replies[1].text.len == 0
   let cleared = await index.searchIndex("", "")
   doAssert cleared["count"].getInt == 0 and cleared["results"].len == 0
+  let after = await concurrent
+  doAssert after["count"].getInt == 0 and after["results"].len == 0
   doAssert exclusions.excludes(sampleKey(2))
   echo "PASS: revision-aware local search, pause and clear honor the stop barrier"
 
@@ -197,6 +257,8 @@ when declared(startIndex):
     sampled, later, lookups, held: seq[NodeId]
     heldPort, fallbackPort: uint16
     invalid, samples: int
+    checks: seq[NodeId]
+    scrapeMode: int
 
   proc serve(socket: UdpSocket, peerPort: uint16, script: RootScript, nodeIndex = 42) =
     let node = sampleKey(nodeIndex)
@@ -219,6 +281,18 @@ when declared(startIndex):
           response = encodeSampleResponse(id, node, DhtSamples(interval: 600,
             total: hashes.len, hashes: hashes))
         of "get_peers":
+          if query.scrape and script.scrapeMode != 0:
+            script.checks.add(query.infoHash)
+            if script.scrapeMode == 3: return
+            var filters: DhtFilters
+            if script.scrapeMode == 1:
+              filters.seeds.addScrapeIp("192.0.2.1")
+              filters.seeds.addScrapeIp("192.0.2.2")
+              filters.peers.addScrapeIp("192.0.2.3")
+            response = encodeGetPeersResponse(id, node, "token", peers = @[(Loopback, 6123'u16)],
+                                              filters = filters)
+            if not socket.trySendToAddr(response, Loopback, endpoint[1]): inc script.invalid
+            return
           script.lookups.add(query.infoHash)
           if query.scrape: inc script.invalid
           let port = if query.infoHash in script.held: script.heldPort
@@ -371,7 +445,7 @@ when declared(startIndex):
     doAssert parent != nil and gClients.len == 0
     doAssert parent.effectiveRate(Upload) == 8192 and parent.effectiveRate(Download) == 16384
     gDht = service
-    let first = infoBytes("First")
+    let first = folderBytes("First")
     let restricted = infoBytes("Restricted", true)
     let late = infoBytes("Last")
     let excluded = newDhtExclusions()
@@ -403,8 +477,13 @@ when declared(startIndex):
     doAssert parent.buckets[Download].tokens < received - HandshakeLength
     doAssert not index.indexStatus()["running"].getBool
     doAssert index.indexStatus()["sampled"].getInt == script.sampled.len
+    doAssert index.indexStatus()["metadataAttempts"].getInt == 3
+    doAssert index.indexStatus()["metadataVerified"].getInt == 1
     let page = await index.searchIndex("", "")
     doAssert page["count"].getInt == 1 and page["results"][0]["name"].getStr == "First"
+    let filePage = await index.searchIndex("November", "", includeFiles = true)
+    doAssert filePage["results"][0]["matchingFile"].getStr == "Reports/November.pdf"
+    doAssert "October" notin $filePage
     await checkPreviewBudget(cfg)
     doAssert enqueueCommand(BridgeCommand(kind: cmdShutdown))
     await worker
@@ -423,6 +502,93 @@ when declared(startIndex):
   proc headroom(load: Load): IndexHeadroom =
     result = proc(): tuple[slots: int, downloading: bool] =
       (load.available, load.downloading)
+
+  when declared(checkAvailability):
+    proc checkEstimates(path: string): CpsVoidFuture {.cps.} =
+      let node = newUdpSocket()
+      node.bindAddr(Loopback, 0)
+      let script = RootScript(scrapeMode: 1)
+      node.serve(0'u16, script)
+      let service = newDhtService(bindAddress = Loopback,
+        bootstrapNodes = @[DhtNode(ip: Loopback, port: node.localPort.uint16)])
+      var cfg = defaultConfig()
+      cfg.sharedDht = service
+      cfg.maxPeers = 20
+      let keys = newDhtExclusions()
+      keys.excludePrivate("", "", v2(55))
+      let index = newDhtIndex(path, true, keys)
+      let load = Load(available: 10)
+      let blocked = DhtEntry(name: "Known private alias", infoHash: bytesToHex(sampleKey(54)),
+                            v2Hash: v2(55), files: 1)
+      let visible = DhtEntry(name: "Visible", infoHash: bytesToHex(sampleKey(52)), files: 1)
+      let requested = DhtEntry(name: "Selected", infoHash: bytesToHex(sampleKey(51)), files: 1)
+      await spawnBlocking(proc() {.gcsafe.} = catalogStoreBatch(path, [blocked, visible, requested]))
+      index.startIndex(cfg, headroom = load.headroom())
+      while not service.dhtHealth().ready: await cpsSleep(10)
+      await cpsSleep(250)
+      doAssert index.indexStatus()["checksPerMinute"].getInt == 0 and script.checks.len == 0
+      await index.checkAvailability(requested.infoHash)
+      let repeated = index.checkAvailability(requested.infoHash)
+      await waitAll([repeated])
+      doAssert repeated.hasError
+      let page = await index.searchIndex("", "", order = "availability")
+      doAssert page["results"].len == 2 and page["results"][0]["infoHash"].getStr == requested.infoHash
+      doAssert page["results"][0]["estimate"]["seeds"].getInt == 2
+      doAssert page["estimates"].getInt == 1 and page["checks"].getInt == 1
+      doAssert script.checks == @[sampleKey(51)]
+      # No automatic work while a foreground download is underway.
+      load.downloading = true
+      script.scrapeMode = 2
+      index.setCheckRate(12)
+      await cpsSleep(1250)
+      doAssert script.checks == @[sampleKey(51)]
+      load.downloading = false
+      while index.indexStatus()["checks"].getInt < 2: await cpsSleep(20)
+      doAssert script.checks == @[sampleKey(51), sampleKey(52)]
+      let contacts = await index.searchIndex("Visible", "")
+      doAssert contacts["results"][0]["estimate"]["replies"].getInt == 0
+      doAssert contacts["results"][0]["estimate"]["observed"].getInt == 1
+      doAssert contacts["contactsOnly"].getInt == 1 and contacts["estimates"].getInt == 1
+      let pending = DhtEntry(name: "New entry", infoHash: bytesToHex(sampleKey(53)), files: 1)
+      await spawnBlocking(proc() {.gcsafe.} = catalogStore(path, pending))
+      script.scrapeMode = 3
+      index.setCheckRate(0)
+      index.setCheckRate(12)
+      await cpsSleep(500)
+      doAssert script.checks.len == 2  # 12/minute requires a five second gap.
+      await index.stopIndex()
+      cfg.dhtFeatures.disableScrape = true
+      index.startIndex(cfg, headroom = load.headroom())
+      await cpsSleep(500)
+      doAssert not index.indexStatus()["canCheck"].getBool and script.checks.len == 2
+      let disabled = index.checkAvailability(pending.infoHash)
+      await waitAll([disabled])
+      doAssert disabled.hasError and script.checks.len == 2
+      await index.stopIndex()
+      cfg.dhtFeatures.disableScrape = false
+      index.startIndex(cfg, headroom = load.headroom())
+      while script.checks.len < 3: await cpsSleep(20)
+      # Closing the budget cancels this unanswered check without recording a zero.
+      index.setCheckRate(0)
+      while index.indexStatus(){"checking"}.getStr.len > 0: await cpsSleep(10)
+      let late = DhtEntry(name: "Newly private", infoHash: bytesToHex(sampleKey(56)), files: 1)
+      await spawnBlocking(proc() {.gcsafe.} = catalogStore(path, late))
+      let checking = index.checkAvailability(late.infoHash)
+      while script.checks.len < 4: await cpsSleep(10)
+      keys.excludePrivate(late.infoHash, "", "")
+      doAssert index.indexStatus(){"checking"}.getStr.len == 0
+      await waitAll([checking])
+      doAssert checking.hasError
+      let hidden = await index.searchIndex("Newly", "")
+      doAssert hidden["results"].len == 0
+      await index.stopIndex()
+      await service.shutdown()
+      doAssert service.dhtHealth().pending == 0 and script.invalid == 0 and script.lookups.len == 0
+      doAssert script.checks == @[sampleKey(51), sampleKey(52), sampleKey(53), sampleKey(56)]
+      doAssert index.indexStatus()["checks"].getInt == 2
+      node.cancelOnRecv()
+      node.close()
+      echo "PASS: opt-in read-only availability checks, private aliases, demand, pacing and cancellation"
 
   proc checkAdaptive(path: string): CpsVoidFuture {.cps.} =
     let node = newUdpSocket()
@@ -580,6 +746,7 @@ proc main() =
   gLogReady = true
   defer: gLogFile.close()
   ensureInit()
+  discoveryCommands(root)
   libraryKeys(root)
   admissions(root)
   privateDiscovery(root)
@@ -590,6 +757,10 @@ proc main() =
     runCps(lifecycle)
     lifecycle.read()
     when declared(startIndex):
+      when declared(checkEstimates):
+        let checks = withTimeout(checkEstimates(root / "checks.sqlite"), 16000)
+        runCps(checks)
+        checks.read()
       let online = withTimeout(checkIndex(root / "isolated.sqlite"), 12000)
       runCps(online)
       online.read()

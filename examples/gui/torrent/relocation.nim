@@ -326,6 +326,45 @@ proc gather(root: cint, rootPath: string, info: TorrentInfo, parts: string,
   if moving and "skip" in priorities:
     result.addBoundaries(root, info, starts, parts, priorities, cancelled)
 
+proc missingPayload*(parent: string, info: TorrentInfo, originalFile: bool,
+                     priorities: seq[string], allSelected: bool, verified: string,
+                     cancelled: Cancellation): string {.gcsafe.} =
+  ## Check the selected file paths without creating them. A partial download
+  ## need not have opened every selected file yet. Its verified pieces tell
+  ## us which of those files must already exist. Check skipped paths for
+  ## links as well, since the hash scan can read shared boundary data.
+  let parts = validate(info, cancelled)
+  let folder = if originalFile: parent else: parent / info.name
+  let root = openRoot(folder, missingOk = true)
+  if root < 0: return info.name
+  defer: discard posix.close(root)
+  if getFileInfo(parent).id.device.uint64 != root.status.st_dev.uint64:
+    fail("The folder is on a different drive.")
+  if not originalFile: discard gather(root, folder, info, parts, false, cancelled)
+  var offset = 0'i64
+  for i, file in info.files:
+    cancelled.checkCancelled()
+    let start = offset
+    offset += file.length
+    when compiles(file.padLength): offset += file.padLength
+    if i < priorities.len and priorities[i] == "skip": continue
+    var required = allSelected
+    if not required and file.length > 0 and verified.len > 0 and info.pieceLength > 0:
+      let first = int(start div info.pieceLength)
+      let last = min(verified.high, int((start + file.length - 1) div info.pieceLength))
+      for piece in first .. last:
+        if verified[piece] == '3':
+          required = true
+          break
+    if not required: continue
+    let directory = openDirectory(root, file.path.parentDir)
+    if directory < 0: return file.path
+    defer: discard posix.close(directory)
+    let item = directory.fileStamp(file.path, missingOk = true)
+    if item == default(Stamp): return file.path
+    if allSelected and item.bytes != file.length:
+      fail("File size changed — " & file.path)
+
 proc syncData(fd: cint) =
   while fsync(fd) < 0:
     if osLastError().int != EINTR: raiseOSError(osLastError())
@@ -589,8 +628,8 @@ proc prepareRelocation*(sourceParent, targetParent, expectedVolumeId: string,
   let folder = absoluteFolder(targetParent)
   let parent = folder.expandFilename
   let volume = parent.checkDrive()
-  if stagedCheck != nil and volume != expectedTargetVolumeId:
-    fail("Cannot confirm the completed download drive. Reconnect it and try again.")
+  if (stagedCheck != nil or expectedTargetVolumeId.len > 0) and volume != expectedTargetVolumeId:
+    fail("Cannot confirm the destination drive. Reconnect it and try again.")
   let directory = openRoot(parent)
   defer: discard posix.close(directory)
   if access(parent.cstring, if readOnly: X_OK else: W_OK or X_OK) != 0:

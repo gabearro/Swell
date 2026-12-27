@@ -177,6 +177,15 @@ when declared(readPlayback) and declared(setPlaybackWindow) and declared(pieceDe
       let completed = withTimeout(service.running, 5000)
       runCps(completed)
       completed.read()
+    let probe = $(%*{"token": 10, "id": 7, "file": 0, "offset": 0,
+                     "length": 4096, "verifiedOnly": true})
+    issue(tagReadPreview, [input(fldPreviewRequest, probe)], capabilities = 7)
+    startRange(gCommandQueue.drainAll()[0])
+    finishRange()
+    let probeEvents = gEventQueue.drainAll()
+    doAssert probeEvents.len == 1 and parseJson(probeEvents[0].text)["waiting"].getBool
+    doAssert not tc.playbackWindow.active and tc.pieceDeadline(0) == 0
+    echo "PASS: Quick Look rejects an unverified prefix without scheduling missing pieces"
     for i, offset in [0, 983_040]:
       readRange(i + 1, offset, 65_536)
       startRange(gCommandQueue.drainAll()[0])
@@ -215,6 +224,39 @@ when declared(readPlayback) and declared(setPlaybackWindow) and declared(pieceDe
     doAssert service.current == nil and not tc.playbackWindow.active and tc.pieceDeadline(60) == 0
     doAssert gEventQueue.drainAll().len == 0
     echo "PASS: header and trailer deadlines clear on close even with a full command queue"
+
+when compiles(ClientConfig(allowLocalMagnetPeers: true)):
+  proc resolvePrivateReview(home, raw, tracker: string): string =
+    # A real BEP 9 metadata exchange with one loopback peer. Only this
+    # fixture grants the preview client permission to use a local x.pe.
+    let listener = tcpListen("127.0.0.1", 0)
+    defer: listener.close()
+    let meta = parseTorrent("d4:info" & raw & "e")
+    let seed = newTorrentClient(meta, ClientConfig(downloadDir: home / "fixture",
+      sharedListener: listener, sharedNatMgr: NatManager(protocol: npNone),
+      maxPeers: 2, encryptionMode: emPreferPlaintext))
+    let serving = seed.start()
+    defer:
+      seed.stop()
+      runCps(withTimeout(serving, 5000))
+      serving.read()
+    doAssert runCps(withTimeout(seed.events.recv(), 5000)).kind == cekStarted
+    result = "magnet:?xt=urn:btih:" & meta.info.magnetCacheKey & "&tr=" & encodeUrl(tracker) &
+      "&x.pe=127.0.0.1:" & $listener.localPort()
+    inc gRuntime.previewGeneration
+    doAssert enqueueCommand(BridgeCommand(kind: cmdPreview, text: result, boolParam: true,
+      metadataGeneration: gRuntime.previewGeneration, config: ClientConfig(
+        downloadDir: home / "unused", allowLocalMagnetPeers: true, maxPeers: 2,
+        encryptionMode: emPreferPlaintext)))
+    let incoming = runCps(withTimeout(listener.accept(), 6000))
+    seed.handleIncomingPeer(incoming, "127.0.0.1", gSharedListener.localPort.uint16)
+    let deadline = getMonoTime() + initDuration(seconds = 8)
+    while gRuntime.previewHash != meta.info.magnetCacheKey:
+      doAssert getMonoTime() < deadline and gRuntime.addPreviewError.len == 0, gRuntime.addPreviewError
+      runCps(cpsSleep(10))
+      issue(tagPoll)
+    doAssert gRuntime.addPreviewSource == result and gRuntime.previewPrivate
+    doAssert not dirExists(home / "unused")
 
 proc previewChecks() =
   let home = createTempDir("cps-preview-", "")
@@ -303,6 +345,21 @@ proc previewChecks() =
   doAssert not dirExists(folder / "media") and gTorrents.len == 0
   echo "PASS: stale generation canceled, cached magnet preview respects file selection without payload I/O"
 
+  issue(tagCancelPreview)
+  let alternate = magnet & "&tr=https%3A%2F%2Fother.invalid%2Fannounce"
+  issue(tagPreviewTorrent, [input(fldAddTorrentPath, ""), input(fldAddMagnetLink, alternate)])
+  let sameLayout = parseJson(awaitField(fldAddPreviewJSON))
+  doAssert sameLayout["infoHash"].getStr == key and gRuntime.previewPrivate
+  doAssert parseJson(gRuntime.addSwarmJSON)["state"].getStr == "private"
+  issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, alternate), input(fldAddPaused, true),
+    input(fldAddDownloadDir, folder), input(fldAddFilePriorities, """["skip","high"]""")])
+  doAssert gTorrents.len == 0 and gRuntime.duplicate == nil
+  doAssert gShowAddTorrent and gRuntime.addError == PrivateReviewRequired
+  doAssert "original .torrent file" in gRuntime.addError and "other.invalid" notin gRuntime.addError
+  doAssert gRuntime.indexExclusions.excludes(key) and not dirExists(folder / "media")
+  issue(tagCancelPreview)
+  echo "PASS: a cached private preview cannot make an alternate tracker the original source"
+
   issue(tagPreviewTorrent, [input(fldAddTorrentPath, source), input(fldAddMagnetLink, "")])
   let local = parseJson(awaitField(fldAddPreviewJSON))
   doAssert local["files"][0]["priority"].getStr == "normal" and not dirExists(folder / "media")
@@ -341,6 +398,14 @@ proc previewChecks() =
       if length == 0: return
       result = parseJson(awaitField(fldPreviewResult))
       doAssert result["token"].getInt == token
+    let quickLook = issue(tagReadPreview, [input(fldPreviewRequest, $(%*{
+      "token": (1 shl 48) + 1, "id": id, "file": 0, "offset": 0, "length": 4096,
+      "verifiedOnly": true
+    }))], capabilities = 7)
+    doAssert quickLook.diagnostics == ""
+    let excerpt = awaitField(fldPreviewResult, binary = true)
+    doAssert excerpt == "\x01\0\0\0\0\0\x01\0" & piece[0 ..< 4096]
+    echo "PASS: Quick Look receives the verified prefix through the binary preview channel"
     let playable = media(1, 0, 4, 16380)
     doAssert b64.decode(playable["data"].getStr) == piece[4..^1]
     let pending = media(2, 0, 16380, 8)
@@ -365,6 +430,75 @@ proc previewChecks() =
     doAssert packet == "\x05\x04\x03\x02\x01\0\0\0playback"
     discard media(7, 0, 0, 0)
     echo "PASS: verified range streaming, waiting for missing bytes, skip, close, pause, recheck and seek"
+
+  when declared(resolvePrivateReview):
+    # The bridge worker owns the process default reactor. Keep this
+    # fixture's seeder on its own reactor with exactly one consumer.
+    let peerRuntime = newCurrentThreadRuntime().toHandle
+    var peerContext = enter(peerRuntime)
+    defer:
+      getEventLoop(peerRuntime).shutdownGracefully()
+      leave(peerContext)
+    let listener = tcpListen("127.0.0.1", 0)
+    defer: listener.close()
+    let tracker = "http://127.0.0.1:" & $listener.localPort & "/announce"
+    let reviewed = resolvePrivateReview(home, raw.replace("5:media", "5:trial"), tracker)
+    let reviewedHash = gRuntime.previewHash
+    let rows = gTorrents.len
+    doAssert gRuntime.indexExclusions.excludes(reviewedHash)
+    doAssert reviewed notin buildSessionJson()
+    issue(tagCancelPreview)
+    issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, reviewed), input(fldAddPaused, true),
+      input(fldAddDownloadDir, folder)])
+    doAssert gTorrents.len == rows and gRuntime.addError == PrivateReviewRequired
+    let changed = reviewed.replace(encodeUrl(tracker), encodeUrl(tracker & "/other"))
+    proc previewAndAdd(uri: string) =
+      issue(tagPreviewTorrent, [input(fldAddTorrentPath, ""), input(fldAddMagnetLink, uri)])
+      discard awaitField(fldAddPreviewJSON)
+      doAssert gRuntime.previewHash == reviewedHash and gRuntime.previewPrivate
+      issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, uri), input(fldAddPaused, true),
+        input(fldAddDownloadDir, folder), input(fldAddFilePriorities, """["high","skip"]""")])
+    for other in [changed, reviewed & "&x.pe=127.0.0.1:7777"]:
+      previewAndAdd(other)
+      doAssert gTorrents.len == rows and gRuntime.duplicate == nil
+      doAssert gRuntime.addError == PrivateReviewRequired and tracker notin gRuntime.addError
+      issue(tagCancelPreview)
+    previewAndAdd(reviewed)
+    eventually(gTorrents.len == rows + 1 and gTorrents[^1].fileInfo.len == 2)
+    doAssert gTorrents[^1].paused and gTorrents[^1].magnetUri == reviewed
+    doAssert gTorrents[^1].protocol.isPrivate and startCommand(gTorrents[^1]).originalPrivateMagnet
+    doAssert gTorrents[^1].announceUrls == @[tracker]
+    previewAndAdd(changed)
+    doAssert gTorrents.len == rows + 1 and gRuntime.duplicate != nil
+    doAssert gRuntime.duplicate.privateSource and gRuntime.duplicate.proposed.len == 0
+    doAssert gTorrents[^1].magnetUri == reviewed and gTorrents[^1].announceUrls == @[tracker]
+    issue(tagHideAddTorrent)
+    echo "PASS: exact private magnet survives Cancel, altered trackers and hints cannot replace it"
+
+    let first = resolvePrivateReview(home, raw.replace("5:media", "5:first"), tracker)
+    issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, first), input(fldAddPaused, true),
+      input(fldAddDownloadDir, folder)])
+    doAssert gTorrents.len == rows + 2 and gTorrents[^1].protocol.isPrivate
+    doAssert gTorrents[^1].magnetUri == first and gTorrents[^1].announceUrls == @[tracker]
+    echo "PASS: a new private magnet can be added directly after its first successful review"
+
+  # A public cached layout is still eligible for a normal reviewed add.
+  gDhtEnabled = false
+  gTrackerScrapeEnabled = false
+  let publicRaw = raw.replace("5:media", "5:other").replace("7:privatei1ee", "e")
+  let publicHash = bytesToHex(digests.sha1(publicRaw))
+  let publicLink = "magnet:?xt=urn:btih:" & publicHash & "&so=0"
+  doAssert cacheMagnetInfo(root, publicHash, publicRaw)
+  let countBefore = gTorrents.len
+  issue(tagPreviewTorrent, [input(fldAddTorrentPath, ""), input(fldAddMagnetLink, publicLink)])
+  discard awaitField(fldAddPreviewJSON)
+  doAssert not gRuntime.previewPrivate and not gRuntime.indexExclusions.excludes(publicHash)
+  issue(tagAddTorrentFromMagnet, [input(fldAddMagnetLink, publicLink), input(fldAddPaused, true),
+    input(fldAddDownloadDir, folder)])
+  eventually(gTorrents.len == countBefore + 1 and gTorrents[^1].fileInfo.len == 2)
+  doAssert gTorrents[^1].magnetUri == publicLink and not gTorrents[^1].protocol.isPrivate
+  doAssert gTorrents[^1].filePriorities == @["normal", "skip"]
+  echo "PASS: a reviewed public cache hit remains eligible for normal magnet admission"
 
 seekCancellation()
 previewChecks()

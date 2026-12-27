@@ -34,14 +34,23 @@ proc configureIndex(index: DhtIndex, snapshot: ClientConfig) =
   else:
     index.unavailable = "Update the BitTorrent engine to enable DHT indexing."
 
+when not declared(checkAvailability):
+  proc checkAvailability(index: DhtIndex, hash: string): CpsVoidFuture =
+    raise newException(ValueError, "Update the BitTorrent engine for availability checks.")
+
 proc indexRequest(index: DhtIndex, snapshot: ClientConfig,
                   task: ConnectionTask): CpsVoidFuture {.cps.} =
   var response = UiEvent(kind: uiConnection, connectionTask: task, torrentId: -1)
   try:
     case task.operation
     of "index-search":
-      let page = await index.searchIndex(task.query, task.revision)
+      let page = await index.searchIndex(task.query, task.revision, task.indexOrder,
+        task.includeFiles, task.prioritizeResults, task.indexedSince.int64)
       response.text2 = $page
+    of "index-budget":
+      index.setCheckRate(task.checksPerMinute)
+    of "index-check":
+      await index.checkAvailability(task.query)
     of "index-start":
       index.enabled = true
       index.configureIndex(snapshot)

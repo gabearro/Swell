@@ -7,6 +7,42 @@ private typealias SearchState = SwiftUI.State
 /// A provider is an HTTPS RSS or Atom URL, optionally with one query value
 /// replaced on submit. Don't send keystrokes or search history anywhere.
 enum TorrentSearch {
+    enum Ordering: String, CaseIterable {
+        case relevance = "Source Order", seeds = "Most Seeds", downloadability = "Downloadability"
+        case recent = "Newest Published", size = "Largest First", name = "Name"
+    }
+
+    /// Only changes to the chosen source can retire a request. In
+    /// particular, don't copy a provider URL into other searches.
+    struct Query: Equatable, Sendable {
+        let source: DiscoverySource
+        let term: String
+        let address: String
+        let folder: URL?
+        let version: UInt64
+
+        init(_ source: DiscoverySource, term: String, address: String = "",
+             folder: URL? = nil, version: UInt64 = 0) {
+            self.source = source
+            self.term = source == .dht ? "" : term
+            switch source {
+            case .provider, .feed: self.address = address
+            default: self.address = ""
+            }
+            self.folder = source == .folder ? folder : nil
+            self.version = source == .library ? version : 0
+        }
+    }
+
+    struct Request: Equatable, Sendable {
+        let query: Query
+        let id = UUID()
+
+        func accepts(_ active: Self?, current: Query, visible: Bool) -> Bool {
+            visible && active?.id == id && query == current
+        }
+    }
+
     struct Problem: LocalizedError {
         let detail: String
         var errorDescription: String? { detail }
@@ -17,23 +53,57 @@ enum TorrentSearch {
         let id: String
         let title: String
         let detail: String
-        var libraryID: Int?
+        private var library: LibraryTransferIdentity?
+        private var offset: Int?
+        private var libraryState: String?
+        private var librarySize: Double?
+        var libraryID: Int? { library?.id }
         var item: TorrentFeed.Item?
         var file: URL?
+        private var stamp: TorrentCreation.Stamp?
 
-        init(row: Torrent) {
+        init(row: Torrent, offset: Int? = nil) {
             id = "library-\(row.id)"
             title = row.name
-            detail = [row.state.capitalized, formatBytes(row.totalSize), row.tags]
-                .filter { !$0.isEmpty }.joined(separator: " · ")
-            libraryID = row.id
+            detail = Self.summary(row)
+            library = LibraryTransferIdentity(row)
+            libraryState = row.state
+            librarySize = row.totalSize
+            self.offset = offset
         }
 
-        init(file url: URL) {
+        private static func summary(_ row: Torrent) -> String {
+            [row.state.capitalized, formatBytes(row.totalSize), row.tags]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+
+        func summary(in rows: [Torrent]) -> String {
+            guard let offset, rows.indices.contains(offset),
+                  rows[offset].state != libraryState || rows[offset].totalSize != librarySize,
+                  belongs(to: rows[offset]) else { return detail }
+            return Self.summary(rows[offset])
+        }
+
+        func belongs(to row: Torrent) -> Bool { library == LibraryTransferIdentity(row) }
+
+        func belongs(in rows: [Torrent]) -> Bool {
+            guard let offset, rows.indices.contains(offset) else { return false }
+            return belongs(to: rows[offset])
+        }
+
+        func sameTransfer(as match: Self) -> Bool { library != nil && library == match.library }
+
+        init(file url: URL, stamp: TorrentCreation.Stamp) {
             id = url.absoluteString
             title = url.deletingPathExtension().lastPathComponent
             detail = url.deletingLastPathComponent().path
             file = url
+            self.stamp = stamp
+        }
+
+        func unchangedFile() -> Bool {
+            guard let file, let stamp else { return false }
+            return (try? SourceScan.fileStamp(file)) == stamp
         }
 
         init(item: TorrentFeed.Item) {
@@ -43,8 +113,48 @@ enum TorrentSearch {
             if let bytes = item.size { fields.append(formatBytes(Double(bytes))) }
             if let seeds = item.seeders { fields.append(seeds == 1 ? "1 seed" : "\(seeds.formatted()) seeds") }
             if let leeches = item.leechers { fields.append(leeches == 1 ? "1 downloader" : "\(leeches.formatted()) downloaders") }
+            if item.copies > 1 { fields.append("\(item.copies) listings") }
             detail = fields.joined(separator: " · ")
             self.item = item
+        }
+
+        var downloadability: Double {
+            guard let seeders = item?.seeders else { return -1 }
+            let seeds = Double(seeders)
+            // A relative ordering hint. Provider counts are self-reported.
+            let demand = Double(item?.leechers ?? 0)
+            return seeds * (1 + min(seeds, 20)) / (1 + seeds + demand)
+        }
+    }
+
+    /// Sort and group a feed once per order, outside SwiftUI's body. Keep
+    /// provider order so changing the picker never reissues a web request.
+    struct Page: Sendable {
+        let source, matches: [Match]
+        let groups: [DiscoveryGroup<Match>]
+        let order: Ordering
+        private let offsets: [String: Int]
+
+        init(_ rows: [Match] = [], order: Ordering? = nil) {
+            self.order = order ?? .relevance
+            source = order == nil ? [] : rows
+            switch self.order {
+            case .relevance: matches = rows
+            case .seeds: matches = rows.sorted { ($0.item?.seeders ?? -1) > ($1.item?.seeders ?? -1) }
+            case .downloadability: matches = rows.sorted { $0.downloadability > $1.downloadability }
+            case .recent: matches = rows.sorted { ($0.item?.published ?? .distantPast) > ($1.item?.published ?? .distantPast) }
+            case .size: matches = rows.sorted { ($0.item?.size ?? -1) > ($1.item?.size ?? -1) }
+            case .name: matches = rows.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+            }
+            var index = [String: Int]()
+            for i in matches.indices { index[matches[i].id] = i }
+            offsets = index
+            groups = order == nil ? [] : DiscoveryGroup.grouped(matches, title: \.title, size: { $0.item?.size })
+        }
+
+        func match(_ id: String?) -> Match? {
+            guard let id, let index = offsets[id] else { return nil }
+            return matches[index]
         }
     }
 
@@ -74,36 +184,63 @@ enum TorrentSearch {
         return { value in words.allSatisfy { value.localizedStandardContains($0) } }
     }
 
+    /// Word matches may span a name, tag, hash and tracker. Reuse the
+    /// title search when ranking a single word, and only inspect metadata
+    /// for missing words. Alert scans use the same matching rules.
+    struct LibraryQuery {
+        let needle: String
+        let words: [String]
+
+        init(_ query: String) {
+            words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+            needle = words.joined(separator: " ")
+        }
+
+        func wordRank(_ row: Torrent, missedPhrase: Bool = false, includeMetadata: Bool = true) -> Int? {
+            guard !words.isEmpty else { return nil }
+            var other: String?
+            for word in words {
+                if (!missedPhrase || words.count > 1) && row.name.localizedStandardContains(word) { continue }
+                guard includeMetadata else { return nil }
+                if other == nil { other = [row.tags, row.infoHash, row.trackerHosts].joined(separator: " ") }
+                guard other?.localizedStandardContains(word) == true else { return nil }
+            }
+            return other == nil ? 3 : 4
+        }
+    }
+
     static func inLibrary(_ rows: [Torrent], query: String) -> [Match] {
         // A short word can occur in an unrelated tag or even the info hash.
         // Keep library order within each rank. Limit results after ranking so
         // an exact match beyond the first thousand rows can still be selected.
-        let needle = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let search = LibraryQuery(query)
+        let needle = search.needle
         guard !needle.isEmpty else { return [] }
-        let matches = matcher(needle)
         let limit = 1000
         var ranks = Array(repeating: [Int](), count: 5)
         for index in rows.indices {
             if Task.isCancelled { return [] }
             let row = rows[index]
             let rank: Int
-            if row.infoHash.caseInsensitiveCompare(needle) == .orderedSame {
+            if row.infoHash.utf8.count == needle.utf8.count && row.infoHash.caseInsensitiveCompare(needle) == .orderedSame {
                 rank = 0
             } else if let range = row.name.localizedStandardRange(of: needle) {
                 if range.lowerBound != row.name.startIndex { rank = 2 }
                 else { rank = range.upperBound == row.name.endIndex ? 0 : 1 }
-            } else if matches(row.name) {
-                rank = 3
-            } else if ranks[4].count < limit &&
-                        matches([row.name, row.tags, row.infoHash, row.trackerHosts].joined(separator: " ")) {
-                rank = 4
+            } else if let fallback = search.wordRank(row, missedPhrase: true, includeMetadata: ranks[4].count < limit) {
+                rank = fallback
             } else {
                 continue
             }
             if ranks[rank].count < limit { ranks[rank].append(index) }
             if ranks[0].count == limit { break }
         }
-        return ranks.joined().prefix(limit).map { Match(row: rows[$0]) }
+        var matchesFound: [Match] = []
+        for i in ranks.joined().prefix(limit) {
+            guard !Task.isCancelled else { return [] }
+            matchesFound.append(Match(row: rows[i], offset: i))
+        }
+        return matchesFound
     }
 
     static func inFolder(_ folder: URL, query: String) throws -> [Match] {
@@ -118,8 +255,9 @@ enum TorrentSearch {
             try Task.checkCancellation()
             guard file.pathExtension.lowercased() == "torrent", matches(file.lastPathComponent),
                   let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-            found.append(Match(file: file))
+                  values.isRegularFile == true, values.isSymbolicLink != true,
+                  let stamp = try? SourceScan.fileStamp(file) else { continue }
+            found.append(Match(file: file, stamp: stamp))
             if found.count == 1000 { break }
         }
         return found.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -138,7 +276,10 @@ enum TorrentSearch {
     }
 
     static func review(_ match: Match, cache: URL) async throws -> URL {
-        if let file = match.file { return file }
+        if let file = match.file {
+            guard match.unchangedFile() else { throw Problem("This file changed. Search the folder again.") }
+            return file
+        }
         guard let item = match.item else { throw Problem("Choose a result first.") }
         if item.magnet, let url = URL(string: item.address) { return url }
         guard let url = TorrentFeed.https(item.address) else { throw Problem("Invalid download link.") }
@@ -158,24 +299,34 @@ struct TorrentSearchPresentation: ViewModifier {
     @Binding var isPresented: Bool
     @SearchState private var provider = ""
     @SearchState private var selection: URL?
+    @SearchState private var showSaved = false
 
     func body(content: Content) -> some View {
         content.sheet(isPresented: $isPresented, onDismiss: reviewSelection) {
-            TorrentSearchPanel(store: store, provider: $provider, feeds: TorrentSources.shared.sources.filter {
+            TorrentSearchPanel(store: store, isPresented: $isPresented, provider: $provider, showSaved: $showSaved,
+                               feeds: TorrentSources.shared.sources.filter {
                 $0.kind == .feed
             }) { url in
                 selection = url
                 isPresented = false
             }
         }
+        .onReceive(DiscoverySearches.shared.$requested) { requested in
+            guard requested else { return }
+            Task { @MainActor in
+                guard SwellStoreLifetime.active(store), DiscoverySearches.shared.requested else { return }
+                DiscoverySearches.shared.didShow()
+                isPresented = true
+                showSaved = true
+            }
+        }
     }
 
     private func reviewSelection() {
+        showSaved = false
         guard let selected = selection else { return }
         selection = nil
-        let queue = TorrentOpenQueue()
-        queue.enqueue(selected)
-        queue.presentNext(in: store)
+        SwellNativeActions.shared.enqueue(selected, in: store)
     }
 }
 
@@ -187,6 +338,8 @@ struct TorrentQueryField: NSViewRepresentable {
     let submit: () -> Void
     let focusResults: () -> Bool
     var takesFocus = true
+    var moveUp: (() -> Bool)? = nil
+    var cancelQuery: (() -> Bool)? = nil
 
     @MainActor final class Coordinator: NSObject, NSSearchFieldDelegate {
         var owner: TorrentQueryField
@@ -204,6 +357,8 @@ struct TorrentQueryField: NSViewRepresentable {
                 return true
             }
             if command == #selector(NSResponder.moveDown(_:)) { return owner.focusResults() }
+            if command == #selector(NSResponder.moveUp(_:)) { return owner.moveUp?() ?? false }
+            if command == #selector(NSResponder.cancelOperation(_:)) { return owner.cancelQuery?() ?? false }
             return false
         }
     }
@@ -239,6 +394,9 @@ struct TorrentSearchRow: View {
     let title: String
     let detail: String
     var indexed: Date?
+    var dateLabel = "Indexed"
+    var availability: String?
+    var matchingFile: String?
 
     var body: some View {
         HStack(spacing: 10) {
@@ -251,19 +409,35 @@ struct TorrentSearchRow: View {
                     .font(.title2).foregroundStyle(Color.accentColor)
                     .frame(width: 30, height: 30).accessibilityHidden(true)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: title).font(.body.weight(.medium))
-                    .lineLimit(1).truncationMode(.middle)
-                if !detail.isEmpty {
-                    Text(verbatim: detail).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            // A matching file adds a third line. Keep the swarm counts on
+            // the title baseline and let the middle of the name yield first.
+            HStack(alignment: .firstTextBaseline, spacing: 16) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: title).font(.body.weight(.medium)).truncationMode(.middle)
+                    if !detail.isEmpty {
+                        Text(verbatim: detail).font(.callout).foregroundStyle(.secondary)
+                    }
+                    if let matchingFile, !matchingFile.isEmpty {
+                        Text(verbatim: matchingFile).font(.caption).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if availability != nil || indexed != nil {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        if let availability {
+                            Text(verbatim: availability).font(.callout).monospacedDigit()
+                        }
+                        if let indexed {
+                            Text(indexed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
+                                .font(.callout).foregroundStyle(.secondary)
+                                .accessibilityLabel("\(dateLabel) \(indexed.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                    }
+                    .layoutPriority(1)
                 }
             }
-            Spacer(minLength: 4)
-            if let indexed {
-                Text(indexed, format: .relative(presentation: .numeric, unitsStyle: .abbreviated))
-                    .font(.callout).foregroundStyle(.secondary).fixedSize()
-                    .accessibilityLabel("Indexed \(indexed.formatted(date: .abbreviated, time: .shortened))")
-            }
+            .lineLimit(1)
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
@@ -287,31 +461,57 @@ struct TorrentDiscoveryIssue: View {
 }
 
 private struct TorrentSearchPanel: View {
-    enum Scope: Hashable { case dht, library, folder, provider, feed(UUID) }
-    enum Ordering: String, CaseIterable {
-        case relevance = "Source Order", seeds = "Most Seeds", size = "Largest First", name = "Name"
+    typealias Scope = DiscoverySource
+    typealias Ordering = TorrentSearch.Ordering
+    private struct FeedOrder: Equatable {
+        let request: TorrentSearch.Request
+        let order: Ordering
     }
     let store: GUIStore
+    @Binding var isPresented: Bool
     @Binding var provider: String
+    @Binding var showSaved: Bool
     let feeds: [TorrentSource]
     let review: (URL) -> Void
+    @ObservedObject private var searches = DiscoverySearches.shared
     @Environment(\.dismiss) private var dismiss
     @StateObject private var panels = TorrentPanels()
+    @StateObject private var library = DiscoveryLibraryChanges(includeDetails: true)
     @FocusState private var resultsFocused: Bool
     @SearchState private var query = ""
+    @SearchState private var includeFiles = false
+    @SearchState private var grouped = true
+    @SearchState private var obscured = false
     @SearchState private var scope = Scope.dht
     @SearchState private var folder: URL?
-    @SearchState private var results: [TorrentSearch.Match] = []
+    @SearchState private var page = TorrentSearch.Page()
     @SearchState private var selection: String?
     @SearchState private var issue: String?
     @SearchState private var busy = false
     @SearchState private var submitted = false
     @SearchState private var order = Ordering.relevance
     @SearchState private var work: Task<Void, Never>?
-    @SearchState private var ticket = UUID()
-    private var selected: TorrentSearch.Match? { results.first { $0.id == selection } }
+    @SearchState private var request: TorrentSearch.Request?
+    private var results: [TorrentSearch.Match] { page.matches }
+    private var selected: TorrentSearch.Match? { page.match(selection) }
     private var remote: Bool { scope != .library && scope != .folder }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var key: TorrentSearch.Query {
+        let address: String
+        if case .feed(let id) = scope { address = feeds.first { $0.id == id }?.location ?? "" }
+        else { address = provider }
+        return TorrentSearch.Query(scope, term: term, address: address, folder: folder, version: library.version)
+    }
+
+    private func active(_ candidate: TorrentSearch.Request) -> Bool {
+        !Task.isCancelled && SwellStoreLifetime.active(store) &&
+            candidate.accepts(request, current: key, visible: isPresented)
+    }
+
+    private var feedOrder: FeedOrder? {
+        guard remote, !page.source.isEmpty, page.order != order, let request else { return nil }
+        return FeedOrder(request: request, order: order)
+    }
     private var primaryTitle: String { scope == .library ? "Show Torrent" : "Review…" }
     private var canSearch: Bool {
         !term.isEmpty && term.utf8.count <= 512 && !busy && (scope != .folder || folder != nil)
@@ -323,6 +523,25 @@ private struct TorrentSearchPanel: View {
                 Text("Search Torrents").font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
+                Button {
+                    showSaved.toggle()
+                } label: {
+                    Label("Saved", systemImage: searches.saved.contains { $0.unread > 0 } ?
+                          "bookmark.fill" : "bookmark")
+                }
+                .help("Save a search or manage alerts")
+                .popover(isPresented: $showSaved) {
+                    DiscoverySavedPanel(searches: searches,
+                        current: DiscoveryBookmark(term, source: scope, includeFiles: includeFiles), feeds: feeds) { row in
+                        let before = key
+                        reset()
+                        scope = row.source
+                        includeFiles = row.includeFiles
+                        query = row.query
+                        showSaved = false
+                        if scope == .library && key == before { queryChanged() }
+                    }
+                }
                 Picker("Search in", selection: $scope) {
                     Text("DHT Index").tag(Scope.dht)
                     Text("Library").tag(Scope.library)
@@ -337,16 +556,44 @@ private struct TorrentSearchPanel: View {
                 .frame(width: 254, alignment: .trailing)
             }
             if scope == .dht {
-                DhtSearchPane(store: store, review: review)
+                DhtSearchPane(store: store, query: $query, includeFiles: $includeFiles,
+                              grouped: $grouped,
+                              isVisible: { isPresented && !obscured && scope == .dht }, review: review)
             } else {
                 otherSources
             }
         }
         .padding(20)
-        .frame(width: 640, height: 536)
+        .frame(width: 710, height: 560)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
-        .onChange(of: scope) { _, _ in queryChanged() }
-        .onDisappear { cancel() }
+        .onChange(of: key) { _, current in
+            // Return can submit a just-edited field before this callback.
+            if request?.query != current { queryChanged() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { event in
+            guard let window = panels.anchor?.window, event.object as? NSWindow === window else { return }
+            let hidden = !window.occlusionState.contains(.visible)
+            guard hidden != obscured else { return }
+            obscured = hidden
+            // Suspend recurring work while the panel is covered. A one-off
+            // folder or provider request remains the user's explicit action.
+            if scope == .library {
+                if hidden { stop() }
+                else { queryChanged() }
+            }
+        }
+        .task(id: feedOrder) {
+            guard let next = feedOrder, active(next.request) else { return }
+            let rows = page.source
+            let job = Task.detached(priority: .userInitiated) { TorrentSearch.Page(rows, order: next.order) }
+            let sorted = await withTaskCancellationHandler { await job.value } onCancel: { job.cancel() }
+            guard active(next.request), next == feedOrder else { return }
+            page = sorted
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .swellStoreClosing)) { note in
+            if note.object as? GUIStore === store { stop() }
+        }
+        .onDisappear { stop() }
     }
 
     private var otherSources: some View {
@@ -357,7 +604,6 @@ private struct TorrentSearchPanel: View {
                         .accessibilityLabel("HTTPS provider URL")
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
-                        .onChange(of: provider) { reset() }
                     Text("RSS, Atom or Torznab. Add {query} to send the term. The URL stays in memory until you quit.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -378,7 +624,6 @@ private struct TorrentSearchPanel: View {
                     return true
                 }
                 .id(scope)
-                .onChange(of: query) { queryChanged() }
                 Button("Search", action: search)
                     .disabled(!canSearch)
                     .keyboardShortcut(.return, modifiers: [.command])
@@ -389,10 +634,12 @@ private struct TorrentSearchPanel: View {
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
+                    DiscoveryGroupingToggle(grouped: $grouped)
                     Picker("Sort results by", selection: $order) {
                         ForEach(Ordering.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.labelsHidden().fixedSize().controlSize(.small)
+                    }.labelsHidden().fixedSize()
                 }
+                .controlSize(.small)
             }
             resultList.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
@@ -409,7 +656,7 @@ private struct TorrentSearchPanel: View {
                         .foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer(minLength: 4)
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { stop(); dismiss() }.keyboardShortcut(.cancelAction)
                 Button(primaryTitle, action: accept)
                     .disabled(busy || selected == nil)
                     .buttonStyle(.borderedProminent)
@@ -421,7 +668,7 @@ private struct TorrentSearchPanel: View {
         if results.isEmpty {
             if !busy && issue == nil {
                 if submitted {
-                    ContentUnavailableView.search(text: term)
+                    ContentUnavailableView.search
                 } else {
                     ContentUnavailableView("Find a Torrent", systemImage: "magnifyingglass",
                         description: Text(scope == .library ? "Search by name, tag, info hash or tracker." :
@@ -435,11 +682,14 @@ private struct TorrentSearchPanel: View {
                 Color.clear
             }
         } else {
-            List(sorted, selection: $selection) { match in
-                TorrentSearchRow(icon: match.libraryID != nil ? "tray" : match.item?.magnet == true ? "link" : "doc",
-                                 title: match.title, detail: match.file == nil ? match.detail : "")
-                    .tag(match.id)
-                    .help(match.file?.path ?? match.title)
+            List(selection: $selection) {
+                if remote && grouped {
+                    DiscoveryRows(groups: page.groups) {
+                        match in resultRow(match)
+                    }
+                } else {
+                    ForEach(results) { match in resultRow(match).tag(match.id) }
+                }
             }
             .listStyle(.bordered)
             .focused($resultsFocused)
@@ -453,8 +703,17 @@ private struct TorrentSearchPanel: View {
         }
     }
 
+    private func resultRow(_ match: TorrentSearch.Match) -> some View {
+        let detail = match.libraryID != nil ? library.summary(match) : match.detail
+        return TorrentSearchRow(icon: match.libraryID != nil ? "tray" : match.item?.magnet == true ? "link" : "doc",
+                                title: match.title, detail: match.file == nil ? detail : "",
+                                indexed: match.item?.published, dateLabel: "Published")
+            .help(match.file?.path ?? (match.title + (match.item == nil ? "" :
+                "\nCounts and dates come from the provider. Downloadability favors more seeds relative to demand.")))
+    }
+
     private func open(_ id: String) {
-        guard !busy, let match = results.first(where: { $0.id == id }) else { return }
+        guard !busy, let match = page.match(id) else { return }
         selection = id
         accept(match)
     }
@@ -465,18 +724,9 @@ private struct TorrentSearchPanel: View {
         if scope == .library, !term.isEmpty, !tooLong {
             startSearch(typing: true)
         } else {
+            library.stop()
             reset()
             if tooLong { issue = "Enter a shorter search term." }
-        }
-    }
-
-    private var sorted: [TorrentSearch.Match] {
-        guard remote else { return results }
-        switch order {
-        case .relevance: return results
-        case .seeds: return results.sorted { ($0.item?.seeders ?? -1) > ($1.item?.seeders ?? -1) }
-        case .size: return results.sorted { ($0.item?.size ?? -1) > ($1.item?.size ?? -1) }
-        case .name: return results.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         }
     }
 
@@ -487,6 +737,7 @@ private struct TorrentSearchPanel: View {
         picker.allowsMultipleSelection = false
         picker.prompt = "Search Here"
         panels.present(picker) { url in
+            guard isPresented, scope == .folder, SwellStoreLifetime.active(store) else { return }
             reset()
             folder = url
         }
@@ -496,13 +747,18 @@ private struct TorrentSearchPanel: View {
         work?.cancel()
         work = nil
         busy = false
-        ticket = UUID()
+        request = nil
+    }
+
+    private func stop() {
+        cancel()
+        library.stop()
     }
 
     private func reset() {
         cancel()
         issue = nil
-        results.removeAll()
+        page = TorrentSearch.Page()
         selection = nil
         submitted = false
     }
@@ -513,6 +769,13 @@ private struct TorrentSearchPanel: View {
     }
 
     private func startSearch(typing: Bool) {
+        guard isPresented, SwellStoreLifetime.active(store) else { return }
+        if scope == .library {
+            guard !obscured else { return }
+            library.watch(store)
+        }
+        let previous = scope == .library && selected?.libraryID != nil &&
+            (request == nil || request?.query.term == term) ? selected : nil
         // Hold the existing library rows in place until their replacements
         // arrive. Actions stay disabled while the displayed results are stale.
         if scope == .library, results.first?.libraryID != nil {
@@ -521,38 +784,43 @@ private struct TorrentSearchPanel: View {
         } else {
             reset()
         }
-        let current = ticket
-        let needle = term
-        let target = scope
-        let address: String
-        if case .feed(let id) = target { address = feeds.first { $0.id == id }?.location ?? "" }
-        else { address = provider }
-        let folderURL = folder
+        let search = key
+        let current = TorrentSearch.Request(query: search)
+        request = current
+        let ordering = order
         busy = true
         submitted = true
         work = Task {
             if typing {
                 do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
             }
-            guard current == ticket, !Task.isCancelled else { return }
-            let rows = target == .library ? store.state.torrents : []
-            let job = Task.detached(priority: .userInitiated) { () throws -> [TorrentSearch.Match] in
-                switch target {
-                case .dht: return []
-                case .library: return TorrentSearch.inLibrary(rows, query: needle)
+            guard active(current) else { return }
+            let rows = search.source == .library ? store.state.torrents : []
+            let job = Task.detached(priority: .userInitiated) { () throws -> TorrentSearch.Page in
+                try Task.checkCancellation()
+                switch search.source {
+                case .dht: return TorrentSearch.Page()
+                case .library: return TorrentSearch.Page(TorrentSearch.inLibrary(rows, query: search.term))
                 case .folder:
-                    guard let folderURL else { throw TorrentSearch.Problem("Choose a folder.") }
-                    return try TorrentSearch.inFolder(folderURL, query: needle)
-                case .provider, .feed: return try await TorrentSearch.online(address, query: needle)
+                    guard let folder = search.folder else { throw TorrentSearch.Problem("Choose a folder.") }
+                    return try TorrentSearch.Page(TorrentSearch.inFolder(folder, query: search.term))
+                case .provider, .feed:
+                    let found = try await TorrentSearch.online(search.address, query: search.term)
+                    try Task.checkCancellation()
+                    return TorrentSearch.Page(found, order: ordering)
                 }
             }
             do {
                 let found = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
-                guard current == ticket, !Task.isCancelled else { return }
-                results = found
-                selection = found.first?.id
+                guard active(current) else { return }
+                page = found
+                if let previous {
+                    selection = found.match(previous.id)?.sameTransfer(as: previous) == true ? previous.id : nil
+                } else {
+                    selection = found.matches.first?.id
+                }
             } catch {
-                guard current == ticket, !Task.isCancelled else { return }
+                guard active(current) else { return }
                 issue = error.localizedDescription
             }
             busy = false
@@ -564,10 +832,10 @@ private struct TorrentSearchPanel: View {
     }
 
     private func accept(_ selected: TorrentSearch.Match) {
-        guard !busy else { return }
+        guard !busy, let current = request, active(current) else { return }
         if let id = selected.libraryID {
-            guard store.state.torrents.contains(where: { $0.id == id }) else {
-                issue = "This torrent has been removed."
+            guard selected.belongs(in: store.state.torrents) else {
+                issue = "This transfer changed or was removed. Search the library again."
                 return
             }
             store.send(.selectTorrent(torrentId: id))
@@ -576,19 +844,19 @@ private struct TorrentSearchPanel: View {
         }
         busy = true
         issue = nil
-        let current = ticket
         work = Task {
+            guard active(current) else { return }
             let job = Task.detached(priority: .userInitiated) {
                 try await TorrentSearch.review(selected, cache: URL.applicationSupportDirectory
                     .appendingPathComponent("CpsTorrent/Sources", isDirectory: true))
             }
             do {
                 let url = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
-                guard current == ticket, !Task.isCancelled else { return }
+                guard active(current) else { return }
                 busy = false
                 review(url)
             } catch {
-                guard current == ticket, !Task.isCancelled else { return }
+                guard active(current) else { return }
                 busy = false
                 issue = error.localizedDescription
             }

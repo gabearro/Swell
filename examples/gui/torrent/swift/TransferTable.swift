@@ -44,6 +44,14 @@ struct TransferTable: NSViewRepresentable {
     let isDark: Bool
 
     var sidebar = false
+
+    private func item(at index: Int) -> Torrent? {
+        guard library.rows.indices.contains(index) else { return nil }
+        let row = library.rows[index]
+        guard torrents.indices.contains(row.offset), torrents[row.offset].id == row.id else { return nil }
+        return torrents[row.offset]
+    }
+
     var height: CGFloat {
         if sidebar { return library.compactRows ? 40 : 64 }
         return library.compactRows ? 28 : 48
@@ -455,11 +463,40 @@ struct TransferTable: NSViewRepresentable {
         }
     }
 
+    /// AppKit supplies an insertion offset into the list where the drag
+    /// began. Reject a changed order or a recycled ID before interpreting it.
+    struct QueueDrag {
+        let rows: [LibraryTransferIdentity]
+        let moving: IndexSet
+
+        @MainActor init?(_ indexes: IndexSet, in table: TransferTable) {
+            let library = table.library
+            guard library.canPresent, library.canReorder, !indexes.isEmpty,
+                  indexes.allSatisfy({ table.item(at: $0)?.canRevise == true }) else { return nil }
+            rows = library.rows.indices.compactMap { table.item(at: $0).map(LibraryTransferIdentity.init) }
+            guard rows.count == library.rows.count else { return nil }
+            moving = indexes
+        }
+
+        @MainActor func action(to index: Int, in context: LibraryCommandContext) -> GUIAction? {
+            guard context.canPresent else { return nil }
+            let live = context.current
+            guard live.canReorder, live.rows.count == rows.count else { return nil }
+            let torrents = live.store.state.torrents
+            for i in rows.indices {
+                let item = torrents[live.rows[i].offset]
+                guard rows[i].matches(item), !moving.contains(i) || item.canRevise else { return nil }
+            }
+            return queueMove(live.rows, from: moving, to: index)
+        }
+    }
+
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         private var snapshot: TransferTable
         private var updating = false
+        private var sidebarNeedsRefresh = false
         private let menuOwner = LibraryActionsMenu.PullDown(frame: .zero, pullsDown: true)
-        private var movingIDs = Set<Int>()
+        private var drag: QueueDrag?
         private var inlineRates = false
 
         // Reconfigure only existing name cells when crossing the threshold.
@@ -529,6 +566,14 @@ struct TransferTable: NSViewRepresentable {
                let window = table.window, window.firstResponder === table {
                 window.makeFirstResponder(nil)
             }
+            if next.sidebar && !after.sidebarVisible {
+                // The split view can keep an invisible NSScrollView alive.
+                // Catch up once on expansion, including any selection changes.
+                sidebarNeedsRefresh = true
+                return
+            }
+            let refresh = sidebarNeedsRefresh
+            sidebarNeedsRefresh = false
             let reordered = !LibraryIndex.sharesStorage(before.rows, after.rows)
             let dataChanged = !LibraryIndex.sharesStorage(old.torrents, next.torrents) || old.isDark != next.isDark
             updating = true
@@ -543,19 +588,23 @@ struct TransferTable: NSViewRepresentable {
             let sort = Column.allCases.first { $0.sort == controls.order }
             let descriptors = sort.map { [NSSortDescriptor(key: $0.rawValue, ascending: $0.sort.ascending != controls.reversed)] } ?? []
             if table.sortDescriptors != descriptors { table.sortDescriptors = descriptors }
-            if before.rows.count != after.rows.count { table.noteNumberOfRowsChanged() }
-            if dataChanged || reordered || densityChanged {
+            if refresh || before.rows.count != after.rows.count { table.noteNumberOfRowsChanged() }
+            if refresh || dataChanged || reordered || densityChanged {
+                let changed = LibraryRowTransition.changedOffsets(from: old.torrents, to: next.torrents)
                 // AppKit may keep views just outside visibleRect. Update those
                 // too, keeping the progress hosts and any open menu intact.
                 table.enumerateAvailableRowViews { view, row in
                     guard after.rows.indices.contains(row) else { return }
-                    if !densityChanged && old.isDark == next.isDark && before.rows.indices.contains(row) {
+                    if !refresh && !densityChanged && old.isDark == next.isDark && before.rows.indices.contains(row) {
                         // A speed sort can move a few rows without changing
                         // the rest. Compare the same visible position using
                         // each snapshot's own offsets and group labels.
                         let prior = before.rows[row], current = after.rows[row]
-                        if prior.id == current.id && prior.groups == current.groups &&
-                            old.torrents[prior.offset] == next.torrents[current.offset] { return }
+                        if prior.id == current.id && prior.groups == current.groups {
+                            if let changed, changed.count <= 64, prior.offset == current.offset,
+                               !changed.contains(current.offset) { return }
+                            if old.item(at: row) == next.item(at: row) { return }
+                        }
                     }
                     for (i, column) in table.tableColumns.enumerated() where !column.isHidden {
                         guard let cell = view.view(atColumn: i) as? NSView else { continue }
@@ -563,11 +612,18 @@ struct TransferTable: NSViewRepresentable {
                     }
                 }
             }
-            if initial || reordered || densityChanged || before.ids != after.ids {
-                let selection = IndexSet(after.rows.indices.filter { after.ids.contains(after.rows[$0].id) })
+            if refresh || initial || reordered || densityChanged || before.ids != after.ids {
+                let selection: IndexSet
+                if after.ids.count == after.rows.count {
+                    selection = IndexSet(integersIn: after.rows.indices)
+                } else if after.ids.count <= 16 {
+                    selection = IndexSet(after.ids.compactMap { controls.index.visiblePosition($0, in: after.rows) })
+                } else {
+                    selection = IndexSet(after.rows.indices.filter { after.ids.contains(after.rows[$0].id) })
+                }
                 if table.selectedRowIndexes != selection { table.selectRowIndexes(selection, byExtendingSelection: false) }
-                if (initial || densityChanged || before.ids != after.ids || reordered && !dataChanged),
-                   let primary = after.primary, let row = after.rows.firstIndex(where: { $0.id == primary.id }) {
+                if (refresh || initial || densityChanged || before.ids != after.ids || reordered && !dataChanged),
+                   let primary = after.primary, let row = controls.index.visiblePosition(primary.id, in: after.rows) {
                     let bounds = table.rect(ofRow: row)
                     let visible = table.visibleRect
                     if bounds.minY < visible.minY || bounds.maxY > visible.maxY { table.scrollRowToVisible(row) }
@@ -591,9 +647,8 @@ struct TransferTable: NSViewRepresentable {
 
         private func configure(_ view: NSView, column: NSTableColumn, row: Int) {
             guard let field = Column(rawValue: column.identifier.rawValue),
-                  snapshot.library.rows.indices.contains(row) else { return }
+                  let record = snapshot.item(at: row) else { return }
             let entry = snapshot.library.rows[row]
-            let record = snapshot.torrents[entry.offset]
             if let cell = view as? SidebarCell {
                 cell.update(SidebarRow(record, tags: entry.groups, dark: snapshot.isDark,
                                        compact: snapshot.library.compactRows))
@@ -633,37 +688,59 @@ struct TransferTable: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
-            guard snapshot.library.rows.indices.contains(row) else { return nil }
-            return snapshot.torrents[snapshot.library.rows[row].offset].name
+            snapshot.item(at: row)?.name
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !updating, let table = notification.object as? NSTableView else { return }
+            guard !updating, !sidebarNeedsRefresh, let table = notification.object as? NSTableView else { return }
             let context = snapshot.library
-            context.controls.select(ids(table.selectedRowIndexes), rows: context.rows, store: context.store)
+            let indexes = table.selectedRowIndexes
+            if indexes.isEmpty && context.canPresent && context.primary?.id == context.store.state.selectedTorrentId {
+                context.controls.select([], rows: context.rows, store: context.store)
+            } else if let entries = liveEntries(indexes) {
+                context.controls.select(Set(entries.map(\.id)), rows: context.rows, store: context.store)
+            } else {
+                // AppKit changed its highlight before calling the delegate.
+                // A declined event must leave both owners on the same row.
+                let live = context.current
+                let matches = IndexSet(context.rows.indices.filter { live.ids.contains(context.rows[$0].id) })
+                updating = true
+                table.selectRowIndexes(matches, byExtendingSelection: false)
+                updating = false
+            }
         }
 
-        private func ids(_ indexes: IndexSet) -> Set<Int> {
-            let rows = snapshot.library.rows
-            return Set(indexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil })
+        private func liveEntries(_ indexes: IndexSet) -> [Torrent]? {
+            let context = snapshot.library
+            guard !sidebarNeedsRefresh, context.canPresent, !indexes.isEmpty,
+                  indexes.allSatisfy(context.rows.indices.contains) else { return nil }
+            let items = indexes.compactMap { snapshot.item(at: $0) }
+            guard items.count == indexes.count else { return nil }
+            let state = context.store.state
+            let visible = context.controls.visibleRows(state.torrents)
+            if !LibraryIndex.sharesStorage(visible, context.rows) {
+                let ids = Set(visible.lazy.map(\.id))
+                guard items.allSatisfy({ ids.contains($0.id) }) else { return nil }
+            }
+            if items.count == 1 && LibraryIndex.sharesStorage(state.torrents, snapshot.torrents) { return items }
+            return LibraryTargets(items).resolve(in: state.torrents)
         }
 
         @objc private func showDetails(_ sender: NSTableView) {
-            guard !snapshot.sidebar, sender.clickedRow >= 0 else { return }
+            guard !snapshot.sidebar, sender.clickedRow >= 0,
+                  liveEntries(IndexSet(integer: sender.clickedRow)) != nil else { return }
             snapshot.library.controls.presentation = .detail
         }
 
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-            guard !updating, let first = tableView.sortDescriptors.first,
+            guard !updating, snapshot.library.canPresent, let first = tableView.sortDescriptors.first,
                   let field = first.key.flatMap(Column.init(rawValue:)) else { return }
             snapshot.library.controls.sort(by: field.sort, reversed: field.sort.ascending != first.ascending)
         }
 
         func contextMenu(_ indexes: IndexSet) -> NSMenu? {
-            let context = snapshot.library, selected = ids(indexes)
-            guard context.canPresent else { return nil }
-            let items = context.store.state.torrents.filter { selected.contains($0.id) }
-            guard !items.isEmpty else { return nil }
+            let context = snapshot.library
+            guard let items = liveEntries(indexes) else { return nil }
             let menu = NSMenu()
             menuOwner.populate(menu, with: LibraryCommands(store: context.store, entries: items,
                 controls: context.controls, location: context.location).items)
@@ -674,8 +751,8 @@ struct TransferTable: NSViewRepresentable {
         // a pasteboard from another process as a change to the user's queue.
         func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
             let context = snapshot.library
-            guard context.canReorder, context.rows.indices.contains(row),
-                  snapshot.torrents[context.rows[row].offset].canRevise else { return nil }
+            guard context.canReorder, context.canPresent,
+                  snapshot.item(at: row)?.canRevise == true else { return nil }
             let item = NSPasteboardItem()
             item.setString(String(context.rows[row].id), forType: Self.drag)
             return item
@@ -683,15 +760,16 @@ struct TransferTable: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
                        willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
-            movingIDs = ids(rowIndexes)
+            drag = QueueDrag(rowIndexes, in: snapshot)
         }
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
-                       endedAt screenPoint: NSPoint, operation: NSDragOperation) { movingIDs = [] }
+                       endedAt screenPoint: NSPoint, operation: NSDragOperation) { drag = nil }
 
         func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int,
                        proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-            guard info.draggingSource as? NSTableView === tableView, snapshot.library.canReorder else { return [] }
+            guard info.draggingSource as? NSTableView === tableView, drag != nil,
+                  snapshot.library.canPresent, snapshot.library.current.canReorder else { return [] }
             tableView.setDropRow(row, dropOperation: .above)
             return .move
         }
@@ -699,11 +777,9 @@ struct TransferTable: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int,
                        dropOperation: NSTableView.DropOperation) -> Bool {
             let context = snapshot.library
-            guard info.draggingSource as? NSTableView === tableView, context.canReorder else { return false }
-            let moved = IndexSet(context.rows.indices.filter { movingIDs.contains(context.rows[$0].id) })
-            guard moved.count == movingIDs.count,
-                  !moved.contains(where: { snapshot.torrents[context.rows[$0].offset].changingLocation }),
-                  let action = queueMove(context.rows, from: moved, to: row) else { return false }
+            guard info.draggingSource as? NSTableView === tableView,
+                  let action = drag?.action(to: row, in: context) else { return false }
+            drag = nil
             context.store.send(action)
             return true
         }

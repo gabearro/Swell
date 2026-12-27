@@ -8,8 +8,12 @@ type
     position*: int
     priority*, tags*: string
     downloadLimit*, uploadLimit*, seedMinutes*: int
+    temporaryPauseUntil*, resumedDuringPause*: int
+    temporaryLimitUntil*, temporaryDownload*, temporaryUpload*: int
     seedRatio*, seededSeconds*: float
     seedGoalMet*: bool
+    protectLastSeed*: bool = true
+    seedHealthyCopies*: int
     connectionLimit*, shareTarget*: int
     superSeeding*, shareMode*, trackerExchange*: bool
     customProtocols*: bool
@@ -19,8 +23,13 @@ type
     days*, start*, finish*, download*, upload*: int
 
 const
+  # Never reinterpret a missing setting in an existing library as a
+  # request for today's limits. The CLI shares the rate and peer settings.
+  NewLibraryDefaults* = (downloads: "4", peers: "100", percent: "100", writers: 2)
+  LegacyLibraryDefaults* = (downloads: "0", peers: "50", percent: "80", writers: 1)
   MaxTransferRate* = 10_000_000
   MaxSeedMinutes* = 5_256_000
+  MaxHealthyCopies* = 16
   MaxQueueSize* = 100_000
 
 func transferWeight*(p: TransferPolicy): int =
@@ -58,10 +67,14 @@ proc requiredInt(node: JsonNode, key: string, minimum, maximum: int): int =
     raise newException(ValueError, "Use " & $minimum & " to " & $maximum & " for " & key & ".")
   int(n)
 
+include ./temporary_policy
+
 proc withLimits*(policy: TransferPolicy, node: JsonNode): TransferPolicy =
   ## Apply partial edits atomically, retaining untouched values for mixed selection.
   result = policy
   if node == nil or node.kind != JObject: raise newException(ValueError, "Invalid transfer limits.")
+  if node.hasKey("downloadLimit") or node.hasKey("uploadLimit"):
+    result.clearTemporaryLimit()
   if node.hasKey("downloadLimit"):
     result.downloadLimit = requiredInt(node, "downloadLimit", 0, MaxTransferRate)
   if node.hasKey("uploadLimit"):
@@ -80,6 +93,12 @@ proc withLimits*(policy: TransferPolicy, node: JsonNode): TransferPolicy =
       else: result.trackerExchange = node[name].getBool
   if node.hasKey("seedMinutes"):
     result.seedMinutes = requiredInt(node, "seedMinutes", 0, MaxSeedMinutes)
+  if node.hasKey("seedHealthyCopies"):
+    result.seedHealthyCopies = requiredInt(node, "seedHealthyCopies", 0, MaxHealthyCopies)
+  if node.hasKey("protectLastSeed"):
+    if node["protectLastSeed"].kind != JBool:
+      raise newException(ValueError, "Choose whether to protect the last seed.")
+    result.protectLastSeed = node["protectLastSeed"].getBool
   if node.hasKey("seedRatio"):
     let ratio = node["seedRatio"].getFloat(-1)
     if not (ratio >= 0 and ratio <= 10_000):
@@ -87,10 +106,14 @@ proc withLimits*(policy: TransferPolicy, node: JsonNode): TransferPolicy =
     result.seedRatio = ratio
   # A manual resume after an automatic stop means keep sharing. Rearm
   # the stop only when the goal changes or is no longer satisfied.
-  if result.seedRatio != policy.seedRatio or result.seedMinutes != policy.seedMinutes:
+  if result.seedRatio != policy.seedRatio or result.seedMinutes != policy.seedMinutes or
+      result.seedHealthyCopies != policy.seedHealthyCopies:
     result.seedGoalMet = false
 
 proc parsePolicy*(node: JsonNode, position: int): TransferPolicy =
+  # Older sessions have no switch. A Nim return slot may be zero-filled
+  # without evaluating object field defaults, so set the migration explicitly.
+  result.protectLastSeed = true
   result.position = position
   result.priority = "normal"
   if node == nil or node.kind != JObject: return
@@ -103,11 +126,12 @@ proc parsePolicy*(node: JsonNode, position: int): TransferPolicy =
   if seconds >= 0 and seconds <= 1e11: result.seededSeconds = seconds
   try: result = result.withLimits(node)
   except ValueError: discard
+  result.restoreTemporary(node)
   # Older versions wrote a positive share target when the user saved
   # Peers > Options. Preserve those choices, including an explicit all-off.
   result.customProtocols = node{"customProtocols"}.getBool(
     result.superSeeding or result.shareMode or result.trackerExchange or result.shareTarget > 0)
-  if result.seedRatio > 0 or result.seedMinutes > 0:
+  if result.seedRatio > 0 or result.seedMinutes > 0 or result.seedHealthyCopies > 0:
     result.seedGoalMet = node{"seedGoalMet"}.getBool(false)
 
 proc parseSchedules*(text: string): seq[BandwidthProfile] =

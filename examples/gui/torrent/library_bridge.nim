@@ -10,12 +10,41 @@ proc librarySelection(raw: string): HashSet[int] =
 proc requestActivity(ids: HashSet[int], operation: string, value = "", all = false) =
   let volumeChange = operation in ["unmount", "mount"]
   if volumeChange and (not value.startsWith("/Volumes/") or value.parentDir != "/Volumes"): return
+  template target(ts: untyped): bool =
+    (all or ts.id in ids) and not ts.removalPending and ts.location == nil and
+      (not volumeChange or ts.downloadDir == value or ts.downloadDir.startsWith(value & "/"))
   var changed = false
-  var stops: seq[int]
+  if operation in ["pause", "unmount"]:
+    # Reserve the one live stop command before changing any queued row
+    # or cancelling a previous timer. A full mailbox cannot split a batch.
+    var stops: seq[int]
+    for ts in gTorrents:
+      if target(ts) and not ts.pausePending and
+          (ts.status in {tsDownloading, tsSeeding, tsIdle, tsSelected, tsChecking} or
+           (volumeChange and ts.status == tsError and ts.mountFailure(ts.errorText))):
+        stops.add(ts.id)
+    if stops.len > 0:
+      ensureEventLoop()
+      if not queuePause(stops, waitForVolume = volumeChange): return
+      changed = true
+  if all and operation in ["pause", "resume"] and gRuntime.bandwidthChoices.pauseUntil > 0:
+    gRuntime.bandwidthChoices.pauseUntil = 0
+    markDirty(dmSchedule or dmActivity)
+    changed = true
   for ts in gTorrents.mitems:
-    if (not all and ts.id notin ids) or ts.removalPending or ts.location != nil: continue
-    if volumeChange and not (ts.downloadDir == value or ts.downloadDir.startsWith(value & "/")): continue
+    if all and operation == "pause" and ts.location != nil and not ts.removalPending:
+      # Let the pending copy or verification finish safely. Its resume
+      # flag also determines what a session saved mid-move will restore.
+      if ts.location.resume or ts.policy.temporaryPauseUntil > 0:
+        ts.location.resume = false
+        ts.policy.temporaryPauseUntil = 0
+        changed = true
+      continue
+    if not target(ts): continue
     if operation in ["pause", "unmount"]:
+      if not volumeChange and ts.policy.temporaryPauseUntil > 0:
+        ts.policy.temporaryPauseUntil = 0
+        changed = true
       if ts.pausePending:
         if ts.queueAfterPause:
           ts.queueAfterPause = volumeChange
@@ -30,10 +59,18 @@ proc requestActivity(ids: HashSet[int], operation: string, value = "", all = fal
           ts.status = tsPaused
           ts.errorText = ""
         changed = true
-      elif ts.status in {tsDownloading, tsSeeding, tsIdle, tsSelected, tsChecking} or
-          (volumeChange and ts.status == tsError and ts.mountFailure(ts.errorText)):
-        stops.add(ts.id)
     elif operation in ["resume", "mount"]:
+      if not volumeChange and driveBlocked(ts):
+        showNotice("This drive is being prepared for ejection. Allow writes in Download Drives first.")
+        continue
+      let previousPause = ts.policy.temporaryPauseUntil
+      let previousException = ts.policy.resumedDuringPause
+      # Resume can overtake a pending timed stop. Only an explicit user
+      # action may override an app-wide hold for this particular transfer.
+      let timed = not volumeChange and ts.policy.heldUntil(gRuntime.bandwidthChoices) > 0
+      if timed:
+        ts.policy.temporaryPauseUntil = 0
+        ts.policy.resumedDuringPause = gRuntime.bandwidthChoices.pauseUntil
       if ts.pausePending:
         # A quick replug can reach the main thread while the old client is
         # draining disk writes. Keep the queue intent, then revalidate the
@@ -41,40 +78,64 @@ proc requestActivity(ids: HashSet[int], operation: string, value = "", all = fal
         if volumeChange and ts.queueAfterPause and ts.waitForVolume:
           ts.waitForVolume = false
           changed = true
+        if timed:
+          ts.probeRetiredAt = 0
+          changed = true
         continue
       if volumeChange:
         if ts.status != tsWaiting or not ts.waitForVolume: continue
       elif not ts.paused and not (not all and ts.status in {tsError, tsWaiting}):
+        if timed:
+          ts.probeRetiredAt = 0
+          changed = true
         continue
       ensureEventLoop()
       if ts.requestQueueStart(): changed = true
-  if stops.len > 0:
-    ensureEventLoop()
-    if queuePause(stops, waitForVolume = volumeChange): changed = true
+      elif timed:
+        ts.policy.temporaryPauseUntil = previousPause
+        ts.policy.resumedDuringPause = previousException
   if changed:
     reconcileQueue()
-    markDirty(dmTorrents)
+    markDirty(dmTorrents or dmActivity)
     saveSession()
+
+include ./duplicate_bridge
 
 type PolicyChange = tuple[index: int, policy: TransferPolicy]
 
-proc applyPolicies(updates: openArray[PolicyChange]): bool =
+proc applyPolicies(updates: openArray[PolicyChange], deferWhenBusy = false): bool =
   # Reserve a single mailbox entry before applying the batch. The reactor
   # references transfer IDs, never the main thread's temporary row indices.
   var cmd = BridgeCommand(kind: cmdTransferPolicy)
   for (i, policy) in updates:
     let ts = addr gTorrents[i]
+    if (ts.policy.seedMinutes != policy.seedMinutes or ts.policy.seedRatio != policy.seedRatio or
+        ts.policy.seedHealthyCopies != policy.seedHealthyCopies or
+        ts.policy.protectLastSeed != policy.protectLastSeed) and not ts[].cancelSeedCheck():
+      showNotice("Wait for the transfer to finish pausing before changing its seeding goal.")
+      return false
     if ts.clientActive and not ts.pausePending and
-        (ts.policy.downloadLimit != policy.downloadLimit or ts.policy.uploadLimit != policy.uploadLimit or
-         ts.policy.priority != policy.priority):
-      cmd.policies.add((ts.id, policy))
-  if cmd.policies.len > 0 and not enqueueCommand(move cmd): return false
+        (ts.policy.activeRates != policy.activeRates or ts.policy.priority != policy.priority):
+      if deferWhenBusy and cmd.policies.len == 0 and
+          gCommandQueue.count.load(moAcquire) >= MailboxMaxCapacity: return false
+      # A rate change can arrive while a source is still being opened.
+      # Use the same inherited and private modes as its initial command.
+      cmd.policies.add((ts.id, policy.applyModes(gRuntime.protocols, ts.protocol.isPrivate)))
+  if cmd.policies.len > 0:
+    if not enqueueCommand(move cmd): return false
   for (i, policy) in updates:
     let ts = addr gTorrents[i]
-    if ts.policy.seedMinutes != policy.seedMinutes or ts.policy.seedRatio != policy.seedRatio:
+    if ts.policy.seedMinutes != policy.seedMinutes or ts.policy.seedRatio != policy.seedRatio or
+        ts.policy.seedHealthyCopies != policy.seedHealthyCopies or
+        ts.policy.protectLastSeed != policy.protectLastSeed:
       ts.lastSeedTick = 0
+      ts.healthySince = 0
+      ts.seedProtected = false
     ts.policy = policy
   true
+
+include ./temporary_profiles
+include ./library_undo
 
 proc rearrange(ids: HashSet[int], operation, value: string): bool =
   if operation == "priority" and value notin ["first", "normal", "background"]:
@@ -83,11 +144,15 @@ proc rearrange(ids: HashSet[int], operation, value: string): bool =
   if target in ids or (target != -1 and findTorrentIdx(target) < 0): return
   var picked, others: seq[int]
   var updates: seq[PolicyChange]
+  let edit = LibraryEdit(kind: (if operation == "priority": editPriority else: editQueue),
+    resolved: true, order: newSeqOfCap[int](gTorrents.len))
   for i in queueOrder():
+    edit.order.add(gTorrents[i].id)
     if gTorrents[i].id in ids:
       picked.add(i)
       if operation == "priority":
         var policy = gTorrents[i].policy
+        if policy.priority != value: edit.priorities.add((gTorrents[i].id, policy.priority))
         policy.priority = value
         updates.add((i, policy))
     else: others.add(i)
@@ -102,14 +167,66 @@ proc rearrange(ids: HashSet[int], operation, value: string): bool =
     while before < others.len and gTorrents[others[before]].policy.priority == "first": inc before
   for n, i in others:
     gTorrents[i].policy.position = n + (if n < before: 0 else: picked.len)
-  for n, i in picked: gTorrents[i].policy.position = n + before
+  for n, i in picked:
+    gTorrents[i].policy.position = n + before
+    if operation == "priority":
+      # Finish First is also a manual retry for a parked transfer. Preserve
+      # it until the old worker has actually freed the slot.
+      let row = addr gTorrents[i]
+      row.standby.forceWake = value == "first" and (row.standby.yielded or row.standby.request != 0)
+      # Dragging a row only changes queue order. It must not turn a cold
+      # probe into a new download and evict a productive client on undo.
+      if value == "first":
+        row.probeRetiredAt = 0
+        row.standby.progressAt = 0
+  var changed = edit.priorities.len > 0
+  for ts in gTorrents:
+    if ts.id != edit.order[ts.policy.position]:
+      changed = true
+      break
+  if changed: rememberEdit(edit)
   reconcileQueue()
   true
 
-proc handleLibraryCommand(raw, operation, value: string, indexed: bool): seq[int] =
+proc handleLibraryCommand(raw, operation, value: string, indexed: bool,
+                          fileRows: ptr seq[int] = nil): seq[int] =
   try:
+    if operation == "duplicate":
+      if raw.len == 0: resolveDuplicate(value)
+      return
+    if operation == "undo":
+      if raw.len == 0: undoLibraryEdit(value, fileRows)
+      return
+    if operation == "activity":
+      requestActivityArchive(value)
+      return
+    if operation == "backupSnapshot":
+      captureBackupSnapshot(value)
+      return
+    # A Shortcut can arrive before StartPoll. Read the stored profile and
+    # transfer list before a global action can snapshot a default library.
+    if operation in ["profile", "temporaryAll", "temporary", "automaticQueue"] and not gEventLoopRunning:
+      loadSession()
+    if operation == "automaticQueue":
+      if raw.len > 0 or value notin ["on", "off"]: raise newException(ValueError, "Choose a queue setting.")
+      gRuntime.automaticQueue = value == "on"
+      gRuntime.lastQueueService = -1
+      reconcileQueue()
+      markDirty(dmLibraryState)
+      saveSession()
+      return
+    if handleDriveAction(raw, operation, value): return
+    if operation in ["profile", "temporaryAll"]:
+      if raw.len != 0: raise newException(ValueError, "Choose an app-wide command.")
+      handleProfileCommand(operation, value, initHashSet[int](), now())
+      return
     let ids = librarySelection(raw)
     if ids.len == 0: return
+    if operation == "temporary":
+      if ids.len != raw.count(',') + 1:
+        raise newException(ValueError, "The selection changed. Review the transfers again.")
+      handleProfileCommand(operation, value, ids, now())
+      return
     case operation
     of "pause", "resume", "unmount", "mount":
       requestActivity(ids, operation, value)
@@ -161,7 +278,8 @@ proc dropTorrents(sources: string) =
     for item in items:
       let source = item.getStr
       if addSource(source, source.toLowerAscii.startsWith("magnet:"), gDownloadDir,
-                   paused = false, batch = true):
+                   paused = false, batch = true, reviewDuplicate = items.len == 1 and
+                     gRuntime.duplicate == nil and not gShowAddTorrent):
         inc accepted
       elif problem.len == 0:
         problem = gStatusText
@@ -222,7 +340,7 @@ proc importTransfers(sources, destination, policy: string) =
       for i in first ..< gTorrents.len:
         let ts = addr gTorrents[i]
         if ts.torrentFilePath.len == 0 or ts.status notin {tsQueued, tsPaused}: continue
-        if ts.volumePending and not paused and downloadSlots() == 0: continue
+        if ts.volumePending and not paused: continue
         ensureEventLoop()
         ts.metadataRequested = enqueueCommand(BridgeCommand(kind: cmdReadMetadata,
           intParam: ts.id, text: ts.torrentFilePath, expectedHash: ts.infoHash))

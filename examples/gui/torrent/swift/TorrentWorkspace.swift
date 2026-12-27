@@ -8,6 +8,7 @@ enum LibraryPresentation: String, CaseIterable {
 private enum LibraryDestination: Hashable {
     case status(LibraryFilter)
     case group(LibraryGroup)
+    case collection(UUID)
 }
 
 /// A source list selects a collection. Filtering a collection by tag *and*
@@ -21,17 +22,22 @@ private struct TransferSidebar: View {
 
     private var selection: Binding<LibraryDestination?> {
         Binding(get: {
-            controls.group == .all ? .status(controls.filter) : .group(controls.group)
+            if let id = controls.collectionID { return .collection(id) }
+            return controls.group == .all ? .status(controls.filter) : .group(controls.group)
         }, set: { target in
             guard let target else { return }
             if controls.presentation == .detail { controls.presentation = .split }
             switch target {
             case .status(let status):
+                controls.collectionID = nil
                 controls.group = .all
                 controls.filter = status
             case .group(let group):
+                controls.collectionID = nil
                 controls.filter = .all
                 controls.group = group
+            case .collection(let id):
+                controls.showCollection(id)
             }
         })
     }
@@ -69,7 +75,7 @@ private struct TransferSidebar: View {
         Label {
             Text(title(filter)).lineLimit(1).minimumScaleFactor(0.9)
         } icon: {
-            if controls.group == .all && controls.filter == filter {
+            if controls.collectionID == nil && controls.group == .all && controls.filter == filter {
                 Image(systemName: filter.symbol)
             } else {
                 Image(systemName: filter.symbol).foregroundStyle(accent(filter))
@@ -122,6 +128,23 @@ private struct TransferSidebar: View {
                     ForEach(problems, id: \.self) { destination($0) }
                 }
             }
+            Section("Smart Collections") {
+                ForEach(controls.smartCollections) { item in
+                    Label(item.name, systemImage: "folder.badge.gearshape")
+                        .lineLimit(1).truncationMode(.middle).help(item.name)
+                        .tag(LibraryDestination.collection(item.id))
+                        .contextMenu {
+                            Button("Edit Smart Collection…") { controls.beginCollectionEditor(item.id) }
+                        }
+                }
+                Button {
+                    controls.beginCollectionEditor()
+                } label: {
+                    Label("New Collection…", systemImage: "plus.circle").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("New Smart Collection")
+            }
             Section("Tags") {
                 ForEach(labels, id: \.self) { name in group(.tag(name)) }
                 if (!labels.isEmpty && groups[.untagged, default: 0] > 0) || controls.group == .untagged {
@@ -171,6 +194,13 @@ struct PaneRows {
     var peers: [PeerInfo] = []
     var trackers: [TrackerInfo] = []
     var exchange = ""
+
+    func hasSameInputs(as previous: Self) -> Bool {
+        id == previous.id && torrent == previous.torrent && exchange == previous.exchange &&
+            LibraryIndex.sharesStorage(files, previous.files) &&
+            LibraryIndex.sharesStorage(peers, previous.peers) &&
+            LibraryIndex.sharesStorage(trackers, previous.trackers)
+    }
 }
 
 /// One lazy host per tab. AppKit can keep native table cells attached
@@ -201,11 +231,20 @@ struct TransferPanes: NSViewRepresentable, Equatable {
         case .trackers:
             guard LibraryIndex.sharesStorage(lhs.trackers, rhs.trackers), lhs.exchange == rhs.exchange else { return false }
         }
-        return LibraryIndex.sharesStorage(lhs.torrents, rhs.torrents) ||
-            lhs.torrents.first { $0.id == lhs.selectedID } == rhs.torrents.first { $0.id == rhs.selectedID }
+        if LibraryIndex.sharesStorage(lhs.torrents, rhs.torrents) { return true }
+        if let changes = LibraryRowTransition.changedOffsets(from: lhs.torrents, to: rhs.torrents) {
+            // A validated indexed patch preserves each transfer's ID.
+            return changes.allSatisfy { offset in
+                lhs.torrents[offset].id != lhs.selectedID || lhs.torrents[offset] == rhs.torrents[offset]
+            }
+        }
+        return lhs.torrents.first { $0.id == lhs.selectedID } == rhs.torrents.first { $0.id == rhs.selectedID }
     }
 
     func rows(for tab: TransferTab) -> PaneRows {
+        // These two read the selection directly. Don't look it up again or
+        // let a detached host retain a transfer that has left the library.
+        if tab == .overview || tab == .pieces { return PaneRows() }
         var rows = PaneRows(id: selectedID, torrent: torrents.first { $0.id == selectedID })
         switch tab {
         case .files: rows.files = files
@@ -236,33 +275,49 @@ struct TransferPanes: NSViewRepresentable, Equatable {
     }
 
     final class Container: NSView {
+        private struct TableOwner: Equatable {
+            let store: ObjectIdentifier
+            let transfer: LibraryTransferIdentity?
+        }
+
         private var hosts: [TransferTab: NSHostingView<Pane>] = [:]
         private var active: TransferTab?
         private var selection: Int?
+        private var tableOwner: TableOwner?
 
         func present(_ config: TransferPanes) {
             let tab = TransferTab(rawValue: config.tab) ?? .overview
+            let rows = config.rows(for: tab)
+            let owner = tab == .overview || tab == .pieces ? nil :
+                TableOwner(store: ObjectIdentifier(config.store), transfer: rows.torrent.map(LibraryTransferIdentity.init))
+            // Some table children key editors and inspector state by numeric
+            // ID. A new transfer with that same ID must get fresh hosts.
+            let replaced = selection == config.selectedID && owner != nil && tableOwner != nil && owner != tableOwner
             // Hiding a focused table makes AppKit pick the next key view,
             // often an unrelated toolbar button or search field. Resign
             // before hiding or reusing its host for a different transfer.
-            if active != tab || selection != config.selectedID,
+            if active != tab || selection != config.selectedID || replaced,
                let active, let outgoing = hosts[active], let window,
                let responder = window.firstResponder as? NSView,
                responder.isDescendant(of: outgoing) {
                 window.makeFirstResponder(nil)
             }
-            if selection != config.selectedID {
-                for key in [TransferTab.files, .peers, .trackers] where key != tab {
+            if selection != config.selectedID || replaced {
+                for key in [TransferTab.files, .peers, .trackers] where replaced || key != tab {
                     hosts.removeValue(forKey: key)?.removeFromSuperview()
                 }
+                if replaced && active == tab { active = nil }
                 selection = config.selectedID
+                tableOwner = nil
             }
-            let pane = Pane(store: config.store, tab: tab, isDark: config.isDark, rows: config.rows(for: tab))
+            if let owner { tableOwner = owner }
+            let pane = Pane(store: config.store, tab: tab, isDark: config.isDark, rows: rows)
             let view: NSHostingView<Pane>
             if let cached = hosts[tab] {
                 view = cached
-                if tab == .files || tab == .peers || tab == .trackers ||
-                    cached.rootView.store !== config.store || cached.rootView.isDark != config.isDark {
+                let previous = cached.rootView
+                if previous.store !== config.store || previous.isDark != config.isDark ||
+                    !pane.rows.hasSameInputs(as: previous.rows) {
                     cached.rootView = pane
                 }
             } else {
@@ -280,7 +335,7 @@ struct TransferPanes: NSViewRepresentable, Equatable {
                 }
             }
             self.active = tab
-            view.frame = bounds
+            if view.frame != bounds { view.frame = bounds }
             if view.superview == nil { addSubview(view) }
             view.isHidden = false
         }
@@ -379,6 +434,7 @@ struct LibrarySummary: Equatable {
     // Equal row counts need not mean the same title or toolbar.
     let filter: LibraryFilter
     let group: LibraryGroup
+    let smartCollections: SmartCollectionMenuState
     let presentation: LibraryPresentation
     let order: LibraryOrder
     let reversed: Bool
@@ -399,6 +455,7 @@ struct LibrarySummary: Equatable {
         tableLayout = context.tableLayout
         filter = controls.filter
         group = controls.group
+        smartCollections = context.smartCollections
         presentation = controls.presentation
         order = controls.order
         reversed = controls.reversed
@@ -467,14 +524,16 @@ private struct LibraryNavigation: View, Equatable {
         case .rules:
             LibraryRuleEditor(controls: controls)
         case .tag(let ids):
-            LibraryTagEditor(count: ids.count) { store.send(.library(ids, "addTag", $0)) }
+            LibraryTagEditor(count: ids.count) { controls.applyTag($0, to: ids, store: store) }
         }
     }
 
     private var collectionName: String {
-        if controls.group == .all { return controls.filter.rawValue }
-        if controls.filter == .all { return controls.group.title }
-        return controls.group.title + " · " + controls.filter.rawValue
+        var titles: [String] = []
+        if let collection = summary.smartCollections.selected { titles.append(collection.name) }
+        if controls.group != .all { titles.append(controls.group.title) }
+        if controls.filter != .all || titles.isEmpty { titles.append(controls.filter.rawValue) }
+        return titles.joined(separator: " · ")
     }
 
     var body: some View {
@@ -486,7 +545,11 @@ private struct LibraryNavigation: View, Equatable {
         // A menu action can request a sheet without changing the layout.
         // Keep presentation outside the size-dependent column builder.
         .modifier(TorrentSearchPresentation(store: store, isPresented: $controls.showSearch))
+        .modifier(CommandPalettePresentation(store: store, controls: controls, location: location))
         .sheet(item: $controls.editor, content: editor)
+        .sheet(item: $controls.collectionEditor) { item in
+            SmartCollectionEditor(controls: controls, item: item)
+        }
     }
 
     private func columns(sidebarLimit: CGFloat) -> some View {
@@ -531,6 +594,18 @@ private struct LibraryNavigation: View, Equatable {
     }
 }
 
+/// Publishing the focused value also invalidates its observer. Keep that
+/// second pass local to the menu, outside the selection and table projection.
+private struct WorkspaceMenuPublication: ViewModifier {
+    let context: LibraryCommandContext
+    @StateObject private var menu = LibraryMenuSource()
+
+    func body(content: Content) -> some View {
+        content.focusedSceneValue(\.torrentLibrary, menu.value)
+            .onChange(of: context, initial: true) { _, context in menu.update(context) }
+    }
+}
+
 /// Observe row values here, below the toolbar. Changing the command target
 /// updates the main menu even when the visible toolbar is identical.
 struct LiveTransferWorkspace: View {
@@ -539,9 +614,12 @@ struct LiveTransferWorkspace: View {
     let torrents: [Torrent]
     let selectedID: Int
     let settingsOpen: Bool
+    // Declarative inputs subscribe the generated host to independent menu
+    // changes even while every torrent is paused and the rows stay identical.
+    let bandwidthState, undoTitle: String
+    let undoRevision: Int
     @EnvironmentObject private var controls: TorrentLibraryControls
     @EnvironmentObject private var location: TorrentLocationFlow
-    @StateObject private var menu = LibraryMenuSource()
 
     @ViewBuilder private func workspace(_ context: LibraryCommandContext) -> some View {
         let visible = !context.ids.isEmpty
@@ -593,13 +671,27 @@ struct LiveTransferWorkspace: View {
         let _ = (store.fieldChanges.changed_detailTab, store.fieldChanges.changed_sidebarVisible)
         let snapshot = TransferSnapshot(store: store, controls: controls, location: location,
                                         torrents: torrents, selectedID: selectedID)
-        let visit = TransferVisit(store: store, controls: controls)
+        let visit = TransferVisit(store: store, controls: controls, primary: snapshot.context.primary)
+        let deadline = controls.index.nextCollectionChange
         workspace(snapshot.context)
-            .focusedSceneValue(\.torrentLibrary, menu.value)
-            .onChange(of: snapshot.context, initial: true) { _, context in menu.update(context) }
+            .task(id: deadline) {
+                guard let change = deadline else { return }
+                // Sheet, table and sidebar readers share the same index. Only
+                // invalidate it at a boundary, even with no transfers running.
+                while !Task.isCancelled {
+                    let remaining = change - Date.now.timeIntervalSince1970
+                    if remaining <= 0 {
+                        // A menu query may have already advanced the shared
+                        // index without redrawing this mounted workspace.
+                        controls.objectWillChange.send()
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(min(remaining, 60))) } catch { return }
+                }
+            }
+            .modifier(WorkspaceMenuPublication(context: snapshot.context))
             .onChange(of: snapshot.selection, initial: true) { _, target in
                 controls.reconcile(target, store: store)
-                if target.visible.isEmpty && controls.presentation == .detail { controls.presentation = .split }
             }
             .onChange(of: controls.index.torrentIDs) { _, _ in controls.pruneVisits(store: store) }
             .onChange(of: visit, initial: true) { _, next in
@@ -686,12 +778,11 @@ private struct TransferToolbar: ToolbarContent {
     }
 }
 
-/// A short status and a popover share one snapshot. Do not expose a public
-/// address in the status bar or invalidate the window for every protocol flag.
-struct TransferNetworkButton: View {
+/// Resolve the transfer, gateway address and diagnostics only while the
+/// popover is open. The status button alone never needs the selected row.
+private struct TransferNetworkDetails: View {
     let store: GUIStore
     let isDark: Bool
-    @WorkspaceState private var showing = false
     @WorkspaceState private var snapshot: Snapshot
 
     private struct Snapshot: Equatable {
@@ -730,7 +821,7 @@ struct TransferNetworkButton: View {
         _snapshot = WorkspaceState(initialValue: Snapshot(store.state))
     }
 
-    var details: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             Text("Network").font(.headline)
             LabeledContent("DHT nodes", value: snapshot.nodes.formatted())
@@ -761,6 +852,34 @@ struct TransferNetworkButton: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(18)
         .frame(width: 350)
+        .onReceive(store.$state.map(Snapshot.init).removeDuplicates()) { value in
+            if value != snapshot { snapshot = value }
+        }
+    }
+}
+
+struct TransferNetworkButton: View {
+    let store: GUIStore
+    let isDark: Bool
+    @WorkspaceState private var showing = false
+    @WorkspaceState private var snapshot: Summary
+
+    struct Summary: Equatable {
+        let nodes: Int
+        let mapping: PortMappingStatus
+        let label: String
+
+        init(_ state: GUIState) {
+            nodes = state.statusDhtNodes
+            mapping = state.mappingStatus
+            label = state.mappingHeading
+        }
+    }
+
+    init(store: GUIStore, isDark: Bool) {
+        self.store = store
+        self.isDark = isDark
+        _snapshot = WorkspaceState(initialValue: Summary(store.state))
     }
 
     var body: some View {
@@ -781,8 +900,10 @@ struct TransferNetworkButton: View {
         .help("Show network status and port mappings")
         .accessibilityLabel("Network status")
         .accessibilityValue("\(snapshot.nodes) DHT nodes, \(snapshot.label)")
-        .popover(isPresented: $showing) { details }
-        .onReceive(store.$state.map(Snapshot.init).removeDuplicates()) { value in
+        .popover(isPresented: $showing) {
+            if showing { TransferNetworkDetails(store: store, isDark: isDark) }
+        }
+        .onReceive(store.$state.map(Summary.init).removeDuplicates()) { value in
             if value != snapshot { snapshot = value }
         }
     }
@@ -801,6 +922,8 @@ private struct SidebarFilters: View {
                     LibraryStatusPicker(controls: controls, selected: summary.filter, total: summary.total,
                                         counts: summary.counts)
                         .pickerStyle(.inline)
+                    Divider()
+                    SmartCollectionMenu(controls: controls, state: summary.smartCollections)
                 } label: {
                     HStack(spacing: 5) {
                         Text(controls.filter.rawValue).font(.headline)
@@ -809,8 +932,8 @@ private struct SidebarFilters: View {
                     .lineLimit(1)
                 }
                 .fixedSize()
-                .accessibilityLabel("Filter by status")
-                .help("Filter by status")
+                .accessibilityLabel("Filter by status or smart collection")
+                .help("Filter by status or smart collection")
                 Spacer(minLength: 0)
                 Menu {
                     LibraryGroupPicker(controls: controls, selected: summary.group, labels: summary.labels)
@@ -827,6 +950,17 @@ private struct SidebarFilters: View {
                 .labelStyle(.iconOnly).fixedSize().help("Sort by " + controls.order.rawValue)
             }
             .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            if let item = summary.smartCollections.selected {
+                HStack(spacing: 6) {
+                    Button { controls.beginCollectionEditor(item.id) } label: {
+                        Label(item.name, systemImage: "folder.badge.gearshape").lineLimit(1).truncationMode(.middle)
+                    }
+                    .buttonStyle(.plain).help("Edit “\(item.name)”")
+                    Spacer(minLength: 4)
+                    Button { controls.collectionID = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).help("Clear Collection Filter").accessibilityLabel("Clear Collection Filter")
+                }.font(.callout)
+            }
             if controls.group != .all {
                 HStack(spacing: 6) {
                     Label(controls.group.title, systemImage: "tag").lineLimit(1).truncationMode(.middle)

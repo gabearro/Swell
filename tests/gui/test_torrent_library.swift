@@ -306,25 +306,25 @@ struct TorrentLibraryTests {
         precondition(torrent.enabledProtocolsLabel == "DHT · uTP · Hole punching")
         precondition(torrent.holepunchStatusLabel == "No attempts yet")
         precondition(torrent.holepunchErrorLabel.isEmpty)
-        torrent.protocolHolepunchSuccesses = 1
+        torrent.introductions.successes = 1
         precondition(torrent.holepunchStatusLabel == "1 connection") // older client
-        torrent.protocolHolepunchAttempts = 1
+        torrent.introductions.attempts = 1
         precondition(torrent.holepunchStatusLabel == "1 connection from 1 attempt")
-        torrent.protocolHolepunchAttempts = 4
-        torrent.protocolHolepunchSuccesses = 2
+        torrent.introductions.attempts = 4
+        torrent.introductions.successes = 2
         precondition(torrent.holepunchStatusLabel == "2 connections from 4 attempts")
         precondition(torrent.holepunchActiveLabel == "0 active peers")
-        torrent.protocolHolepunchActive = 1
+        torrent.introductions.active = 1
         precondition(torrent.holepunchActiveLabel == "1 active peer")
-        torrent.protocolDhtProbes = 5
-        torrent.protocolDhtDeclines = 2
-        torrent.protocolDhtConnects = 1
+        torrent.introductions.dhtProbes = 5
+        torrent.introductions.dhtDeclines = 2
+        torrent.introductions.dhtConnects = 1
         precondition(torrent.dhtRelayLabel == "5 requests · 2 declined · 0 connected")
         precondition(torrent.dhtRelayHelp.contains("1 CONNECT reply"))
-        torrent.protocolDhtIntroduced = 1
+        torrent.introductions.dhtIntroduced = 1
         precondition(torrent.dhtRelayLabel.hasSuffix("1 connected"))
         precondition(torrent.holepunchStatusLabel == "2 connections from 4 attempts")
-        torrent.protocolHolepunchLastError = "NoSupport"
+        torrent.introductions.lastError = "NoSupport"
         precondition(torrent.holepunchErrorLabel == "Peer does not support hole punching")
 
         // A paused snapshot keeps its counters and folder, while previously enabled
@@ -611,6 +611,40 @@ struct TorrentLibraryTests {
         precondition(map.tile(last, columns: columns) != changed.tile(last, columns: columns))
         let dark = PieceMapView(data: data, pieceCount: count, isDark: true)
         precondition(first != dark.tile(0, columns: columns))
+
+        // The tile image must be sparse in display pixels, retain the
+        // palette's alpha and never paint past a partial final row.
+        let env = EnvironmentValues()
+        let bitmap = first.backgroundCells.raster(in: env)!
+        precondition(bitmap.width == columns && bitmap.height == PieceMapView.tileRows)
+        precondition(bitmap.bytesPerRow == 4 * columns && !bitmap.shouldInterpolate)
+        let pixels = bitmap.dataProvider!.data! as Data
+        precondition(pixels[3] > 0 && pixels[3] < 64)
+        precondition(pixels[15] == 255 && pixels[13] > pixels[12])
+        precondition(pixels[20..<24] != pixels[24..<28])
+        let end = map.tile(last, columns: columns).backgroundCells
+        let tail = end.raster(in: env)!.dataProvider!.data! as Data
+        precondition(tail[end.cells.count * 4 - 1] == 255)
+        precondition(tail.dropFirst(end.cells.count * 4).allSatisfy { $0 == 0 })
+        let unknown = PieceMapView.CellLayer(columns: 3, cells: [0, 0x30, 0xff], colors: first.colors, pitch: 8)
+        let fallback = unknown.raster(in: env)!.dataProvider!.data! as Data
+        precondition(fallback[0..<4] == fallback[4..<8] && fallback[0..<4] == fallback[8..<12])
+        for pitch: CGFloat in [6, 8, 10, 12, 16, 20, 24] {
+            let layer = PieceMapView.CellLayer(columns: columns, cells: first.cells,
+                                               colors: first.colors, pitch: pitch)
+            for scale: CGFloat in [1, 2] {
+                let mask = layer.silhouette(scale: scale)!
+                let bytes = mask.dataProvider!.data! as Data
+                let side = Int(pitch * scale)
+                precondition(mask.width == side && mask.height == side)
+                let centerRow = side / 2 * mask.bytesPerRow
+                let centerAlpha = side / 2 * 4 + 3
+                precondition(bytes[centerRow + centerAlpha] == 255)
+                precondition(bytes[centerRow + side * 4 - 1] == 0)
+                precondition(bytes[(side - 1) * mask.bytesPerRow + centerAlpha] == 0)
+            }
+        }
+        precondition(first.backgroundCells.silhouette(scale: 1.07) == nil)
 
         let short = PieceMapView(data: "3", pieceCount: 3, isDark: false)
         precondition(short.breakdown.empty == 2)
@@ -1781,14 +1815,26 @@ struct TorrentLibraryTests {
         // integration bridge, which starts with an empty library.
         precondition(unsetenv("GUI_BRIDGE_DYLIB") == 0)
         precondition(setenv("GUI_BRIDGE_ALLOW_EXTERNAL", "0", 1) == 0)
+        try! testBridgeRows()
+        testBridgeActionInputs()
         testActionsMenu()
         testTransferMenus()
+        testSmartCollectionsAndPalette()
+        try! testLibraryEdits()
+        testSeedInsights()
+        testBandwidthProfiles()
+        testActivityArchive()
+        try! testDiscovery()
+        try! testLibraryBackup()
+        try! testNativeActions()
         testMenuBarTracking()
         testToolbarTargets()
         testMountedLibrary()
         try! testMountedPeerUpdates()
         testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
+        testActivityBridge()
+        testBridgeDialogInputs()
         testConnectionSettings()
         try! testPeerInspector()
         testTransferStatus()

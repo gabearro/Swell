@@ -12,13 +12,14 @@ extension TorrentLibraryTests {
             TransferPanes(store: store, tab: tab.rawValue, isDark: dark, selectedID: id,
                           torrents: rows, files: files, peers: peers, trackers: trackers, exchange: report)
         }
-        func overview(_ history: String = "") -> Component_SelectedOverview {
-            Component_SelectedOverview(store: store, isDark: false, selected: rows[0], history: history)
+        func overview(_ history: String = "", report: String = "") -> Component_SelectedOverview {
+            Component_SelectedOverview(store: store, isDark: false, selected: rows[0], history: history, report: report)
         }
         let initial = overview(), table = pane(.peers)
         rows[1].downloadRate += 1024
         precondition(initial == overview() && table == pane(.peers))
         precondition(initial != overview("new graph sample"))
+        precondition(initial != overview(report: "new upload demand"))
         precondition(table != pane(.peers, id: 2) && table != pane(.peers, dark: true))
         precondition(table != pane(.files))
         let filePane = pane(.files), trackerPane = pane(.trackers)
@@ -30,7 +31,7 @@ extension TorrentLibraryTests {
         peers[0].uploadRate = 1024
         precondition(table != pane(.peers))
         let active = pane(.peers)
-        rows[0].protocolHolepunchActive = 1
+        rows[0].introductions.active = 1
         precondition(initial != overview() && active != pane(.peers))
         print("PASS: details react to their transfer and visible data independently")
     }
@@ -179,7 +180,11 @@ extension TorrentLibraryTests {
         state.activeSchedule = "Evening"
         state.maxConcurrent = "4"
         let store = GUIStore(initial: state)
-        let row = NSHostingController(rootView: TransferScheduleSettings(store: store))
+        // The three rows participate directly in the native grouped Form.
+        // Measure the intrinsic control heights without container spacing.
+        let row = NSHostingController(rootView: VStack(spacing: 0) {
+            TransferScheduleSettings(store: store).controlSize(.small)
+        })
         let size = row.sizeThatFits(in: CGSize(width: 440, height: 100))
         precondition(size.width <= 440 && size.height <= 70)
         precondition(store.state.scheduleRules == wire && store.state.activeSchedule == "Evening" &&

@@ -177,7 +177,7 @@ extension TorrentLibraryTests {
         updated.restoreDiskDefaults()
         let refreshed = updated.payload(fixedProfile, password: "")!
         precondition(refreshed["uploadSlots"] as? Int == 7 && refreshed["uploadPolicy"] as? Int == 1)
-        precondition(refreshed["verifyWorkers"] as? Int == 2 && refreshed["writeWorkers"] as? Int == 1)
+        precondition(refreshed["verifyWorkers"] as? Int == 2 && refreshed["writeWorkers"] as? Int == 2)
         precondition(refreshed["diskCacheMiB"] as? Int == 32 && refreshed["diskPendingMiB"] as? Int == 64)
         var withPassword = ConnectionDraft(report)
         withPassword.refresh(from: report, to: fixedProfile, passwordEntered: true)

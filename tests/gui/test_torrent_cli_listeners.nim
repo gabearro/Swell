@@ -99,6 +99,30 @@ proc handshake(tc: TorrentClient): CpsVoidFuture {.cps.} =
   finally:
     stream.close()
 
+proc checkBandwidthSnapshot() =
+  let deadline = getTime().toUnix.int + 3600
+  let uri = "magnet:?xt=urn:btih:" & repeat("ef", 20)
+  let session = %*{
+    "settings":{"bandwidthProfiles":{"pauseUntil": deadline,"selected":"unlimited",
+      "temporary":"background","limitUntil": deadline}},
+    "torrents":[{"magnetUri":uri},
+      {"magnetUri":uri,"policy":{"resumedDuringPause": deadline, "temporaryPauseUntil": deadline}},
+      {"magnetUri":uri,"policy":{"resumedDuringPause": deadline}}]}
+  writeFile(sessionFile.expandTilde, $session)
+  let active = sessionTransfers(loadSettings())
+  doAssert active.len == 1
+  let config = buildConfig(active[0])
+  doAssert config.downloadBandwidth == 1024 * 1024 and config.uploadBandwidth == 128 * 1024
+  doAssert config.bandwidthPercent == 100
+  session["settings"] = %*{"scheduleRules":
+    """[{"name":"Any","start":0,"end":0,"days":127,"download":42,"upload":13}]"""}
+  writeFile(sessionFile.expandTilde, $session)
+  doAssert sessionTransfers(loadSettings()).len == 2
+  doAssert buildConfig(active[0]).downloadBandwidth == 42 * 1024
+  removeFile(sessionFile.expandTilde)
+  gStartupProfile = BandwidthProfile()
+  echo "PASS: CLI session snapshots honor scheduled rates, active limits and independent temporary pauses"
+
 proc fixtureSession(root: string): seq[BridgeCommand] =
   let raw = "d5:filesld6:lengthi64e4:pathl1:aeed6:lengthi64e4:pathl1:beee" &
     "4:name6:cached12:piece lengthi8e6:pieces320:" & repeat('x', 320) & "7:privatei1ee"
@@ -118,7 +142,9 @@ proc fixtureSession(root: string): seq[BridgeCommand] =
        "policy": {"priority": "first", "downloadLimit": 31, "uploadLimit": 7,
                   "connectionLimit": 3}},
       {"magnetUri": cold, "path": root / "missing.torrent",
-       "policy": {"priority": "background", "uploadLimit": 2}},
+       "policy": {"priority": "background", "uploadLimit": 9,
+                  "temporaryLimitUntil": getTime().toUnix.int + 3600,
+                  "temporaryDownload": 0, "temporaryUpload": 2}},
       {"magnetUri": cached, "paused": true}]}
   writeFile(sessionFile.expandTilde, $session)
   gNextTorrentId = 10
@@ -651,6 +677,7 @@ proc live(root: string): CpsVoidFuture {.cps.} =
   gHolepunchEnabled = false
   gPortMappingEnabled = false
   createDir(sessionDir.expandTilde)
+  checkBandwidthSnapshot()
   await checkColdStarts(root)
   when cliProfiles:
     checkNetworkSettings(root)

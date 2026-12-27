@@ -18,7 +18,7 @@ proc inspectLocation(cmd: BridgeCommand): LocationSource {.gcsafe.} =
   new(result)
   result.target = request.target.expandFilename
   result.source = cmd.config.downloadDir
-  if request.automatic: result.priorities = cmd.priorities
+  if request.automatic or request.relinkExisting: result.priorities = cmd.priorities
   when declared(SeedSourceKind):
     result.seedSource = cmd.config.seedSource
   if request.moveData:
@@ -37,11 +37,16 @@ proc inspectLocation(cmd: BridgeCommand): LocationSource {.gcsafe.} =
     let magnet = parseSourceMagnet(cmd.magnetSource)
     result.meta = loadSourceMagnet(magnet, cmd.indexExclusions)
     # A tiny magnet can reach automatic pause before its first UI layout.
-    if request.automatic and result.meta != nil and result.priorities.len == 0:
+    if (request.automatic or request.relinkExisting) and result.meta != nil and result.priorities.len == 0:
       result.priorities = magnetPriorities(result.meta.info.files.len, magnet.selectedFiles)
-  elif request.moveData or result.readOnly or fileExists(cmd.text):
+  elif request.moveData or request.relinkExisting or result.readOnly or fileExists(cmd.text):
     new(result.meta)
     result.meta[] = loadMetainfo(cmd.text, cmd.expectedHash, cmd.indexExclusions)
+  if request.relinkExisting:
+    if result.meta == nil or request.moveData:
+      raise newException(ValueError, "Verified torrent metadata is needed to relink files.")
+    if request.targetVolume.len > 0 and result.target != request.target.normalizedPath:
+      raise newException(ValueError, "A remounted folder now points to a different location.")
 
 proc releaseFolders(work: LocationWork) =
   when declared(DownloadReservation):
@@ -49,6 +54,9 @@ proc releaseFolders(work: LocationWork) =
     work.target.releaseDestination()
 
 proc reserveFolders(work: LocationWork, cmd: BridgeCommand, layout: LocationSource) =
+  if driveBlocked(layout.source, cmd.location.sourceVolume) or
+      driveBlocked(layout.target, cmd.location.targetVolume):
+    raise newException(IOError, "The drive is being prepared for ejection.")
   if layout.meta == nil: return
   let info {.cursor.} = layout.meta.info
   withLock gHashLock:
@@ -56,7 +64,8 @@ proc reserveFolders(work: LocationWork, cmd: BridgeCommand, layout: LocationSour
     let owner = gHashOwners.getOrDefault(hash, -1)
     if owner != -1 and owner != cmd.intParam:
       raise newException(ValueError, "This torrent already has another library entry.")
-    if cmd.location.moveData and (owner != cmd.intParam or cmd.expectedHash.toLowerAscii != hash):
+    if (cmd.location.moveData or cmd.location.relinkExisting) and
+        (owner != cmd.intParam or cmd.expectedHash.toLowerAscii != hash):
       raise newException(ValueError, "The torrent metadata changed. Verify this transfer before moving it.")
   when declared(DownloadReservation):
     if gDestinations == nil: gDestinations = newDownloadDestinations()
@@ -81,6 +90,7 @@ proc sampleLocation(queue: TransferCommands) =
     let compared = finalizing.comparison.fractionCopied()
     if compared >= 0:
       pushEvent(UiEvent(kind: uiLocationProgress, torrentId: finalizing.id,
+        metadataGeneration: finalizing.ticket,
         text: "comparing", floatParam: compared))
   let work = queue.copying
   if work == nil: return
@@ -90,6 +100,7 @@ proc sampleLocation(queue: TransferCommands) =
                  else: work.copyProgress.fractionCopied()
   if fraction >= 0:
     pushEvent(UiEvent(kind: uiLocationProgress, torrentId: work.id,
+      metadataGeneration: work.ticket,
       text: if checking: "checking" else: "copying", floatParam: fraction))
 
 proc inspectCopy(layout: LocationSource, prepared: PreparedRelocation,
@@ -147,6 +158,34 @@ proc checkCompletedCopy(layout: LocationSource, sample: UiEvent,
   if not hasData:
     raise newException(IOError, "No selected download data to move.")
 
+proc checkRelink(layout: LocationSource, request: LocationRequest, sample: UiEvent) =
+  # A folder name alone never authorizes switching the library to a writable
+  # destination. Keep every previously verified piece, including the edges of
+  # skipped files. With no saved map require a verified complete selection.
+  if sample.intParam3 == 0 or sample.intParam3 < request.expectedPieces:
+    raise newException(IOError, "The files are missing or contain fewer verified pieces.")
+  let required = unpackVerifiedPieces(request.verified, sample.totalPieces)
+  var requiredCount = 0
+  if required.len > 0:
+    for i, state in required:
+      if state notin verifiedCells: continue
+      inc requiredCount
+      if sample.pieceMapData[i] notin verifiedCells:
+        raise newException(IOError, "A previously verified piece has changed.")
+  if request.completeSelection or requiredCount < request.expectedPieces or request.expectedPieces == 0:
+    checkCompletedCopy(layout, sample, layout.priorities)
+
+proc checkFinalRelink(ts: TorrentState, sample: UiEvent): string =
+  # A live download can finish another piece between requesting the relink
+  # and acknowledging its stop. Compare the later verified map as well before
+  # authorizing the session update. The worker checked the original map.
+  if not ts.location.relinkExisting or not ts.location.wasActive: return
+  if ts.clientActive or ts.pausePending or sample.intParam3 < ts.verifiedPieces:
+    return "The transfer changed while stopping. Check the existing files again."
+  for i, cell in ts.pieceMapData:
+    if cell in verifiedCells and (i >= sample.pieceMapData.len or sample.pieceMapData[i] notin verifiedCells):
+      return "The destination lacks a piece saved during the final writes. The original files were kept."
+
 proc inspectAsync(cmd: BridgeCommand, stopped: CpsVoidFuture): CpsFuture[LocationSource] =
   try:
     if stopped != nil: stopped.read()
@@ -177,6 +216,9 @@ proc copyAsync(cmd: BridgeCommand, work: LocationWork,
         copy.reply.downloadDir = copy.prepared.downloadDir
       else:
         copy.reply = inspectCopy(layout, copy.prepared, work, request.inspect)
+        if request.relinkExisting:
+          checkRelink(layout, request, copy.reply)
+          copy.reply.filePriorities = layout.priorities
       result = copy
     )
   except CatchableError as err:
@@ -196,10 +238,12 @@ proc finishCopy(queue: TransferCommands, id: int, work: LocationWork,
     # new path and a blocking worker confirms that it reached storage.
     queue.relocating[id] = work
     copy.reply.torrentId = id
+    copy.reply.metadataGeneration = work.ticket
     pushEvent(move copy.reply)
   except CatchableError as err:
     work.releaseFolders()
-    pushEvent(UiEvent(kind: uiLocationFinished, torrentId: id, text: err.msg))
+    pushEvent(UiEvent(kind: uiLocationFinished, torrentId: id, text: err.msg,
+                      metadataGeneration: work.ticket))
 
 proc changeLocation(queue: TransferCommands, cmd: BridgeCommand,
                     stopped: CpsVoidFuture): CpsVoidFuture {.cps.} =
@@ -209,7 +253,7 @@ proc changeLocation(queue: TransferCommands, cmd: BridgeCommand,
   if gClosingNetwork:
     queue.copySlot.release()
     return
-  let work = LocationWork(id: cmd.intParam, copyProgress: CopyProgress())
+  let work = LocationWork(id: cmd.intParam, ticket: cmd.metadataGeneration, copyProgress: CopyProgress())
   queue.copying = work
   # Like finishOpening, observe failures in a synchronous stack frame.
   let inspecting = inspectAsync(cmd, stopped)
@@ -242,18 +286,22 @@ proc persistAsync(snapshot: SessionSave, prepared: PreparedRelocation,
     result = failedFuture[ref UiEvent](err)
 
 proc finishCommit(queue: TransferCommands, id: int, saving: CpsFuture[ref UiEvent]) =
+  let ticket = queue.relocating[id].ticket
   queue.relocating[id].releaseFolders()
   queue.relocating.del(id)
   try:
     let reply = saving.read()
     reply.torrentId = id
+    reply.metadataGeneration = ticket
     pushEvent(move reply[])
   except CatchableError as err:
-    pushEvent(UiEvent(kind: uiLocationFinished, torrentId: id, text: err.msg))
+    pushEvent(UiEvent(kind: uiLocationFinished, torrentId: id, text: err.msg,
+                      metadataGeneration: ticket))
 
 proc commitLocation(queue: TransferCommands, cmd: BridgeCommand): CpsVoidFuture {.cps.} =
   let work = queue.relocating.getOrDefault(cmd.intParam)
-  if work == nil: return
+  if work == nil or work.ticket != cmd.metadataGeneration or work.committing: return
+  work.committing = true
   # On a drive with coarse timestamps the final check can be another full
   # read. Bound it separately so batch moves cannot starve the disk pool.
   await queue.commitSlot.acquire()

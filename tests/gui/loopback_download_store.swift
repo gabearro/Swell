@@ -19,7 +19,7 @@ struct DownloadStoreProbe {
         usleep(6_500_000)
         let end = Date().timeIntervalSince1970
         try await Task.sleep(for: .seconds(2))
-        guard let trace = TransferTrace.decode(store.state.transferActivity, for: id) else {
+        guard let trace = TransferTrace.resolve(store.state, store.state.transferActivity, for: id) else {
             report("STORE RESULT no activity for the selected download")
             exit(4)
         }

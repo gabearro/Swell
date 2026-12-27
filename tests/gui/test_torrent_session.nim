@@ -109,7 +109,10 @@ block actionsAndSnapshots:
   let id = gSelectedTorrentId
   discard sendAction(3, [strField(9, "magnet:?xt=urn%3Abtih%3A" & hash.toUpperAscii)])
   doAssert gTorrents.len == 1 and gSelectedTorrentId == id
-  doAssert gCommandQueue.drainAll().len == 0 and not gShowAddTorrent
+  doAssert gCommandQueue.drainAll().len == 0 and gShowAddTorrent
+  doAssert gRuntime.duplicate != nil and gRuntime.duplicate.id == id
+  discard sendAction(tagHideAddTorrent)
+  doAssert gRuntime.duplicate == nil and not gShowAddTorrent
   gTorrents[0].downloadDir = "/tmp/example"
   gTorrents[0].fileInfo = @[(path: "one", length: 10'i64), (path: "two", length: 5'i64)]
   gTorrents[0].pieceMapData = repeat('3', 250_000)
@@ -140,7 +143,11 @@ block actionsAndSnapshots:
   discard injectEvent(gRuntime, UiEvent(kind: uiProgress, torrentId: id,
     floatParam: 100, intParam2: 3, floatParam5: 0.4, floatParam6: 15))
   let progress = sendAction(0)
-  doAssert progress.statePatch.len < 2048 and gTorrents[0].downloadRate == 100
+  doAssert progress.statePatch.len < 2048, $progress.statePatch.len
+  doAssert gTorrents[0].downloadRate == 100 and progress.stringValue(fldPieceMapData).len == 0
+  let visible = parseJson(progress.stringValue(fldTorrents))[0]
+  for field in ["activeTimers", "introductionStats", "completionDestination", "webSourceStats"]:
+    doAssert not visible.hasKey(field)
   discard injectEvent(gRuntime, UiEvent(kind: uiTorrentPaused, torrentId: id))
   discard sendAction(0)
   doAssert gStatusDownRate == 0 and gTorrents[0].peerCount == 0
@@ -287,7 +294,7 @@ block openingPieceMap:
   defer: gEventLoopRunning = false
   let id = registerTorrent("demo", "", false, @[], torrentPath = "demo.torrent")
   template row: untyped = gTorrents[0]
-  doAssert gCommandQueue.drainAll()[0].kind == cmdAddTorrentFile
+  doAssert gCommandQueue.drainAll()[0].kind == cmdResumeTorrent
   row.openingSource = false
   row.pieceCount = 4
   row.pieceStrip = "3006"
@@ -572,7 +579,7 @@ block committedSettings:
   discard sendAction(tagShowSettings)
   discard sendAction(tagHideSettings, draft)
   discard sendAction(tagSetDetailTab, draft)
-  doAssert gDownloadDir == old and gMaxPeers == "50"
+  doAssert gDownloadDir == old and gMaxPeers == NewLibraryDefaults.peers
   doAssert not gRuntime.pauseAfterDownload
   discard sendAction(tagSaveSettings, [draft[0], draft[2], strField(fldListenPort, "65536")])
   doAssert gShowSettings and gRuntime.settingsError.len > 0
@@ -1660,6 +1667,8 @@ block addOptions:
   let magnet = "magnet:?xt=urn:btih:" & repeat("12", 20)
   discard sendAction(tagAddTorrentFromMagnet, [strField(fldAddMagnetLink, magnet), paused, folder])
   doAssert gTorrents.len == 2 and gTorrents[1].paused and gCommandQueue.drainAll().len == 0
+  # Also keep direct file starts covered when queuing is disabled.
+  gRuntime.maxConcurrent = "0"
   discard sendAction(tagDropTorrentFile, [strField(fldAddTorrentPath, "next.torrent"), paused, folder])
   doAssert gTorrents.len == 3 and not gTorrents[2].paused
   let start = gCommandQueue.drainAll()

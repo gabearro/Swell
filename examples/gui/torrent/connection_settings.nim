@@ -26,14 +26,22 @@ type
     tiers*: seq[seq[string]]
   ConnectionTask* = ref object
     operation*, token*, address*, connection*: string
+    editTarget*: int = -1
+    mergingDuplicate*: bool
     query*, revision*: string
+    indexOrder*: string
+    includeFiles*, prioritizeResults*: bool
+    checksPerMinute*, indexedSince*: int
     restore*: bool
     preferences*: ConnectionProfile
     network*: PreparedNetwork
     tiers*: seq[seq[string]]
 
 proc defaultConnectionProfile*(): ConnectionProfile =
-  ConnectionProfile(diskCacheMiB: 32, diskPendingMiB: 64, verifyWorkers: 2, writeWorkers: 1)
+  # One writer per transfer. A second shared permit keeps a slow batch
+  # on one drive from serializing every other transfer behind it.
+  ConnectionProfile(diskCacheMiB: 32, diskPendingMiB: 64, verifyWorkers: 2,
+                    writeWorkers: NewLibraryDefaults.writers)
 
 when declared(newDiskResources):
   proc createSharedDisk*(profile: ConnectionProfile): DiskResources =
@@ -122,7 +130,7 @@ proc parseConnectionProfile*(input: JsonNode, current = defaultConnectionProfile
   result.diskCacheMiB = node.number("diskCacheMiB", 0, 512, 32)
   result.diskPendingMiB = node.number("diskPendingMiB", 1, 1024, 64)
   result.verifyWorkers = node.number("verifyWorkers", 1, 8, 2)
-  result.writeWorkers = node.number("writeWorkers", 1, 4, 1)
+  result.writeWorkers = node.number("writeWorkers", 1, 4, LegacyLibraryDefaults.writers)
 
 proc prepareNetwork*(p: ConnectionProfile): PreparedNetwork {.gcsafe.} =
   ## Run before any listener is opened. Do not retry failed profiles directly.

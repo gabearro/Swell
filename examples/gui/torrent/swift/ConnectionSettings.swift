@@ -103,7 +103,7 @@ struct ConnectionDraft {
     var proxy = Proxy()
     var blocklistPath = "", locationsPath = ""
     var dhtReadOnly = false, persistPeers = false
-    var uploadPolicy = 0, verifyWorkers = 2, writeWorkers = 1
+    var uploadPolicy = 0, verifyWorkers = 2, writeWorkers = 2
     var automaticUploadSlots = true, fixedUploadSlots = 4
     // The engine uses zero for automatic. Keep the last fixed count in the
     // draft so previewing Automatic doesn't discard the user's choice.

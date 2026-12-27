@@ -8,9 +8,36 @@ import UniformTypeIdentifiers
 final class TorrentOpenQueue: ObservableObject {
     @Published private var urls: [URL] = []
 
-    func enqueue(_ url: URL) {
-        guard TorrentDropModifier.source(url) != nil else { return }
+    private var closed = false
+    private weak var owner: GUIStore?
+    private var wasBound = false
+
+    // SwiftUI can retain the queue when it replaces a library host. Keep
+    // initial URL events, but never carry old drafts across library stores.
+    func bind(_ store: GUIStore) {
+        guard SwellStoreLifetime.active(store), owner !== store else { return }
+        if wasBound || closed { urls.removeAll() }
+        owner = store
+        wasBound = true
+        closed = false
+    }
+
+    private func accepts(_ store: GUIStore) -> Bool {
+        !closed && (!wasBound || owner === store) && SwellStoreLifetime.active(store)
+    }
+
+    func enqueue(_ url: URL, in state: GUIState? = nil) {
+        guard !closed, let source = TorrentDropModifier.source(url), !urls.contains(url) else { return }
+        // Finder can send both a URL-open event and a Services invocation.
+        // Never replace an active draft or queue a second review of it.
+        if let state, state.showAddTorrent,
+           source == (url.isFileURL ? state.addTorrentPath : state.addMagnetLink) { return }
         urls.append(url)
+    }
+
+    func close() {
+        closed = true
+        urls.removeAll()
     }
 
     func ready(in state: GUIState) -> Bool {
@@ -18,8 +45,13 @@ final class TorrentOpenQueue: ObservableObject {
             !state.showSettings && !state.showRemoveConfirm
     }
 
+    func ready(in store: GUIStore, controls: TorrentLibraryControls, location: TorrentLocationFlow) -> Bool {
+        accepts(store) && ready(in: store.state) &&
+            LibraryCommandContext.canPresent(store, controls, location)
+    }
+
     func presentNext(in store: GUIStore) {
-        guard ready(in: store.state) else { return }
+        guard accepts(store), ready(in: store.state) else { return }
         let url = urls.removeFirst()
         store.send(.showAddTorrent)
         if url.isFileURL {
@@ -71,11 +103,12 @@ final class TorrentDropBatch {
 struct TorrentDropModifier: ViewModifier {
     let store: GUIStore
     let ready: Bool
+    @EnvironmentObject private var controls: TorrentLibraryControls
     @StateObject private var opens = TorrentOpenQueue()
     @StateObject private var location = TorrentLocationFlow()
 
     nonisolated static func source(_ url: URL) -> String? {
-        if url.isFileURL, url.pathExtension.lowercased() == "torrent" { return url.path }
+        if SwellFinder.local(url), url.pathExtension.lowercased() == "torrent" { return url.path }
         if url.scheme?.lowercased() == "magnet" { return url.absoluteString }
         return nil
     }
@@ -97,10 +130,14 @@ struct TorrentDropModifier: ViewModifier {
         return .dropTorrents(sources: String(decoding: data, as: UTF8.self))
     }
 
+    private var canOpen: Bool {
+        ready && opens.ready(in: store, controls: controls, location: location)
+    }
+
     private func presentPendingOpen() {
         // SwiftUI can clear the presentation binding before AppKit detaches
         // the sheet. Retry on didEndSheet instead of racing that dismissal.
-        guard !location.busy, opens.ready(in: store.state),
+        guard canOpen,
               !NSApplication.shared.windows.contains(where: { $0.attachedSheet != nil }) else { return }
         opens.presentNext(in: store)
     }
@@ -113,7 +150,7 @@ struct TorrentDropModifier: ViewModifier {
                     .map { (provider, $0) }
             }
             let batch = TorrentDropBatch(count: items.count) { [weak store] sources in
-                guard let store, let action = Self.dropAction(sources) else { return }
+                guard let store, SwellStoreLifetime.active(store), let action = Self.dropAction(sources) else { return }
                 store.send(action)
                 store.state.importSources = ""
             }
@@ -130,12 +167,13 @@ struct TorrentDropModifier: ViewModifier {
         }
         .background(TorrentLocationAnchor(location: location).frame(width: 0, height: 0))
         .environmentObject(location)
+        .environmentObject(opens)
         .sheet(item: $location.choice, onDismiss: location.didDismiss) { choice in
             TorrentLocationSheet(store: store, location: location, choice: choice)
         }
         .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-        .onOpenURL { url in opens.enqueue(url) }
-        .onChange(of: ready && !location.busy && opens.ready(in: store.state), initial: true) { _, ready in
+        .onOpenURL { url in opens.enqueue(url, in: store.state) }
+        .onChange(of: canOpen, initial: true) { _, ready in
             if ready { presentPendingOpen() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in

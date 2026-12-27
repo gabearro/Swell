@@ -46,11 +46,11 @@ component DetailOverview(isDark: Bool) {
   let selectedID = selectedTorrentId
   let torrent = torrents.first(where: { $0.id == selectedID })
 
-  SelectedOverview(isDark: isDark, selected: torrent, history: transferActivity)
+  SelectedOverview(isDark: isDark, selected: torrent, history: transferActivity, report: seedingReport)
     .equatable()
 }
 
-component SelectedOverview(isDark: Bool, selected: Torrent?, history: String) {
+component SelectedOverview(isDark: Bool, selected: Torrent?, history: String, report: String) {
   let cardBg = isDark ? Color.white.opacity(0.04) : Color.black.opacity(0.03)
 
   if let torrent = selected {
@@ -165,10 +165,10 @@ component SelectedOverview(isDark: Bool, selected: Torrent?, history: String) {
           SelectionProgress(torrent: torrent, isDark: isDark)
         }
 
-        TransferActivity(torrent: torrent, encoded: history, isDark: isDark)
+        TransferActivity(torrent: torrent, encoded: history, isDark: isDark, store: store)
           .equatable()
 
-        TransferInformation(store: store, torrent: torrent)
+        TransferInformation(store: store, torrent: torrent, report: report)
       }
       .padding(20)
     }

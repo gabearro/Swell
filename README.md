@@ -101,19 +101,25 @@ for moving data and locating an existing copy.
 The **Swarm** estimate can change as replies arrive. You can choose files
 and add the transfer while Swell checks the swarm.
 
+If you add a single torrent that already exists, choose **Show Existing**
+or **Resume**. Once Swell verifies the metadata, you can also choose
+**Use Existing Files…**. For a public torrent, review any new tracker
+hosts before merging them. Announcing shares your IP address and the
+torrent's info hash with those hosts. Private torrents keep their trackers.
+
 A new library uses these defaults. Existing libraries keep their settings.
 
 | Setting | Initial value |
 | --- | --- |
 | Download folder | `~/Downloads` |
-| Active downloads | Unlimited, subject to resource limits |
-| Peer limit | 50 per transfer, subject to the shared connection budget |
-| Transfer limits | No speed caps. The default percentage for a configured bandwidth is 80% |
+| Active downloads | Four at once. Seeding and completed selections do not take download slots. |
+| Peer limit | Up to 100 per transfer, subject to the shared connection budget |
+| Transfer limits | No speed caps. A configured limit initially uses 100% of the value you enter. |
 | Peer traffic | TCP and uTP on port 6881, incoming connections and automatic port mapping enabled |
 | Discovery | DHT, peer exchange, local discovery and hole punching enabled for eligible public transfers |
 | Security | Prefer encrypted peer connections, allow plaintext fallback |
-| Scheduling | Automatic upload slots, optimistic verification and block racing enabled |
-| Optional services | DHT indexing, tracker exchange, share mode, super seeding and remote control off |
+| Scheduling | Automatic upload slots, optimistic verification, block racing, stalled download yielding and last-seed protection enabled |
+| Optional services | Activity recording, DHT indexing, background swarm checks, tracker exchange, share mode, super seeding and remote control off |
 
 The app can create, inspect and transfer v1, v2 and hybrid torrents. It
 also supports watched folders, HTTPS feeds, bandwidth schedules, tags,
@@ -154,6 +160,10 @@ For joint development, [config.nims](config.nims) prefers any source
 trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent`
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
+
+Swell 1.2.0 pins CPS BitTorrent 1.2.0. This engine keeps peer discovery
+open for stalled downloads in standby and supplies the live seeding
+measurements in Overview.
 
 ## Build and run
 
@@ -256,6 +266,9 @@ Sorting and live speed changes don't add stops.
 | --- | --- |
 | Add a torrent or magnet | ⌘N |
 | Filter the local transfer list | ⌘F |
+| Open the command palette | ⌘K |
+| Preview the selected file in Files | Space |
+| Undo a reversible edit in the library | ⌘Z |
 | Search for torrents | ⇧⌘F |
 | Open Overview, Files, Peers, Trackers or Pieces | ⌘1 through ⌘5 |
 | Go Back or Forward | ⌘[ or ⌘] |
@@ -271,6 +284,24 @@ In a small window, hide the sidebar to inspect a large file list or piece map.
 Use the chart button in a short Pieces pane to see the counts and color key.
 The status bar opens drive and network summaries.
 
+Press **⌘K** to find a transfer, tab or action by name. To save a filter,
+choose **View → Filter and Sort → Smart Collections → New Smart Collection…**.
+Match any or all rules for status, traffic, observed copies, folder, ratio
+and time since the last data transfer. Unknown observations have their own
+filters. Editing a collection leaves the transfers in place.
+
+If you haven't saved collections yet, **Transferring**, **Quiet Downloads**
+and **No Other Seeds Seen** are ready to use. Quiet downloads have no
+current traffic in either direction. The last collection shows seeding
+transfers where peers have reported availability but no other complete copy
+is visible. You can rename, edit or delete all three. Deleting the last
+collection leaves the list empty.
+
+**Undo** can restore a removed library entry, a change to file or transfer
+priorities, or a queue move. The **Transfer** menu names the next edit you
+can undo. History lasts for this session and holds up to 32 edits within
+16 MiB. Removing a transfer keeps its downloaded files.
+
 ## Manage transfers
 
 The standalone macOS build supports Finder's **Open With** for `.torrent`
@@ -280,13 +311,22 @@ close. Dropping onto the library uses the default destination. Multiple
 files dropped together are saved in batches of up to 128. A slow Finder
 item can arrive later without delaying other transfers.
 
+In Finder's **Services** menu, use **Add Torrents to Swell…** for torrent
+files, **Locate Existing Files in Swell…** for data on disk, or **Show
+Transfer Status in Swell**. The app also provides five Shortcuts actions
+for pausing or resuming all transfers, changing the bandwidth profile,
+getting transfer status and reviewing a magnet. Review opens the Add sheet
+so you can confirm the destination.
+
 Choose a default folder for new transfers in **Settings → Downloads**. Use **Add Torrent**
 to override it for one transfer. Each library entry keeps its
 original folder. The app checks removable drives in the background and records
 the volume UUID when the filesystem provides one, including for paused and
-queued additions. If a drive disappears, reconnect the original at the same
-mount point. Transfers waiting for that drive return to the queue after
-the identity check. Manually paused rows stay paused. When no UUID is available
+queued additions. If a drive disappears, reconnect the original. If macOS
+mounts it under a new name, open the drive summary in the status bar and
+choose **Reconnect Drive…** to review the matching volume. Swell checks
+the files before changing the folders. Transfers waiting for that drive
+can return to the queue. Manually paused rows stay paused. When no UUID is available
 from the original drive, the client can only check the mount and path.
 **Different drive** means another volume has the same name. **Check drive**
 means macOS could not confirm a previously recorded identity. In either
@@ -295,7 +335,38 @@ If the initial drive check is interrupted, the transfer stays paused for
 review on restart. The client blocks overlapping active download folders
 within this app session. A single-file download is stored at
 `<folder>/<name>/<name>`.
-**Show in Finder** reveals the payload. Removing a transfer keeps its files.
+**Show in Finder** reveals the payload.
+
+### Prepare a drive or check the library
+
+Open the drive summary and choose **Prepare Drive for Ejection…** before
+unplugging a drive. Swell pauses transfers on that drive, drains pending
+work and saves the library. Wait for confirmation, then eject in Finder.
+Those transfers stay paused when the drive returns.
+
+Use **Check Inactive Transfers** to inspect files without interrupting
+active transfers. **Pause and Check All…** leaves the checked transfers
+paused for review. The report distinguishes missing and changed data and
+checks known download folders for moved files. Select matching transfers
+and use **Relink Selected…** to confirm where their files are now.
+
+### Back up or restore the library
+
+**File → Back Up Library…** creates an encrypted `.swellbackup` file.
+Choose a passphrase of at least 12 characters and keep it somewhere safe.
+Reconnect drives holding the original torrent files before starting.
+The archive includes torrent metadata, magnets, file priorities, resume
+data, settings, smart collections and groups. Copy the downloaded files
+separately. Automatic import sources, proxy passwords, remote access keys
+and local activity history stay on this Mac.
+
+**File → Restore Library…** opens a review before replacing the library.
+By default Swell keeps this Mac's networking and discovery preferences.
+Choose **Quit and Restore** to finish saving the current session. On the
+next launch Swell keeps a recovery copy and opens the restored transfers
+paused. Check their locations and reconnect any drives before resuming.
+
+### Change download folders
 
 To change an existing transfer, right-click its row in either layout or open
 **Overview → Change Download Folder…**. Select the **parent** folder and
@@ -329,6 +400,8 @@ When all selected files verify, the client checks the destination drive,
 moves the selection and updates the saved location before removing originals.
 A failed move leaves a recovery message in Overview. Use **Change Download
 Folder** to retry after fixing the destination.
+
+### Open and verify a transfer
 
 While **Opening torrent** appears, the app is reading local information.
 Two sources can open concurrently. You can pause a pending start or
@@ -460,6 +533,15 @@ queued, then useful replies earn the next group.
   redraw preserves the readings collected in between. More than 2.5 seconds
   between samples leaves a gap. Choose **Sampling** in the event list to
   check for late network timers, missing samples or delayed updates.
+  When Swell can identify a useful next step, the diagnosis offers an
+  action such as changing the queue priority or checking the destination.
+- The seeding details in **Overview** show upload demand, current grants,
+  active and waiting receivers, and possible disk, network or rate limits.
+  The contribution estimate awards up to 60 points for serving demand and
+  40 for sending scarce pieces over the past ten seconds. It uses reports
+  from connected peers. **Today**, **This week** (from Monday) and lifetime
+  uploads are per transfer. The daily and weekly counters start collecting
+  when you upgrade.
 - **Pieces** switches between state, availability and outstanding requests.
   **Availability** counts copies reported by currently connected peers.
   Gray means no peer reports a copy, including when you have the piece
@@ -471,6 +553,10 @@ queued, then useful replies earn the next group.
   Auto zoom enlarges small grids. Use **Next active**, jump to a one-based
   piece number or select a tile and press the arrow keys to inspect its files,
   contributors and recent verification time when available.
+- **Files** lets you filter by path. Select a file and press **Space** for
+  Quick Look. Complete files open directly. For supported text and media
+  still downloading, Swell can preview a temporary excerpt from the
+  verified beginning. Some formats need the whole file.
 - **Files** offers playback for supported media on active transfers. The native
   player requests verified ranges of up to 64 KiB. For partial files, the
   client first fetches the header and tail that macOS uses to identify the
@@ -493,12 +579,31 @@ queued, then useful replies earn the next group.
   has no file list or selection size yet, the estimate identifies how
   many sizes are missing and shows an upper bound on the free space.
 
+For a longer view, open **View → Activity…** and enable **Record on this
+Mac**. Swell samples every ten seconds and keeps up to 24 hours of local
+history, capped at 8,640 samples and 262,144 active transfer observations.
+Review rates and ratios, discovery by source, transport performance,
+hole punches, disk activity, cache use, CPU, memory, reactor latency and
+utilization against configured speed limits. Recording is off by default.
+You can stop it or clear the saved history from the same window.
+
 ## Limits, sources and background operation
 
-Set simultaneous downloads in **Settings → Bandwidth**. Zero allows all downloads.
+Set simultaneous downloads in **Settings → Bandwidth**. New libraries
+start with four slots. Zero allows all downloads. Existing libraries keep
+their saved values, including unlimited queues and the previous 80% setting.
 Checking incomplete transfers uses a slot. Seeds and completed selections
 can share while other downloads run. Raising a transfer above the slot
 cutoff lets an active lower row finish stopping before the new one starts.
+
+**Let stalled downloads yield their slots** is on by default. It takes
+effect when the queue has a limit and another download is waiting. After
+90 seconds without progress or a ready source, a download can yield its
+slot. Repeatedly silent peers get at least three minutes and a chance to
+finish requests already in flight. Swell keeps up to two waiting downloads
+connected for discovery and rotates them as needed. Sustained evidence of
+a useful peer makes a waiting transfer eligible for the next slot.
+
 The speed percentage scales both limits across the whole app. For example,
 30 MiB/s at 80% allows 24 MiB/s across all downloads. Peer messages use
 part of that allowance, so verified file data can arrive slightly more
@@ -507,17 +612,33 @@ Bandwidth schedules use local time. The first matching rule replaces both
 global speeds and the percentage preset. Overnight rules continue into the
 following day. Equal start and end times cover 24 hours.
 
+**Transfer → Bandwidth** offers **Unlimited**, **Balanced** (8 MiB/s down,
+1 MiB/s up), **Background** (1 MiB/s down, 128 KiB/s up) and a **Custom**
+profile. **Use Settings and Schedule** restores your usual limits. You can
+also pause or limit transfers for 15 minutes, an hour or until local
+midnight. Use **Actions → Temporary Controls** for only the selected rows.
+
 Choose **Transfer → Transfer Limits** or right-click one or more torrents
 to set upload and download caps in KiB/s, a share ratio or a target number
 of active seeding minutes. The panel stays on the original transfers while
 you browse the library. **Apply** saves only the fields you edited.
 **Cancel** discards your changes. Zero disables a field. Blank fields leave
 individual values unchanged in a batch edit.
-The first goal reached pauses sharing. Resume explicitly to keep sharing.
+The first ratio or time goal reached allows automatic pausing, subject to
+the copy safeguards below. Resume explicitly to keep sharing.
 Changing a goal rearms the stop. With no downloaded bytes, an existing
 seed uses the verified payload size as the ratio denominator. A completed
 selection uses its selected size. Active minutes exclude pauses and long
 sleep gaps.
+
+**Protect the last seed** is on by default. If you have the full torrent,
+Swell defers an automatic goal pause until it sees another complete copy.
+**Seed until healthy** optionally requires 1–16 other complete copies for
+30 seconds. Set it alone or together with the ratio and time goals. Swell
+counts distinct connected peer IDs reporting every piece and checks again
+before pausing. Reports cannot establish physical independence. Tracker
+and DHT estimates never satisfy the goal. You can still pause or remove a
+transfer yourself.
 
 In **Settings → Downloads**, turn on **Pause after downloading the selected
 files** to stop sharing when the last required piece arrives. The transfer
@@ -563,10 +684,11 @@ to the Trash after verifying their contents. It skips this cleanup when
 library recovery copies are present.
 
 **Background and notifications** preferences take effect immediately. With the menu
-bar option on, closing the window leaves the client running. Reopen it,
-pause or resume all, or quit from the menu bar. Notifications are opt-in
-and require macOS permission. They cover completion, transfer errors,
-unavailable drives and low free space.
+bar option on, closing the window leaves the client running. The menu bar
+shows live rates and active transfers. You can change limits, control an
+individual transfer, pause or resume all, reopen the window or quit.
+Notifications are opt-in and require macOS permission. They cover
+completion, transfer errors, unavailable drives and low free space.
 
 When downloading, checking or moving files, or serving connected peers,
 Swell uses a macOS process activity to keep the network and disk
@@ -634,10 +756,26 @@ populate. The client checks the metadata against the requested hash,
 skips private torrents and stores up to 50,000 records. A verified hash
 identifies the metadata. It says nothing about the publisher or the
 contents of the download. Indexing requests no file payload and does
-not announce this client as a downloader. Search by name or hash for
-up to 100 matches. Choose **Review & Add…** to open the magnet, inspect files and choose a
+not announce this client as a downloader. Search by name, hash or indexed
+file path and browse up to 100 matches per page. Newly verified records
+include up to 4 KiB of searchable paths. Choose **Review & Add…** to open
+the magnet, inspect files and choose a
 destination. **Pause** keeps results searchable. **Clear Index** stops
 collection and clears the local catalog without changing the library.
+
+Search can group related results and duplicates. Sort the index by size,
+freshness, seed estimate or **Downloadability**, which favors recent
+reports with more seeds relative to demand. Estimates older than an hour
+drop out of availability ranking. **Check Availability** queries the DHT
+for one public result. Index statistics show catalog growth, metadata
+success and how often checks return a seed estimate.
+
+**Background checks** start off. With indexing and DHT scrapes enabled,
+choose 1, 4 or 12 checks per minute to refresh missing or stale estimates.
+Checks pause during downloads and exclude known private torrents. DHT
+nodes see your address and the requested hashes. Save up to 24 searches.
+Optional notifications watch new local library and index matches. Run
+saved provider, feed and folder searches manually.
 
 To measure indexing locally, run
 `nim c -r -d:release --threads:on --mm:atomicArc benchmarks/dht_index_throughput.nim`.
@@ -687,7 +825,7 @@ starts. Correct the profile here to resume them.
 | --- | --- |
 | **Route** | Bind BitTorrent to a local interface and address or use HTTP CONNECT or SOCKS5. Binding disables local discovery and port mapping. A proxy allows outbound TCP only and disables listeners, uTP, hole punching, UDP trackers, DHT and the persistent peer cache. RSS and HTTPS search use the Mac's system route. |
 | **Peers** | Choose the upload policy and automatic or fixed slots per torrent. Optionally use DHT for lookups only, remember useful peers of public torrents and load local IP files. |
-| **Disk** | Set the shared read cache (0–512 MiB), pending piece budget (1–1,024 MiB), verification workers (1–8) and write workers (1–4). Defaults are 32 MiB, 64 MiB, 2 and 1. |
+| **Disk** | Set the shared read cache (0–512 MiB), pending piece budget (1–1,024 MiB), verification workers (1–8) and write workers (1–4). New libraries use 32 MiB, 64 MiB, two verifiers and two writers. Separate transfers can write concurrently while each transfer keeps its writes in order. |
 | **Status** | Refresh the current interfaces, list counts, DHT routing and disk cache activity. |
 
 **Automatic** starts with up to four recipients and adjusts the count as
@@ -922,7 +1060,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.5`) in the
+Swell sends its name and app version (for example, `Swell/1.2.0`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.
@@ -1024,8 +1162,10 @@ debug messages can still identify a torrent or a connection.
 examples/gui/torrent/
   app.gui                 UI models, state, actions, reducers
   assets/                 icon master, compiled AppIcon.icns and file and URL handlers
+  activity_archive.nim    opt-in local sampling and history retention
   activity_bridge.nim     bounded graph history, tracker and peer diagnostics
   atomic_save.nim         checked temporary writes and atomic replacement
+  backup_bridge.nim       library export and staged restore
   bridge.nim              torrent runtime and state synchronization
   cli_debug.nim           UI-free runtime harness
   completion_folders.nim  destinations for incomplete and completed transfers
@@ -1039,11 +1179,14 @@ examples/gui/torrent/
   dht_index.nim           DHT sample queue and lookup workers
   dht_resolver.nim        timed public metadata lookups
   download_policy.nim     completion rules shared by the GUI and CLI
+  drive_management.nim    ejection, drive identity and library checks
+  duplicate_bridge.nim    review and merge an existing transfer
   file_progress.nim       verified bytes per file, including shared pieces
   incoming_peers.nim      shared TCP and uTP routing with a handshake deadline
   index_worker.nim        index lifecycle and search requests
   json_writer.nim         streaming JSON output for the library and session
   library_bridge.nim      batch actions, import receipts and drive changes
+  library_undo.nim        apply and reverse edits by transfer identity
   location_bridge.nim     per-transfer stop, relocation, save and resume
   magnet_cache.nim        verified, local info dictionaries for magnets
   peer_diagnostics.nim    peer capabilities and connection history
@@ -1054,8 +1197,13 @@ examples/gui/torrent/
   protocol_settings.nim   protocol preferences and transfer overrides
   queue_bridge.nim        slot assignment, preemption and seed targets
   relocation.nim          checked payload copies and cleanup across volumes
+  row_schema.nim          shared wire layout for the Nim and Swift generators
+  row_writer.nim          compact full and incremental row encoding
+  seed_insights.nim       observed copies, demand and contribution
   source_bridge.nim       background validation of automatic imports
+  temporary_profiles.nim  restore pauses and rate limits at their deadlines
   tracker_display.nim     tracker address formatting and redaction
+  transfer_lifecycle.nim  queue observations and per-transfer upload history
   tracker_exchange_bridge.nim  tracker exchange diagnostics and sources
   transfer_policy.nim     queue weights, limits, tags and seeding settings
   components/             sidebar, details, files, peers, trackers, settings
@@ -1156,13 +1304,20 @@ The shutdown benchmark times
 the bridge separately, including a loopback tracker that ignores stopped
 announces in `silent` mode.
 
-The Nim benchmark times serialization of 20 torrents with 250,000 cached
-piece states each. It also measures idle and single-uploader updates for
-500 seeds. The Swift benchmark measures applying a full library and a single
-row to the generated state. It also measures sorting 1,000 matches in a
-10,000-transfer library after the speed of one result changes. Both benchmarks
-compare appending eight rows to a 10,000-transfer library with a full refresh.
-They exclude SwiftUI rendering and I/O.
+The native client negotiates compact transfer, file and peer rows with
+the bridge. It can replace just the changed rows. Overview also acknowledges
+its last chart update so the bridge can send new samples only. On a missed
+update, changed selection or expired history, the bridge sends a fresh
+snapshot. The CLI and older clients can keep using JSON.
+
+The Nim benchmark compares JSON and compact encoding, including idle ticks
+for 500 seeds and cached maps with 250,000 pieces. The Swift benchmark uses
+frames written by Nim and times applying full and incremental updates,
+including large file lists and a 10,000-transfer library. It also measures
+the cost of reordering filtered results when a speed changes. These timings
+exclude SwiftUI rendering and disk I/O. Run
+`tests/gui/run_swift_tests.sh --render` to measure native sidebar layout
+separately.
 
 For an optional live scheduler check, run the following from the app root.
 The test creates three private loopback transfers in a temporary home and
@@ -1183,7 +1338,15 @@ and checks each reported piece on disk. The timings cover action dispatch
 and exclude rendering. Allow about 2 GiB of temporary space. The fixture
 uses a disposable home and binds to loopback.
 
-To check the rate chart under load, run the same command with
+To test automatic queueing, build Swell with the locked dependencies
+and run `bash tests/gui/run_swift_tests.sh --queue-store "$PWD/out/Swell.app"`.
+This test runs the real 90-second stall timer with four download slots,
+five private downloads and one read-only seed on loopback. It checks that
+the replacement makes progress, a new peer wakes the original download,
+and the fifth row restarts after the first finishes. It verifies both the
+downloaded file and the read-only original and checks the saved queue.
+
+To check the rate chart under load, run the `--download-store` command with
 `CPS_TEST_DELAY_DISPLAY=1` before it. This pauses the test window’s
 main thread for 6.5 seconds, then checks that the chart kept the transfer
 readings and reported the display delay. The running app is unaffected.

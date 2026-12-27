@@ -45,7 +45,7 @@ enum SettingsPane: Int, CaseIterable {
         switch self {
         case .general: 574
         case .downloads: 410
-        case .bandwidth: 424
+        case .bandwidth: 452
         case .network: 530
         case .nat: 632
         case .bitTorrent: 574
@@ -337,7 +337,7 @@ struct TorrentSettings: View {
                         Button("50%") { store.send(.setBandwidth50) }
                         Button("80%") { store.send(.setBandwidth80) }
                         Button("100%") { store.send(.setBandwidth100) }
-                        number("Speed limit percentage", value: $store.state.bandwidthPercent, prompt: "80")
+                        number("Speed limit percentage", value: $store.state.bandwidthPercent, prompt: "100")
                         Text("%").foregroundStyle(.secondary)
                     }
                 }
@@ -379,7 +379,7 @@ struct TorrentSettings: View {
                     number("Listen port", value: $store.state.listenPort, prompt: "6881")
                 }
                 LabeledContent("Maximum peers per torrent") {
-                    number("Maximum peers per torrent", value: $store.state.maxPeers, prompt: "50")
+                    number("Maximum peers per torrent", value: $store.state.maxPeers, prompt: "100")
                 }
                 Picker("Peer encryption (MSE)", selection: $store.state.encryptionChoice) {
                     ForEach(TorrentPeerEncryption.allCases, id: \.self) { mode in

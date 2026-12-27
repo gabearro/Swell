@@ -2,6 +2,7 @@
 ## No polling, filesystem probes or allocation per idle transfer.
 proc requestLocationChange(id: int, request: LocationRequest)
 proc ensureEventLoop()
+proc cancelSeedCheck(ts: var TorrentState): bool
 
 proc sameParent(a, b: string): bool =
   a.len > 0 and b.len > 0 and a.expandTilde.normalizedPath == b.expandTilde.normalizedPath
@@ -38,6 +39,9 @@ proc downloadRoute(folder, seedSource: string): tuple[working, workingVolume, is
     return
   result.working = route.working
   result.workingVolume = route.workingVolume
+  if driveBlocked(route.completed, route.completedVolume):
+    result.issue = "The completed download drive is being prepared for ejection."
+    return
   result.completion = CompletionMove(target: route.completed.expandTilde.normalizedPath,
                                      volumeId: route.completedVolume)
 
@@ -58,7 +62,7 @@ proc checkCompletionFolders(draft: FolderCheck): FolderCheck {.gcsafe.} =
   result = FolderCheck(working: source.parent, completed: target.parent,
     workingVolume: source.volumeId, completedVolume: target.volumeId)
 
-proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil) =
+proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil, keepProfile = false) =
   # An admission can pin the default while a settings check is outstanding.
   gRuntime.defaultVolumeId = if sameParent(gDownloadDir, committed["downloadDir"].getStr):
                                jStr(committed, "volumeId", "")
@@ -81,6 +85,23 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil) =
   if gRuntime.incompleteDir.len == 0: gRuntime.incompleteVolumeId = ""
   if gRuntime.completedDir.len == 0: gRuntime.completedVolumeId = ""
   ensureEventLoop()
+  # Saving new base limits or a schedule deliberately returns to them.
+  # An unrelated preference change leaves a live profile alone.
+  let previousChoices = gRuntime.bandwidthChoices
+  let previousSchedule = gRuntime.activeProfile
+  gRuntime.activeProfile = currentProfile(gRuntime.schedules, now())
+  if not keepProfile:
+    let draft = settingsJson()
+    for key in ["downloadBandwidth", "uploadBandwidth", "downloadBandwidthUnit",
+                "uploadBandwidthUnit", "bandwidthPercent", "scheduleRules"]:
+      if committed{key} != draft{key}:
+        if key == "scheduleRules":
+          # Round-tripping an unchanged Swift draft can reorder JSON keys.
+          try:
+            if parseSchedules(committed{key}.getStr) == gRuntime.schedules: continue
+          except CatchableError: discard
+        gRuntime.bandwidthChoices.automaticRates()
+        break
   # Commit one command for the entire draft, including limits and NAT.
   # A failed validation or a full mailbox must leave running clients alone.
   let accepted = if protocolChanges(committed, settingsJson()):
@@ -90,7 +111,9 @@ proc applyDownloadSettings(committed: JsonNode, checked: FolderCheck = nil) =
       incomingPeersEnabled: gRuntime.incomingPeersEnabled,
       portMappingEnabled: gRuntime.portMappingEnabled, pauseAfterDownload: gRuntime.pauseAfterDownload))
   if not accepted:
-    restoreSettings(committed)
+    gRuntime.bandwidthChoices = previousChoices
+    gRuntime.activeProfile = previousSchedule
+    restoreSettings(committed, fromDraft = true)
     gRuntime.settingsError = gStatusText
     gShowSettings = true
     return
@@ -109,7 +132,7 @@ proc saveFolderSettings(committed: JsonNode) =
   let previous = committed["downloadDir"].getStr
   gRuntime.settingsError = validateSettings(previous)
   if gRuntime.settingsError.len > 0:
-    restoreSettings(committed)
+    restoreSettings(committed, fromDraft = true)
     gShowSettings = true
     return
   let oldWorking = jStr(committed, "incompleteDir", "")
@@ -129,7 +152,7 @@ proc saveFolderSettings(committed: JsonNode) =
   route.workingVolume = previousVolume(route.working)
   route.completedVolume = previousVolume(route.completed)
   let draft = settingsJson()
-  restoreSettings(committed)
+  restoreSettings(committed, fromDraft = true)
   gShowSettings = true
   if sameParent(route.working, route.completed):
     gRuntime.settingsError = "Choose different folders for incomplete and completed downloads."
@@ -151,10 +174,8 @@ proc finishFolderSettings(evt: UiEvent) =
     gRuntime.settingsError = if evt.text.len > 0: evt.text else: "Could not check the download folders."
     return
   let committed = settingsJson()
-  # The independent index control may have changed during the folder check.
-  draft["dhtIndexEnabled"] = committed["dhtIndexEnabled"]
-  restoreSettings(draft)
-  applyDownloadSettings(committed, evt.folders)
+  restoreSettings(draft, fromDraft = true)
+  applyDownloadSettings(committed, evt.folders, keepProfile = draft{"profileEdited"}.getBool)
 
 proc selectionFinished(ts: TorrentState): bool =
   ts.pieceCount > 0 and ts.verifiedPieces > 0 and
@@ -165,15 +186,19 @@ proc selectionFinished(ts: TorrentState): bool =
 proc editingSelection(ts: var TorrentState) =
   let plan = ts.completion
   plan.due = false
-  if ts.clientActive: inc plan.pendingSelections
   if plan.skippedOnDisk.len == 0:
-    plan.skippedOnDisk = newSeq[bool](ts.fileInfo.len)
+    plan.skippedOnDisk = newSeq[bool](max(ts.fileInfo.len, ts.filePriorities.len))
     for i, priority in ts.filePriorities:
       if i < plan.skippedOnDisk.len: plan.skippedOnDisk[i] = priority == "skip"
 
 proc noteCompletion(ts: var TorrentState) =
+  if ts.completion != nil and driveBlocked(ts):
+    # Keep an explicit ejection pause durable through shutdown. A later
+    # Resume re-evaluates the verified selection on its original route.
+    ts.completion.due = false
+    return
   if ts.completion == nil or ts.location != nil or ts.removalPending or
-      ts.completion.issue.len > 0 or ts.completion.pendingSelections > 0 or
+      ts.completion.issue.len > 0 or ts.selectionTicket != 0 or
       ts.metadataPending or ts.recheckPending: return
   # A verified shared piece can still store skipped bytes as .part files.
   # Only the active worker promotes them into newly selected files.
@@ -188,15 +213,20 @@ proc noteCompletion(ts: var TorrentState) =
   if ts.completion.due and not gRuntime.shuttingDown:
     gRuntime.completionQueue.add(ts.id)
 
-proc selectionApplied(ts: var TorrentState) =
-  if ts.completion != nil and ts.completion.pendingSelections > 0:
-    dec ts.completion.pendingSelections
-    if ts.completion.pendingSelections == 0: ts.completion.skippedOnDisk = @[]
+proc clearSelectionTicket(ts: var TorrentState) =
+  ts.selectionTicket = 0
+  ts.selectionConfirmed = false
+  ts.selectionClaimsSlot = false
+
+proc selectionApplied(ts: var TorrentState, ticket: int) =
+  if ticket <= 0 or ts.selectionTicket != ticket: return
+  ts.selectionConfirmed = true
+  if ts.completion != nil: ts.completion.skippedOnDisk = @[]
 
 proc beginAutoPause(ts: var TorrentState) =
   # A completion for an earlier selection can be queued before the user
   # chooses more files. Reopen with the new selection unless manually paused.
-  let stale = ts.completion != nil and ts.completion.pendingSelections > 0
+  let stale = ts.selectionTicket != 0 and not ts.selectionConfirmed
   if ts.completion != nil: ts.completion.due = not stale
   if ts.location != nil: ts.location.resume = false
   ts.queueAfterPause = stale and (not ts.pausePending or ts.queueAfterPause)
@@ -220,9 +250,15 @@ proc scheduleCompletedMoves(): bool =
     if ts == nil or ts.completion == nil or not ts.completion.due or
         ts.completion.issue.len > 0 or ts.location != nil or ts.seedSource.len > 0 or
         ts.pausePending or ts.removalPending or ts.volumePending or ts.recheckPending or
-        ts.completion.pendingSelections > 0 or ts.openingSource or ts.waitForVolume or
+        ts.selectionTicket != 0 or ts.openingSource or ts.waitForVolume or
         ts.status notin {tsSeeding, tsSelected, tsPaused, tsQueued} or
         (not ts.paused and not ts[].selectionFinished): continue
+    if driveBlocked(ts.downloadDir, ts.volumeId) or
+        driveBlocked(ts.completion.target, ts.completion.volumeId): continue
+    # A worker-approved seeding goal already owns the stop. Its final
+    # snapshot calls noteCompletion again. An unclaimed check can yield
+    # to the move before requestLocationChange validates the destination.
+    if not ts[].cancelSeedCheck(): continue
     # A persisted auto-pause may precede the terminal progress event. The
     # worker rechecks every selected piece in staging before publication.
     requestLocationChange(id, LocationRequest(target: ts.completion.target, automatic: true,

@@ -34,7 +34,7 @@ struct ScheduleDraft: Identifiable {
 
     var cleanName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private func rate(_ text: String) -> Int? {
+    static func rate(_ text: String) -> Int? {
         guard let value = Int(text.trimmingCharacters(in: .whitespaces)),
               (0...Self.maxRate).contains(value) else { return nil }
         return value
@@ -44,14 +44,14 @@ struct ScheduleDraft: Identifiable {
         if cleanName.isEmpty || cleanName.unicodeScalars.count > 128 { return "Use a name with 1 to 128 characters." }
         if !(1...127).contains(days) { return "Select at least one starting day." }
         if !(0..<1440).contains(start) || !(0..<1440).contains(end) { return "Choose valid times." }
-        if rate(download) == nil || rate(upload) == nil {
+        if Self.rate(download) == nil || Self.rate(upload) == nil {
             return "Use whole numbers from 0 to \(Self.maxRate.formatted()) KiB/s."
         }
         return nil
     }
 
     var record: TransferScheduleRule? {
-        guard issue == nil, let down = rate(download), let up = rate(upload) else { return nil }
+        guard issue == nil, let down = Self.rate(download), let up = Self.rate(upload) else { return nil }
         return TransferScheduleRule(name: cleanName, days: days, start: start, end: end, download: down, upload: up)
     }
 
@@ -90,32 +90,68 @@ struct ScheduleDraft: Identifiable {
 struct TransferScheduleSettings: View {
     @ObservedObject var store: GUIStore
     @ScheduleState private var editing = false
+    @ScheduleState private var explainingQueue = false
+
+    private var summary: String {
+        let limits = store.state.effectiveBandwidth
+        if limits.limitUntil > 0 { return "\(limits.currentName) until \(SwellProfiles.time(limits.limitUntil))" }
+        if limits.current != "automatic" { return "\(limits.currentName) profile" }
+        return store.state.activeSchedule.isEmpty ? "No schedule active" : "Active schedule · \(store.state.activeSchedule)"
+    }
+
+    private var queueDetails: String {
+        "After 90 seconds without data and with no available source, a download can give up its slot. Up to two stalled downloads keep looking for peers and can return when a source becomes available."
+    }
 
     var body: some View {
         let valid = (0...100_000).contains(Int(store.state.maxConcurrent) ?? -1)
-        VStack(alignment: .leading, spacing: 8) {
+        let active = summary
+        Group {
             HStack(spacing: 8) {
                 Text("Concurrent downloads")
                 Spacer(minLength: 0)
                 Text(valid ? "0 = unlimited" : "Use 0–100,000")
                     .font(.callout).foregroundStyle(valid ? Color.secondary : .red)
-                TextField("Concurrent downloads", text: $store.state.maxConcurrent, prompt: Text("0"))
+                TextField("Concurrent downloads", text: $store.state.maxConcurrent, prompt: Text("4"))
                     .labelsHidden().textFieldStyle(.roundedBorder)
                     .monospacedDigit().multilineTextAlignment(.trailing).frame(width: 84)
                     .help("Use 0 for unlimited downloads or a whole number up to 100,000.")
             }
-            HStack {
-                Text(store.state.activeSchedule.isEmpty ? "No schedule active" : "Active schedule · \(store.state.activeSchedule)")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                let title = "Let stalled downloads yield their slots"
+                Text(title).accessibilityHidden(true)
+                Button { explainingQueue.toggle() } label: { Image(systemName: "info.circle") }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("How automatic queuing works")
+                    .help(queueDetails)
+                    .popover(isPresented: $explainingQueue) {
+                        Text(queueDetails).frame(width: 268, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true).padding(14)
+                    }
+                Spacer(minLength: 0)
+                Toggle(title, isOn: Binding(
+                    get: { store.state.automaticQueue },
+                    set: { enabled in
+                        guard SwellStoreLifetime.active(store) else { return }
+                        store.send(.library([], "automaticQueue", enabled ? "on" : "off"))
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .help(queueDetails)
+            }
+            HStack(spacing: 8) {
+                SwellProfiles.menu(store: store)
+                    .fixedSize().help("Profiles apply now. Saving new speed limits or a schedule returns to those settings.")
+                Text(active).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                    .help(active).accessibilityLabel(active)
+                Spacer(minLength: 0)
                 Button { editing = true } label: {
                     Label("Schedule…", systemImage: "calendar.badge.clock")
                 }
                 .fixedSize().help("Set bandwidth limits by day and time")
+                .sheet(isPresented: $editing) { ScheduleEditor(store: store) }
             }
-        }
-        .sheet(isPresented: $editing) {
-            ScheduleEditor(store: store)
         }
     }
 }

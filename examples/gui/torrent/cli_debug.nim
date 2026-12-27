@@ -247,7 +247,7 @@ when declared(newDownloadDestinations):
 var gDownloadDir = "~/Downloads"
 var gVolumeId = ""
 var gListenPort = "6881"
-var gMaxPeers = "50"
+var gMaxPeers = NewLibraryDefaults.peers
 var gDhtEnabled = true
 var gPeerStats = false
 var gPexEnabled = true
@@ -266,7 +266,8 @@ var gDownloadBandwidth = "0"
 var gUploadBandwidth = "0"
 var gDownloadBandwidthUnit = "MiB"
 var gUploadBandwidthUnit = "MiB"
-var gBandwidthPercent = "80"
+var gBandwidthPercent = NewLibraryDefaults.percent
+var gStartupProfile: BandwidthProfile
 var gNetwork = PreparedNetwork(profile: defaultConnectionProfile())
 when declared(NetworkRoute):
   var gRoute: NetworkRoute
@@ -375,7 +376,8 @@ const
   sessionFile = sessionDir / "session.json"
 
 proc loadSettings(): JsonNode =
-  ## Load settings from the GUI session file.
+  ## The diagnostic runner snapshots settings and schedules at launch.
+  gStartupProfile = BandwidthProfile()
   let path = sessionFile.expandTilde
   if not fileExists(path):
     log "[SESSION] No session file at " & path
@@ -385,6 +387,8 @@ proc loadSettings(): JsonNode =
     let data = parseJson(readFile(path))
     if data.kind != JObject: return
     result = data
+    gMaxPeers = LegacyLibraryDefaults.peers
+    gBandwidthPercent = LegacyLibraryDefaults.percent
     if data.hasKey("settings") and data["settings"].kind == JObject:
       let s = data["settings"]
       gVolumeId = jStr(s, "volumeId", "")
@@ -395,6 +399,11 @@ proc loadSettings(): JsonNode =
       gDownloadBandwidthUnit = jStr(s, "downloadBandwidthUnit", gDownloadBandwidthUnit)
       gUploadBandwidthUnit = jStr(s, "uploadBandwidthUnit", gUploadBandwidthUnit)
       gBandwidthPercent = jStr(s, "bandwidthPercent", gBandwidthPercent)
+      let clock = now()
+      var scheduled: BandwidthProfile
+      try: scheduled = currentProfile(parseSchedules(s{"scheduleRules"}.getStr), clock)
+      except CatchableError: discard
+      gStartupProfile = loadChoices(s{"bandwidthProfiles"}, clock.toTime.toUnix.int).effectiveProfile(scheduled)
       gMaxPeers = jStr(s, "maxPeers", gMaxPeers)
       gDhtEnabled = jBool(s, "dhtEnabled", gDhtEnabled)
       gPexEnabled = jBool(s, "pexEnabled", gPexEnabled)
@@ -430,7 +439,9 @@ proc configureTransport(session: JsonNode, options: seq[string], sessionMode = f
   let saved = if session == nil: nil else: session{"settings", "network"}
   if saved != nil and saved.kind != JObject:
     raise newException(ValueError, "Invalid network settings")
-  let network = if saved == nil: newJObject() else: saved.copy()
+  let network = if session == nil: defaultConnectionProfile().profileJson
+                elif saved == nil: newJObject()
+                else: saved.copy()
   let policy = newJObject()
   let connections = %*{"bans": [], "tiers": []}
   var proxyOptions = false
@@ -578,8 +589,11 @@ proc transferCommand(source: string, overrideDir = ""): BridgeCommand =
 proc sessionTransfers(data: JsonNode): seq[BridgeCommand] =
   if data == nil or data.kind != JObject or not data.hasKey("torrents") or
      data["torrents"].kind != JArray: return
+  let choices = loadChoices(data{"settings", "bandwidthProfiles"}, getTime().toUnix.int)
   for entry in data["torrents"]:
     if entry.kind != JObject or jBool(entry, "paused", false): continue
+    let policy = parsePolicy(entry{"policy"}, result.len)
+    if policy.heldUntil(choices) > 0: continue
     let path = jStr(entry, "path", "")
     let magnet = jStr(entry, "magnetUri", "")
     let savedDir = jStr(entry, "downloadDir", "")
@@ -617,8 +631,7 @@ proc sessionTransfers(data: JsonNode): seq[BridgeCommand] =
           let priority = pr.getStr
           cmd.priorities.add(if priority in ["skip", "high", "sequential", "stream"]: priority else: "normal")
     cmd.expectedHash = expected
-    cmd.policy = parsePolicy(entry{"policy"}, result.len).applyModes(gProtocols,
-      jBool(entry, "private", false))
+    cmd.policy = policy.applyModes(gProtocols, jBool(entry, "private", false))
     cmd.downloaded = entry{"downloaded"}.getFloat
     cmd.uploaded = entry{"uploaded"}.getFloat
     try:
@@ -801,10 +814,10 @@ proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
   result = ClientConfig(
     downloadDir: (if cmd.downloadDir.len > 0: cmd.downloadDir else: gDownloadDir).expandTilde,
     listenPort: (if ports.tcp != 0: ports.tcp else: ports.udp),
-    maxPeers: (try: parseInt(gMaxPeers) except: 50),
+    maxPeers: (try: parseInt(gMaxPeers) except ValueError: parseInt(LegacyLibraryDefaults.peers)),
     downloadBandwidth: parseBandwidth(gDownloadBandwidth, gDownloadBandwidthUnit),
     uploadBandwidth: parseBandwidth(gUploadBandwidth, gUploadBandwidthUnit),
-    bandwidthPercent: (try: parseInt(gBandwidthPercent) except: 80),
+    bandwidthPercent: (try: parseInt(gBandwidthPercent) except ValueError: parseInt(LegacyLibraryDefaults.percent)),
     enableDht: gDhtEnabled and not privateTorrent,
     enablePex: gPexEnabled and not privateTorrent,
     enableLsd: gLsdEnabled and not privateTorrent,
@@ -825,6 +838,10 @@ proc buildConfig(cmd: BridgeCommand, privateTorrent = false): ClientConfig =
   )
   when supportsIncomingControl:
     result.disableIncomingPeers = not gIncomingPeersEnabled
+  if gStartupProfile.name.len > 0:
+    result.downloadBandwidth = gStartupProfile.download * 1024
+    result.uploadBandwidth = gStartupProfile.upload * 1024
+    result.bandwidthPercent = 100
   result.applyProtocols(gProtocols)
   gNetwork.applyNetwork(result, sessionDir.expandTilde)
   when defined(torrentHolepunchFixture) and compiles(result.allowLocalMagnetPeers):
@@ -1229,8 +1246,9 @@ proc activateTransfer(cmd: BridgeCommand, source: PreparedSource) =
   if gSharedBandwidthLimiter == nil:
     gSharedBandwidthLimiter = tc.bandwidthLimiter
   when declared(newTransferLimiter):
+    let rates = cmd.policy.activeRates
     tc.bandwidthLimiter = newTransferLimiter(gSharedBandwidthLimiter,
-      uploadBps = cmd.policy.uploadLimit * 1024, downloadBps = cmd.policy.downloadLimit * 1024,
+      uploadBps = rates.upload * 1024, downloadBps = rates.download * 1024,
       weight = cmd.policy.transferWeight)
   else:
     tc.bandwidthLimiter = gSharedBandwidthLimiter
@@ -1332,6 +1350,7 @@ const usage = """Usage:
   cli_debug SOURCE [--dl DIR]            Start the given file or magnet live
   cli_debug --check-router               Check router discovery without requesting mappings
   cli_debug --session                    Resume active GUI files, magnets and read-only seeds
+                                         Pauses and limits are sampled once at launch.
 
 Options for SOURCE or --session apply only to this run
   --bind-interface NAME   --bind-address IP

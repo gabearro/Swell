@@ -9,8 +9,10 @@ component TorrentApp {
 
   .modifier(TorrentDialogs(store: store, isDark: isDark, adding: showAddTorrent, removing: showRemoveConfirm, removalID: removalTargetId))
   .modifier(TorrentSettingsHosting(store: store))
-  .modifier(TorrentLibraryScope())
-  .modifier(TorrentDropModifier(store: store, ready: pollActive && !showAddTorrent && !showSettings && !showRemoveConfirm))
+  .modifier(TransferUndoHosting(store: store, revision: undoRevision, title: undoTitle))
   .modifier(TorrentDesktopHosting(store: store))
+  .modifier(TorrentDropModifier(store: store, ready: pollActive && !showAddTorrent && !showSettings && !showRemoveConfirm))
+  .modifier(LibraryBackupStatus(ready: pollActive))
+  .modifier(TorrentLibraryScope())
   .onAppear(perform: StartPoll)
 }

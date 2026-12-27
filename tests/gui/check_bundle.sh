@@ -31,6 +31,28 @@ test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLName raw "$contents/Info.p
 test "$(plutil -extract CFBundleURLTypes.0.LSHandlerRank raw "$contents/Info.plist")" = Alternate
 test "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$contents/Info.plist")" = magnet
 test "$(/usr/libexec/PlistBuddy -c 'Print :UTImportedTypeDeclarations:0:UTTypeTagSpecification:public.filename-extension:0' "$contents/Info.plist")" = torrent
+messages=(swellAdd swellLocate swellInspect)
+file_types=(org.bittorrent.torrent public.item public.item)
+for index in 0 1 2; do
+  test "$(plutil -extract "NSServices.$index.NSMessage" raw "$contents/Info.plist")" = "${messages[$index]}"
+  test "$(plutil -extract "NSServices.$index.NSPortName" raw "$contents/Info.plist")" = Swell
+  test "$(plutil -extract "NSServices.$index.NSRequiredContext.NSApplicationIdentifier" raw "$contents/Info.plist")" = com.apple.finder
+  test "$(plutil -extract "NSServices.$index.NSSendFileTypes.0" raw "$contents/Info.plist")" = "${file_types[$index]}"
+done
+metadata="$contents/Resources/Metadata.appintents/extract.actionsdata"
+if [[ -f $metadata ]] || { xcrun --find appintentsmetadataprocessor >/dev/null 2>&1 &&
+                             xcrun xcodebuild -version >/dev/null 2>&1; }; then
+  test -s "$metadata"
+  for intent in SwellPauseIntent SwellResumeIntent SwellStatusIntent SwellProfileIntent SwellMagnetIntent; do
+    test "$(plutil -extract "actions.$intent.identifier" raw "$metadata")" = "$intent"
+  done
+  shortcuts=(SwellStatusIntent SwellPauseIntent SwellResumeIntent)
+  for index in 0 1 2; do
+    test "$(plutil -extract "autoShortcuts.$index.actionIdentifier" raw "$metadata")" = "${shortcuts[$index]}"
+    test -n "$(plutil -extract "autoShortcuts.$index.phraseTemplates.0.key" raw "$metadata")"
+  done
+  echo "PASS: Shortcuts actions and shortcut phrases"
+fi
 icon="$contents/Resources/AppIcon.icns"
 cmp "$icon" examples/gui/torrent/assets/AppIcon.icns
 iconutil --convert iconset -o "$work/check.iconset" "$icon"

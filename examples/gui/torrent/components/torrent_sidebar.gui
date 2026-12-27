@@ -7,7 +7,7 @@ component TorrentBrowser(isDark: Bool) {
 // The outer navigation view can compare just the information it presents.
 // Give the table its own subscription to the current rows and selection.
 component LiveWorkspace(isDark: Bool) {
-  LiveTransferWorkspace(store: store, isDark: isDark, torrents: torrents, selectedID: selectedTorrentId, settingsOpen: showSettings)
+  LiveTransferWorkspace(store: store, isDark: isDark, torrents: torrents, selectedID: selectedTorrentId, settingsOpen: showSettings, bandwidthState: bandwidthState, undoTitle: undoTitle, undoRevision: undoRevision)
 }
 
 component TorrentSidebar(isDark: Bool) {

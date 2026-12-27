@@ -21,7 +21,7 @@ app Swell {
     // and services keep the complete published state.
     scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,SelectedOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
-    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,addSwarmJSON,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,addSwarmJSON,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,trackerExchangeReport,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6,activitySample,driveReport,bandwidthState,automaticQueue,undoTitle,duplicateInfo,undoRevision,seedingReport"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
 
     color.accent = "#0A84FF"
@@ -48,6 +48,34 @@ app Swell {
     spacing.md = 10
     spacing.lg = 16
     spacing.xl = 24
+  }
+
+  model PeerIntroductions: Codable, Equatable {
+    attempts: Int,
+    successes: Int,
+    active: Int,
+    lastError: String,
+    dhtProbes: Int,
+    dhtConnects: Int,
+    dhtDeclines: Int,
+    dhtIntroduced: Int
+  }
+
+  model WebSourceCounters: Codable, Equatable {
+    bytes: Double,
+    failures: Int
+  }
+
+  model TransferDestination: Codable, Equatable {
+    folder: String,
+    driveID: String
+  }
+
+  model TransferTimers: Codable, Equatable {
+    pauseUntil: Int,
+    limitUntil: Int,
+    download: Int,
+    upload: Int
   }
 
   model Torrent: Codable, Equatable {
@@ -95,12 +123,6 @@ app Swell {
     protocolLsdPeers: Int,
     protocolLsdLastError: String,
     protocolLsdRestriction: String,
-    protocolWebSeedBytes: Double,
-    protocolWebSeedFailures: Int,
-    protocolWebSeedActiveUrl: String,
-    protocolHolepunchAttempts: Int,
-    protocolHolepunchSuccesses: Int,
-    protocolHolepunchLastError: String,
     pctVerified: Double,
     pctOptimistic: Double,
     pctPartial: Double,
@@ -131,15 +153,23 @@ app Swell {
     torrentFormat: String,
     seedSource: String,
     spacePending: Bool,
-    protocolHolepunchActive: Int,
-    protocolDhtProbes: Int,
-    protocolDhtConnects: Int,
-    protocolDhtDeclines: Int,
-    protocolDhtIntroduced: Int,
-    pendingAction: String
+    introductionStats: PeerIntroductions?,
+    webSourceStats: WebSourceCounters?,
+    completionDestination: TransferDestination?,
+    pendingAction: String,
+    metainfoPath: String,
+    activeTimers: TransferTimers?,
+    lastActivityAt: Double,
+    observedCopies: Int,
+    uploadedToday: Double,
+    uploadedWeek: Double,
+    seedHealthyCopies: Int,
+    protectLastSeed: Bool,
+    seedProtected: Bool,
+    queueYielded: Bool
   }
 
-  model TorrentFile {
+  model TorrentFile: Codable, Equatable {
     index: Int,
     path: String,
     size: Double,
@@ -148,7 +178,7 @@ app Swell {
     padLength: Double
   }
 
-  model PeerInfo {
+  model PeerInfo: Codable, Equatable {
     address: String,
     client: String,
     downloadRate: Double,
@@ -162,7 +192,7 @@ app Swell {
     inbound: Bool
   }
 
-  model TrackerInfo {
+  model TrackerInfo: Codable, Equatable {
     url: String,
     status: String,
     seeders: Int,
@@ -198,8 +228,8 @@ app Swell {
     maxUploadRate: String = "0"
     downloadBandwidthUnit: String = "MiB"
     uploadBandwidthUnit: String = "MiB"
-    bandwidthPercent: String = "80"
-    maxPeers: String = "50"
+    bandwidthPercent: String = "100"
+    maxPeers: String = "100"
     dhtEnabled: Bool = true
     pexEnabled: Bool = true
     lsdEnabled: Bool = true
@@ -253,7 +283,7 @@ app Swell {
     addPreviewSource: String = ""
     addPreviewJSON: String = ""
     addPreviewError: String = ""
-    maxConcurrent: String = "0"
+    maxConcurrent: String = "4"
     scheduleRules: String = ""
     activeSchedule: String = ""
     previewRequest: String = ""
@@ -295,6 +325,14 @@ app Swell {
     natInbound4: String = ""
     natInbound6: String = ""
     addSwarmJSON: String = ""
+    activitySample: String = ""
+    driveReport: String = ""
+    bandwidthState: String = ""
+    automaticQueue: Bool = true
+    undoTitle: String = ""
+    duplicateInfo: String = ""
+    undoRevision: Int = 0
+    seedingReport: String = ""
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -310,8 +348,8 @@ app Swell {
   action ResumeAll owner nim
   action SelectTorrent(torrentId: Int) owner both
   action SetDetailTab(tab: Int) owner both
-  action ShowAddTorrent owner swift
-  action HideAddTorrent owner swift
+  action ShowAddTorrent owner both
+  action HideAddTorrent owner both
   action ShowSettings owner both
   action HideSettings owner both
   action ShowRemoveConfirm(torrentId: Int) owner both
@@ -506,6 +544,16 @@ app Swell {
   escape swiftFile "swift/RateFormatter.swift"
   escape swiftFile "swift/TorrentDropModifier.swift"
   escape swiftFile "swift/LibraryQueue.swift"
+  escape swiftFile "swift/LibraryChanges.swift"
+  escape swiftFile "swift/LibraryRows.swift"
+  escape swiftFile "swift/SmartCollections.swift"
+  escape swiftFile "swift/CommandPalette.swift"
+  escape swiftFile "swift/BandwidthProfiles.swift"
+  escape swiftFile "swift/LibraryBackup.swift"
+  escape swiftFile "swift/ActivityWindow.swift"
+  escape swiftFile "swift/Discovery.swift"
+  escape swiftFile "swift/NativeActions.swift"
+  escape swiftFile "swift/SeedInsights.swift"
   escape swiftFile "swift/LibraryGroups.swift"
   escape swiftFile "swift/TorrentComposer.swift"
   escape swiftFile "swift/TorrentCreation.swift"

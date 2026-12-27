@@ -123,9 +123,93 @@ proc scale(path: string) =
   catalogClear(path)
   doAssert catalogCount(path) == 0
 
+proc discovery(path: string) =
+  let now = 1_800_000_000'i64
+  var batch: seq[DhtEntry]
+  for i in 1..160:
+    var row = fixture(i)
+    row.indexed = now - (if i == 1: 8 * 86_400 elif i == 2: 90_000 else: 161 - i)
+    if i == 1:
+      row.size = 50_000_000_000
+      row.paths = @["docs/仕様書.txt", "Media/Road_Map 100%.pdf", "invalid\npath"]
+    batch.add(row)
+  catalogStoreBatch(path, batch)
+  doAssert catalogGrowth(path, now) == (day: 158, week: 159)
+  doAssert catalogSearch(path, "archival", order = "size")[0].infoHash == key(1)
+  doAssert catalogSearch(path, "archival", since = now - 1).len == 1
+  doAssert catalogSearch(path, "Road_Map").len == 0
+  let found = catalogSearch(path, "archival road_map 100%", includeFiles = true)
+  doAssert found.len == 1 and found[0].matchingFile == "Media/Road_Map 100%.pdf"
+  doAssert found[0].paths.len == 0 and found[0].pathsTruncated
+  doAssert catalogSearch(path, "仕様", includeFiles = true)[0].matchingFile == "docs/仕様書.txt"
+  doAssert catalogSearch(path, "invalid", includeFiles = true).len == 0
+  var outdated = batch[0]
+  dec outdated.indexed
+  outdated.paths = @["stale.txt"]
+  catalogStore(path, outdated)
+  doAssert catalogSearch(path, "stale.txt", includeFiles = true).len == 0
+  doAssert catalogSearch(path, "Road_Map", includeFiles = true).len == 1
+  doAssertRaises(ValueError): discard catalogSearch(path, "", order = "size; DROP TABLE dht_catalog")
+  doAssert catalogCandidates(path, key(500)).len == 0
+  doAssert catalogCandidates(path, "no").len == 0
+  doAssert catalogCandidates(path, key(1), now).len == 1
+  catalogRecordEstimate(path, key(1), DhtEstimate(checked: now - 20, seeds: 20, replies: 1, peers: 2000))
+  catalogRecordEstimate(path, key(2), DhtEstimate(checked: now - 10, seeds: 5, replies: 2, peers: 2))
+  catalogRecordEstimate(path, key(3), DhtEstimate(checked: now - 7200, seeds: 100, replies: 1))
+  catalogRecordEstimate(path, key(4), DhtEstimate(checked: now, observed: 400))
+  catalogRecordEstimate(path, key(5), DhtEstimate(checked: now, replies: 2))
+  catalogRecordEstimate(path, key(500), DhtEstimate(checked: now, replies: 2))
+  doAssert catalogCount(path) == 160
+  doAssert catalogSearch(path, "", order = "availability", now = now)[0].infoHash == key(1)
+  let sorted = catalogSearch(path, "", order = "downloadability", now = now)
+  doAssert sorted[0].infoHash == key(2) and sorted[1].infoHash == key(1) and sorted[2].infoHash == key(5)
+  doAssert catalogCandidates(path, key(1), now).len == 0
+  doAssert catalogCandidates(path, key(1), now + 10).len == 1
+  catalogRecordEstimate(path, key(1), DhtEstimate(checked: now))
+  let missed = catalogSearch(path, key(1))[0].estimate
+  doAssert missed.checked == now and missed.measured == now - 20 and missed.seeds == 20
+  catalogRecordEstimate(path, key(1), DhtEstimate(checked: now - 1, seeds: 40, replies: 1))
+  doAssert catalogSearch(path, key(1))[0].estimate == missed
+  catalogClear(path)
+  var fresh = batch[0]
+  fresh.paths = @[]
+  catalogStore(path, fresh)
+  doAssert catalogSearch(path, key(1))[0].estimate == DhtEstimate()
+  doAssert catalogSearch(path, "Road_Map", includeFiles = true).len == 0
+  echo "PASS: catalog-wide sorting, growth, file matches, estimate age, demand and unanswered refreshes"
+
+proc upgrade(path: string) =
+  # Create an authentic title-only SQLite file, independent of today's
+  # persistence code. A read must not migrate or replace the old database.
+  type LegacyDb {.importc: "sqlite3", header: "<sqlite3.h>", incompleteStruct.} = object
+  proc openDb(path: cstring, db: ptr ptr LegacyDb): cint {.importc: "sqlite3_open", header: "<sqlite3.h>".}
+  proc run(db: ptr LegacyDb, sql: cstring, callback, context, err: pointer): cint {.
+    importc: "sqlite3_exec", header: "<sqlite3.h>".}
+  proc closeDb(db: ptr LegacyDb): cint {.importc: "sqlite3_close", header: "<sqlite3.h>".}
+  var db: ptr LegacyDb
+  doAssert openDb(path.cstring, addr db) == 0
+  let sql = """
+    CREATE TABLE dht_catalog (
+      hash TEXT UNIQUE NOT NULL, v2 TEXT NOT NULL, name TEXT NOT NULL, folded TEXT NOT NULL,
+      size INTEGER NOT NULL, files INTEGER NOT NULL, indexed INTEGER NOT NULL,
+      PRIMARY KEY(indexed, hash)) WITHOUT ROWID;
+    INSERT INTO dht_catalog VALUES ('""" & key(1) & """','','Legacy','legacy',100,2,123);"""
+  doAssert run(db, sql.cstring, nil, nil, nil) == 0
+  doAssert closeDb(db) == 0
+  let before = readFile(path)
+  let old = catalogSearch(path, "legacy", order = "availability", includeFiles = true)
+  doAssert old.len == 1 and old[0].estimate == DhtEstimate() and old[0].indexed == 123
+  doAssert readFile(path) == before
+  catalogRecordEstimate(path, key(1), DhtEstimate(checked: 1000, replies: 1, seeds: 3))
+  catalogStore(path, fixture(2))
+  doAssert catalogCount(path) == 2 and catalogSearch(path, "legacy")[0].estimate.seeds == 3
+  echo "PASS: read old catalogs without mutation and preserve records on first estimate"
+
 let root = createTempDir("cps-dht-catalog-", "")
 try:
   basic(root / "nested" / "test.sqlite")
+  discovery(root / "discovery.sqlite")
+  upgrade(root / "upgrade.sqlite")
   when compileOption("threads"): concurrent(root / "shared.sqlite")
   scale(root / "large.sqlite")
 finally:

@@ -54,10 +54,16 @@ struct TorrentHelp: View {
                 ("Create a torrent", "In Add Torrent, choose Create. Select the file or folder to share and review the format and trackers. Saving a .torrent file and starting to seed it are separate steps.")
             ]
             case .organize: [
+                ("Run a command", "Press ⌘K and type a torrent name, a detail tab or an action. Use ↑ and ↓ to choose, Return to run and Escape to cancel. Searching here stays on this Mac. Selecting a torrent keeps any filters that still match it."),
                 ("View a collection", "Choose a status or tag above the torrent list. Use View → Layout → Transfer Table to compare columns. Click a column heading to sort and click again to reverse the order."),
+                ("Save a smart collection", "Choose View → Filter and Sort → Smart Collections → New Smart Collection. Match all or any conditions for status, current traffic, available copies, download folder, share ratio or time since data moved. The folder includes subfolders. Choose Unknown for missing copy counts and None recorded for missing activity times."),
+                ("Change a smart collection", "Select the collection and press ⌘K, then choose Edit Smart Collection. You can rename it, change its rules or delete it. Your torrents and files stay in place."),
                 ("Adjust row height", "Choose View → Filter and Sort → Compact Rows to see more transfers. Turn it off to see transfer speeds and tags in the sidebar."),
                 ("Change multiple transfers", "Command-click individual rows or Shift-click a range. Open Actions using the ellipsis in the toolbar, or use the Transfer menu. In Tags, a dash means only some selected transfers have that tag. Choose it to add the tag to the rest."),
                 ("Reorder the queue", "Clear filters and choose Queue Order with Reverse Order off. Drag rows into place. Queue Priority lets you give selected downloads more or less of the available bandwidth."),
+                ("Let stalled downloads yield", "New libraries start with four download slots. In Settings → Bandwidth, change this limit or set it to zero for unlimited downloads. When another download is waiting, a download with no progress and no ready source for 90 seconds can yield its slot. Swell keeps up to two in standby to look for useful peers. Seeding doesn’t take a download slot."),
+                ("Pause or limit speed temporarily", "For selected transfers, choose Actions → Temporary Controls. For all transfers, choose Transfer → Bandwidth. Pick a pause or a speed limit for 15 minutes, an hour or until tomorrow. Choose Keep Paused to cancel a selected transfer’s automatic restart."),
+                ("Seed until healthy", "Choose Actions → Transfer Limits and enter the number of other complete copies you want Swell to observe. Automatic pausing requires that many independent copies for 30 seconds. Tracker estimates do not count. Protect the last seed is on by default and keeps sharing when Swell sees no other complete copy. You can still pause manually."),
                 ("Inspect one transfer", "Select a row and drag the divider to resize the details pane. Press ⌃⌘S to toggle the sidebar. In Transfer Table, double-click a row to expand its details."),
                 ("Remove a transfer", "Select one transfer and choose Transfer → Remove. Removing it from the library keeps its downloaded files.")
             ]
@@ -65,6 +71,8 @@ struct TorrentHelp: View {
                 ("Choose the default folder", "In Settings → Downloads, choose the default folder for new torrents. You can also set separate folders for incomplete and completed downloads."),
                 ("Move an existing download", "Select the transfer and choose Actions → Change Download Folder. Choose the parent folder and check the proposed location. Choose Move Data to copy and verify the data before removing the old copy."),
                 ("Reconnect files you already moved", "Choose Use Existing Folder in the location review. For a read-only seed, choose Locate Existing Files. If a drive went offline, reconnect the original volume first."),
+                ("Preview a file", "In Files, type in Filter Files to find a path. Select a row and press Space for Quick Look. Completed files open directly. For supported text and media still downloading, Swell previews a temporary excerpt from the verified beginning. Some formats need the whole file."),
+                ("Use Finder Services", "In Finder, select a .torrent file and choose Services → Add Torrents to Swell. To reconnect content, select the transfer folders or original seed files in one parent folder, then choose Locate Existing Files in Swell. Show Transfer Status in Swell also works on downloaded content."),
                 ("Choose individual files", "In Files, use the Priority column. Skip leaves a file out. Download Only This File changes the rest of the selection too. All Files applies even to rows hidden by a search."),
                 ("Stream a file", "Choose Stream to give upcoming pieces deadlines. Sequential requests pieces in file order. For supported media, click Play to watch verified data as it arrives. Seeking moves the priority window. Closing the player restores the saved priority."),
                 ("Check free space", "Open the drive summary in the status bar to compare the remaining downloads with the space available on each drive.")
@@ -89,13 +97,18 @@ struct TorrentHelp: View {
                     ? "Choose Swell → Check for Updates. In Settings → General, turn on automatic downloads to install updates when you quit."
                     : "Choose Swell → View GitHub Releases to download a new build. Find your version in Settings → General."),
                 ("Limit speed or concurrency", "In Settings → Bandwidth, set upload and download limits, the maximum number of simultaneous downloads and a schedule. Use Actions → Transfer Limits for the selected transfers."),
+                ("Switch bandwidth profiles", "Choose Transfer → Bandwidth, then pick Unlimited, Balanced, Background or Custom. Edit Custom Profile lets you set your own limits. Choose Use Settings and Schedule to return to your usual limits."),
                 ("Adjust upload slots", "In Settings → Network → Connections → Peers, Automatic adjusts the number of recipients for each torrent. Choose Fixed to set a limit. This controls uploads only."),
                 ("Control discovery and incoming peers", "Review discovery defaults in Settings → BitTorrent. Network contains connection settings. NAT controls port mapping, incoming TCP connections and incoming WebRTC offers. Turning off automatic mapping alone doesn’t block directly reachable IPv6 connections."),
                 ("Import automatically", "In Settings → General, open Feeds and Watch Folders. Review the source, filters and destination. New imports start paused by default."),
+                ("Use the menu bar", "In Settings → General, keep transfers running when the window closes. Click the Swell menu bar icon to see rates, change bandwidth profiles or pause and resume transfers. Click a transfer to inspect it."),
+                ("Act on a notification", "Enable notifications in Settings → General. Show a completed transfer in Finder, retry a failed transfer or check an unavailable drive. Saved search notifications open your saved searches."),
+                ("Use the Shortcuts app", "Look for Swell in Shortcuts to get transfer status, pause or resume all transfers, change the bandwidth profile or review a magnet link. Shortcuts requires a build with App Intents metadata."),
                 ("Use the local Web UI", "In Settings → General, turn on remote control. Open the displayed address on this Mac and paste the session key. Keep the key private. Turning off remote control or quitting the app ends access.")
             ]
             case .shortcuts: [
                 ("Add a torrent", "⌘N"), ("Filter the library", "⌘F"), ("Search for torrents", "⇧⌘F"),
+                ("Open Command Palette", "⌘K"), ("Quick Look in Files", "Space"),
                 ("Go back", "⌘["), ("Go forward", "⌘]"),
                 ("Overview, Files, Peers, Trackers, Pieces", "⌘1 – ⌘5"),
                 ("Toggle sidebar", "⌃⌘S"), ("Show or hide table details", "⌘I"), ("Expand or restore table details", "⇧⌘I"),

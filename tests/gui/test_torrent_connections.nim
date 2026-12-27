@@ -84,7 +84,9 @@ proc profiles(root: string) =
   reset()
   let defaults = defaultConnectionProfile()
   doAssert parseConnectionProfile(nil) == defaults
-  doAssert defaults.diskCacheMiB == 32 and defaults.verifyWorkers == 2 and defaults.writeWorkers == 1
+  doAssert defaults.diskCacheMiB == 32 and defaults.verifyWorkers == 2 and defaults.writeWorkers == 2
+  doAssert parseConnectionProfile(newJObject()).writeWorkers == 1
+  doAssert parseConnectionProfile(defaults.profileJson) == defaults
   doAssert defaults.diskPendingMiB == 64 and defaults.uploadSlots == 0
   doAssert parseConnectionProfile(%*{"uploadSlots": 64}).uploadSlots == 64
   doAssert parseConnectionProfile(%*{"diskCacheMiB": 8}).diskPendingMiB == 64

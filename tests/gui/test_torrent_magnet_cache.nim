@@ -130,6 +130,21 @@ proc testCache() =
 
   action(tagRemoveTorrent, id)
   pollUntil(gTorrents.len == 0)
+  doAssert not fileExists(cacheFile)
+  let undo = gRuntime.edits.latest
+  doAssert undo != nil and undo.kind == editRemove
+  let ticket = $undo.serial
+  discard handleLibraryCommand("", "undo", ticket, false)
+  discard handleLibraryCommand("", "undo", ticket, false)
+  pollUntil(gTorrents.len == 1 and gTorrents[0].fileInfo.len == 2 and fileExists(cacheFile))
+  doAssert gTorrents[0].paused and gTorrents[0].id != id and gTorrents[0].protocol.isPrivate
+  doAssert readFile(cacheFile) == raw
+  checkHistory(parseJson(buildSessionJson())["torrents"][0])
+  action(tagRemoveTorrent, id)
+  doAssert not gTorrents[0].removalPending
+  action(tagRemoveTorrent, gTorrents[0].id)
+  pollUntil(gTorrents.len == 0)
+  echo "PASS: remove and undo restore authenticated private metadata and reject the retired identity"
   action(tagAppShutdown)
   doAssert gui_bridge_get_table().waitShutdown(10_000) == 0
   doAssert not fileExists(cacheFile)

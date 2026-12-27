@@ -195,6 +195,46 @@ when declared(MagnetLink):
         hints = loadHints(cachePath(root, key).changeFileExt("sources"), key)
       result[].applyMagnetHints(magnet, hints)
 
+type RemovedMagnet* = object
+  info*, hints*: string
+
+proc captureRemovedMagnet*(root, hash: string, limit: int): RemovedMagnet {.gcsafe.} =
+  ## Short-lived undo only. Keep at most one bounded in-memory copy, never a
+  ## second on-disk copy of a removed transfer or its tracker credentials.
+  let path = cachePath(root, hash)
+  if path.len == 0: return
+  try:
+    if not fileExists(path) or symlinkExists(path): return
+    let file = open(path, fmRead)
+    defer: file.close()
+    let n = file.getFileSize()
+    if n notin 1 .. min(limit, MaxCachedBytes): return
+    var data = newString(n.int)
+    if file.readBuffer(addr data[0], data.len) != data.len: return
+    result.info = move data
+    when declared(MagnetSourceHints):
+      let sidecar = path.changeFileExt("sources")
+      if not symlinkExists(sidecar):
+        let safe = encodedHints(hash, loadHints(sidecar, hash))
+        if safe.len <= min(limit - result.info.len, MaxSourceBytes):
+          result.hints = safe
+  except CatchableError: discard
+
+proc restoreRemovedMagnet*(root, hash: string, cached: RemovedMagnet): bool {.gcsafe.} =
+  ## Reauthenticate the precise topic and layers on the blocking pool.
+  ## Supplemental hints are sanitized on capture and rechecked on load.
+  let path = cachePath(root, hash)
+  if path.len == 0 or cached.info.len notin 1 .. MaxCachedBytes: return
+  try:
+    let meta = decodeEntry(hash, cached.info)
+    if meta == nil: return
+    savePrivateFile(path, cached.info)
+    result = true
+    when declared(MagnetSourceHints):
+      if cached.hints.len in 1 .. MaxSourceBytes and not meta.info.isPrivate:
+        savePrivateFile(path.changeFileExt("sources"), cached.hints)
+  except CatchableError: discard
+
 proc removeMagnetInfo*(root, hash: string) {.gcsafe.} =
   ## Only remove this application's derived cache entry, never the payload.
   let path = cachePath(root, hash)

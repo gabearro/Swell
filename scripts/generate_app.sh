@@ -32,6 +32,9 @@ if [[ $(grep -Fc 'PRODUCT_BUNDLE_IDENTIFIER = "dev.cps.cpstorrent";' "$project")
   exit 1
 fi
 swift="$out/Swell/App/Generated"
+# Match the standalone builder’s document handlers, privacy declarations
+# and Finder Services when the generated project is built by Xcode.
+/usr/libexec/PlistBuddy -c 'Merge examples/gui/torrent/assets/OpenHandlers.plist' "$swift/AppIcon.plist"
 if ! grep -q 'previewResultEvents' "$swift/GUIRuntime.generated.swift" ||
    ! grep -q 'connectionRepliesEvents' "$swift/GUIRuntime.generated.swift"; then
   echo "This generator lacks multiple binary message channels. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
@@ -49,3 +52,18 @@ if ! grep -Fq 'sender.hide(nil)' "$swift/GUI.generated.swift"; then
   echo "This generator lacks scene.hideOnQuit. Rebuild GUI_CLI from the matching cps-native-gui checkout." >&2
   exit 1
 fi
+# The runtime can wait for disk and network work after entering a nested
+# termination loop. Tell native clients as soon as dispatch has stopped.
+runtime="$swift/GUIRuntime.generated.swift"
+if [[ $(grep -Ec '^[[:space:]]*isShuttingDown = true$' "$runtime") -ne 1 ]]; then
+  echo "Expected a single GUI runtime shutdown transition." >&2
+  exit 1
+fi
+if ! grep -Fq 'SwellStoreLifetime.close(store)' "$runtime"; then
+  sed -i '' '/^[[:space:]]*isShuttingDown = true$/a\
+    if let store { SwellStoreLifetime.close(store) }
+' "$runtime"
+fi
+# Opt into compact row updates only after installing the matching decoder.
+SWELL_GUI_SWIFT="$swift" nim e --hints:off scripts/generate_rows.nims
+SWELL_GUI_SWIFT="$swift" nim e --hints:off scripts/generate_inputs.nims

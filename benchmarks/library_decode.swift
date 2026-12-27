@@ -1,5 +1,6 @@
 // Run with GUI_CLI=/path/to/gui tests/gui/run_swift_tests.sh --benchmark
-// Exercises the generated receiver. No bridge, network, or window is opened.
+// Exercises the generated receiver with the actual Nim writer's output.
+// No network, library session, or window is opened.
 import Foundation
 
 private struct RowUpdate: Encodable {
@@ -17,6 +18,9 @@ private struct AppendUpdate: Encodable {
 @main
 struct LibraryDecode {
     @MainActor static func main() throws {
+        if CommandLine.arguments.count > 1 {
+            try measureBridgeRows(URL(fileURLWithPath: CommandLine.arguments[1]))
+        }
         let count = 500
         let target = count / 2
         var state = GUIState()
@@ -55,6 +59,73 @@ struct LibraryDecode {
         try measureAppends()
         measureFilteredRows()
         measureStrip()
+    }
+
+    @MainActor private static func measureBridgeRows(_ root: URL) throws {
+        struct Frame {
+            let type: UInt8
+            let payload: Data
+        }
+        func read(_ label: String, _ ext: String) throws -> Frame {
+            let data = try Data(contentsOf: root.appendingPathComponent(label + "." + ext))
+            return Frame(type: data[0], payload: Data(data.dropFirst()))
+        }
+        let initial = try read("start", "graph")
+        var baseline = GUIState()
+        precondition(guiBridgeApplyPatchField(state: &baseline, fieldId: 62,
+            valueType: initial.type, payload: initial.payload))
+        for label in ["legacy", "start", "step"] {
+            let frame = try read(label, "graph")
+            var measurements: [UInt64] = []
+            for i in 0...51 {
+                var state = label == "step" ? baseline : GUIState()
+                let start = DispatchTime.now().uptimeNanoseconds
+                let applied = guiBridgeApplyPatchField(state: &state, fieldId: 62,
+                    valueType: frame.type, payload: frame.payload)
+                let value = TransferTrace.resolve(state, state.transferActivity, for: 91)
+                let duration = DispatchTime.now().uptimeNanoseconds - start
+                precondition(applied && value?.samples.count == 120 && value?.events.count == 64)
+                if i > 0 { measurements.append(duration) }
+            }
+            measurements.sort()
+            print("Overview", label, frame.payload.count, "bytes, median",
+                  measurements[25] / 1_000, "µs, p90", measurements[45] / 1_000, "µs")
+        }
+        for (label, field, base, n) in [
+            ("500", 1, "", 31), ("one500", 1, "500", 101), ("10000", 1, "", 7),
+            ("one10000", 1, "10000", 51), ("append", 1, "10000", 31),
+            ("files", 3, "", 9), ("peers", 4, "", 31)
+        ] {
+            var expected: GUIState?
+            for ext in ["json", "rows"] {
+                var previous = GUIState()
+                if !base.isEmpty {
+                    let initial = try read(base, ext)
+                    precondition(guiBridgeApplyPatchField(state: &previous, fieldId: 1,
+                        valueType: initial.type, payload: initial.payload))
+                }
+                let frame = try read(label, ext)
+                var samples: [UInt64] = []
+                for i in 0...n {
+                    var state = previous
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    let applied = guiBridgeApplyPatchField(state: &state, fieldId: UInt16(field),
+                        valueType: frame.type, payload: frame.payload)
+                    let elapsed = DispatchTime.now().uptimeNanoseconds - start
+                    precondition(applied)
+                    if i != 0 { samples.append(elapsed) }
+                    if i == n {
+                        if let expected {
+                            precondition(expected.torrents == state.torrents &&
+                                expected.files == state.files && expected.peers == state.peers)
+                        } else { expected = state }
+                    }
+                }
+                samples.sort()
+                print("Bridge", label, ext, frame.payload.count, "bytes, median",
+                      samples[n/2] / 1_000, "µs, p90", samples[n*9/10] / 1_000, "µs")
+            }
+        }
     }
 
     @MainActor private static func measureAppends() throws {

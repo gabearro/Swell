@@ -8,6 +8,34 @@
   <string>Swell uses the folders you choose on external drives to save downloads, check existing files and share verified pieces.</string>
   <key>NSDownloadsFolderUsageDescription</key>
   <string>Swell opens saved .torrent files in Downloads to resume your transfers, even when the downloaded content is on another drive.</string>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Add Torrents to Swell…</string></dict>
+      <key>NSMessage</key><string>swellAdd</string>
+      <key>NSPortName</key><string>Swell</string>
+      <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+      <key>NSRestricted</key><true/>
+      <key>NSServiceDescription</key><string>Review the selected .torrent files before adding them to Swell.</string>
+      <key>NSSendFileTypes</key><array><string>org.bittorrent.torrent</string><string>com.bittorrent.torrent</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Locate Existing Files in Swell…</string></dict>
+      <key>NSMessage</key><string>swellLocate</string>
+      <key>NSPortName</key><string>Swell</string>
+      <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+      <key>NSServiceDescription</key><string>Find existing content after moving files or folders in Finder.</string>
+      <key>NSSendFileTypes</key><array><string>public.item</string></array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key><dict><key>default</key><string>Show Transfer Status in Swell</string></dict>
+      <key>NSMessage</key><string>swellInspect</string>
+      <key>NSPortName</key><string>Swell</string>
+      <key>NSRequiredContext</key><dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+      <key>NSServiceDescription</key><string>Show the transfer for a .torrent file or its downloaded content.</string>
+      <key>NSSendFileTypes</key><array><string>public.item</string></array>
+    </dict>
+  </array>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

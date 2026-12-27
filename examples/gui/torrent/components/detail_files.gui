@@ -19,6 +19,6 @@ component DetailFiles(isDark: Bool, rows: PaneRows) {
   } else {
     TorrentFiles(store: store, isDark: isDark, files: rows.files, transferID: rows.id, torrent: torrent)
       .equatable()
-      .id(rows.id)
+      .id(rows.fileOwner)
   }
 }

@@ -55,8 +55,27 @@ when declared(allocatedForSelection):
 else:
   proc refreshAllocation(id: int, tc: TorrentClient): CpsVoidFuture = completedVoidFuture()
 
-proc captureMetrics(tc: TorrentClient): ActivityMetrics =
+var archiveInterval: ArchiveInterval
+
+proc requestActivityArchive(value: string) =
+  # Swift owns the local recording preference. Nothing is written to the
+  # torrent session or returned in ordinary detail and status patches.
+  case value
+  of "start", "stop":
+    archiveInterval.setRecording(value == "start")
+    markDirty(dmArchive)
+  of "sample":
+    if recordingActivity(): markDirty(dmArchive)
+  else: discard
+
+proc activityArchiveJSON(): string =
+  if recordingActivity(): result = $(%archiveInterval.takeReport())
+
+proc captureMetrics(tc: TorrentClient, sampledAt: float, interim: bool): ActivityMetrics =
   result.available = true
+  # Interim updates retain only a per-connection activity marker. Do not
+  # allocate a full archive or take new disk baselines between heartbeats.
+  if not interim: result.archive = captureBreakdown(sampledAt)
   when declared(requestStats):
     let stats = tc.requestStats()
     result.requests = stats.pendingRequests
@@ -74,6 +93,10 @@ proc captureMetrics(tc: TorrentClient): ActivityMetrics =
     result.readRate = disk.readBytesPerSec
     result.writeRate = disk.writeBytesPerSec
     result.waitMs = disk.waitMs
+    if result.archive != nil:
+      let hits = when compiles(disk.cacheHits): disk.cacheHits else: 0'i64
+      let misses = when compiles(disk.cacheMisses): disk.cacheMisses else: 0'i64
+      result.archive.diskSample(result.readRate, result.writeRate, result.hashRate, hits, misses)
   when declared(resumeStats):
     if tc.storageMgr != nil:
       let scan = tc.storageMgr.resumeStats()
@@ -167,10 +190,12 @@ proc addHistory(entries: var seq[JsonNode], kind, message: string, level = "info
 proc activityEvent(ts: var TorrentState, kind, message: string, level = "info") =
   if ts.history == nil: ts.history = ActivityHistory()
   ts.history.events.addHistory(kind, message, level)
+  inc ts.history.eventSerial
   if ts.id == gSelectedTorrentId and gDetailTab == 0: markDirty(dmActivity)
 
 proc networkEvent(kind, message: string, level = "info") =
   gRuntime.networkEvents.addHistory(kind, message, level)
+  inc gRuntime.networkSerial
   if gDetailTab == 0 and gSelectedTorrentId >= 0: markDirty(dmActivity)
 
 proc recordLocalDiscovery(ts: var TorrentState, current: ProtocolSnapshot) =
@@ -200,45 +225,107 @@ func discoveryHint(ts: TorrentState): string =
   if ts.protocol.isPrivate: return "No connected peers. Check this private torrent’s trackers."
   "Looking for peers. Check discovery and tracker status."
 
-proc transferDiagnosis(ts: TorrentState, metrics: ActivityMetrics): string =
+proc transferDiagnosis(ts: TorrentState, metrics: ActivityMetrics,
+                       remedy: ptr string = nil): string =
+  # Choose the explanation and its action together. Never infer a command
+  # from a translated message or offer one for a transfer mid-transition.
+  template suggest(action: string) =
+    if remedy != nil: remedy[] = action
+  suggest("")
+  if ts.removalPending: return "Finishing pending work before removal."
   if ts.pausePending: return "Finishing pending writes before pausing."
   if ts.location != nil: return "Changing the download folder."
+  if ts.volumePending: return "Checking the download drive."
+  if ts.status == tsDownloading and ts.standby.yielded:
+    if ts.standby.request != 0 or ts.standby.forceWake:
+      return "Waiting for a download slot to reopen."
+    suggest("first")
+    if ts.standby.ready:
+      return "A source is ready. This transfer will resume in queue order."
+    return "This transfer gave up its slot after a stall. Swell is still looking for sources."
   case ts.status
-  of tsWaiting: return "Reconnect the original drive to continue."
-  of tsQueued: return "Waiting for a download slot. Choose Finish First to move up."
+  of tsWaiting:
+    suggest("drives")
+    return "Reconnect the original drive to continue."
+  of tsQueued:
+    if ts.temporaryPause > 0:
+      suggest("resume")
+      return "Paused temporarily. Choose Resume to start sooner."
+    if ts.waitForVolume or driveBlocked(ts):
+      suggest("drives")
+      return "This drive is unavailable for new writes."
+    if gRuntime.networkIssue.len > 0:
+      suggest("settings")
+      return "Waiting for the configured network connection."
+    if ts.policy.position == 0 and ts.policy.priority == "first":
+      return "First in the queue. Waiting for a download slot."
+    suggest("first")
+    return "Waiting for a download slot. Choose Finish First to move up."
   of tsChecking:
     if ts.recheckPending or ts.scan.total > 0: return "Checking the existing files on disk."
     if ts.downloadDir.startsWith("/Volumes/"):
       return "Opening files on the external drive. If this takes a while, check for a macOS request to access the drive."
     return "Opening the download folder and preparing files."
   of tsPaused:
+    if driveBlocked(ts):
+      suggest("drives")
+      return "Paused for drive preparation. Allow writes before resuming."
+    suggest("resume")
     if ts.policy.seedGoalMet: return "Seeding target reached. Resume to continue sharing."
     return "Paused."
-  of tsError: return ts.errorText
-  of tsIdle: return "Choose files to download in Files."
+  of tsError:
+    if ts.waitForVolume or ts.mountFailure(ts.errorText) or driveBlocked(ts): suggest("drives")
+    else: suggest("retry")
+    return ts.errorText
+  of tsIdle:
+    suggest("files")
+    return "Choose files to download in Files."
   of tsSelected: return "All selected files have been verified."
   of tsSeeding:
+    if ts.seedProtected:
+      suggest("limits")
+      if ts.policy.seedHealthyCopies > 0:
+        let n = ts.policy.seedHealthyCopies
+        return "Waiting to observe " & $n & (if n == 1: " other full copy" else: " other full copies") &
+          " for 30 seconds. Swell is protecting the last known seed."
+      return "The seeding goal is met. Swell will keep sharing until a connected peer reports a full copy."
+    if ts.peerCount == 0: suggest(if ts.trackerCount > 0: "trackers" else: "peers")
+    elif ts.seed.sampled and ts.seed.waiting > 0: suggest("peers")
     return if ts.peerCount == 0: "Seeding. Waiting for interested peers." else: "All files are verified and available to peers."
   of tsDownloading: discard
   if ts.openingSource: return "Reading the torrent and checking the download folder."
-  if ts.metadataPending: return "Waiting for peers to send file metadata."
+  template suggestDiscovery() =
+    suggest(if ts.trackerCount > 0 or ts.announceUrls.len > 0: "trackers" else: "peers")
+  if ts.metadataPending:
+    suggestDiscovery()
+    return "Waiting for peers to send file metadata."
   if metrics.queueLimit > 0 and metrics.queueBytes.float >= metrics.queueLimit.float * 0.9:
+    suggest("drives")
     return "Disk queue is nearly full. Peer requests slow down until writes finish."
   # Rates are smoothed. A high sample can outlive the last useful peer by
   # several seconds. Prefer current work and availability when diagnosing it.
   if metrics.available and metrics.requests == 0:
     if metrics.queueDepth > 0: return "Verifying and writing received pieces."
     if ts.protocol.webSeedActiveUrl.len > 0: return "Fetching data from a web seed."
-    if ts.peerCount == 0: return ts.discoveryHint
-    if metrics.interested == 0: return "Connected peers have none of the remaining pieces."
+    if ts.peerCount == 0:
+      suggestDiscovery()
+      return ts.discoveryHint
+    if metrics.interested == 0:
+      suggest("pieces")
+      return "Connected peers have none of the remaining pieces."
     if metrics.choked == metrics.interested:
+      suggest("peers")
       return "Peers have useful pieces but have not granted an upload slot."
-  if ts.policy.downloadLimit > 0 and ts.downloadRate >= ts.policy.downloadLimit.float * 1024 * 0.93:
+  let downloadLimit = ts.policy.activeRates.download
+  if downloadLimit > 0 and ts.downloadRate >= downloadLimit.float * 1024 * 0.93:
+    suggest("limits")
     return "Close to this torrent’s download limit."
   if ts.downloadRate > 0:
     if metrics.requests > 0: return "Downloading from peers."
     return "Receiving data and verifying pieces."
-  if ts.peerCount == 0: return ts.discoveryHint
+  if ts.peerCount == 0:
+    suggestDiscovery()
+    return ts.discoveryHint
   if metrics.requests > 0: return "Waiting for requested blocks to arrive."
   "Waiting for transfer activity."
 
@@ -327,13 +414,20 @@ proc recordActivity(ts: var TorrentState, evt: UiEvent) =
   # counter from the event that produced this point, never from a later row.
   let verified = round(evt.floatParam6 * evt.floatParam5)
   let rate = if h.lastSample > 0 and dt > 0 and dt < 5: max(0.0, (verified - h.lastStored) / dt) else: 0.0
-  let point = ActivityPoint(time: stamp, clockTime: epochTime() - (now - stamp),
+  var point = ActivityPoint(time: stamp, clockTime: epochTime() - (now - stamp),
     down: evt.floatParam, up: evt.floatParam2, verified: rate,
     received: evt.transfer.received, verifiedBytes: verified, peers: evt.intParam2,
     pending: evt.transfer.agreement.pending, metrics: evt.metrics)
+  if point.metrics.archive != nil:
+    archiveInterval.collect(ts.id, point.metrics.archive, evt.protocol.holepunchAttempts,
+                            evt.protocol.holepunchSuccesses, h.lastSample == 0)
+    # Per-source counters are consumed once. The existing per-transfer
+    # Overview retains only its original scalar readings.
+    point.metrics.archive = nil
   if h.samples.len < ActivityLimit: h.samples.add(point)
   else: h.samples[h.cursor] = point
   h.cursor = (h.cursor + 1) mod ActivityLimit
+  inc h.sampleSerial
   h.lastSample = stamp
   h.lastStored = verified
   if ts.id == gSelectedTorrentId and gDetailTab == 0: markDirty(dmActivity)

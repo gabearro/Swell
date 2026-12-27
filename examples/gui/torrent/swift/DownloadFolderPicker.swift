@@ -134,6 +134,7 @@ struct TorrentLocationChoice: Identifiable {
     let torrent: Torrent
     let parent: URL
     let sameFolder: Bool
+    let destination: String?
 
     init(torrent: Torrent, parent: URL) {
         self.torrent = torrent
@@ -141,12 +142,12 @@ struct TorrentLocationChoice: Identifiable {
         // Compute once per choice. The worker also checks resolved paths and
         // drive identities, including symlinks the displayed paths can hide.
         sameFolder = (torrent.downloadDir as NSString).standardizingPath == parent.standardizedFileURL.path
-    }
-
-    var destination: String? {
-        guard torrent.hasMetadata, !torrent.name.isEmpty, torrent.name != ".", torrent.name != "..",
-              !torrent.name.contains("/") else { return nil }
-        return parent.appendingPathComponent(torrent.name, isDirectory: false).path
+        if torrent.hasMetadata, !torrent.name.isEmpty, torrent.name != ".", torrent.name != "..",
+           !torrent.name.contains("/") {
+            destination = parent.appendingPathComponent(torrent.name, isDirectory: false).path
+        } else {
+            destination = nil
+        }
     }
 
     var wouldNest: Bool {
@@ -159,8 +160,9 @@ struct TorrentLocationChoice: Identifiable {
     }
 
     func matches(_ row: Torrent) -> Bool {
-        row.id == torrent.id && !row.changingLocation && row.downloadDir == torrent.downloadDir &&
-            row.infoHash == torrent.infoHash && row.name == torrent.name && row.seedSource == torrent.seedSource
+        LibraryTransferIdentity(torrent).matches(row) && row.canRevise &&
+            row.downloadDir == torrent.downloadDir && row.name == torrent.name &&
+            row.seedSource == torrent.seedSource && row.metainfoPath == torrent.metainfoPath
     }
 
     func action(moveData: Bool) -> GUIAction {
@@ -172,38 +174,52 @@ struct TorrentLocationChoice: Identifiable {
 /// bridge. The worker applies its normal checks separately to each transfer.
 struct TorrentLocationPlan: Identifiable {
     let choices: [TorrentLocationChoice]
+    private let offsetsByID: [Int: Int]
     let duplicateDestination: Bool
+    let relinkOnly: Bool
+    let includesOriginals: Bool
+    let includesCurrentFolder: Bool
+    let wouldNest: Bool
+    let canMove: Bool
+    let canCheckBatch: Bool
     var id: Int { choices[0].id }
     var many: Bool { choices.count > 1 }
-    var includesOriginals: Bool { choices.contains { !$0.torrent.seedSource.isEmpty } }
-    var canMove: Bool { !duplicateDestination && choices.allSatisfy(\.canMove) }
 
-    init(rows: [Torrent], parent: URL) {
+    init(rows: [Torrent], parent: URL, relinkOnly: Bool = false) {
+        self.relinkOnly = relinkOnly
         precondition(!rows.isEmpty)
         choices = rows.map { TorrentLocationChoice(torrent: $0, parent: parent) }
+        offsetsByID = Dictionary(rows.indices.map { (rows[$0].id, $0) }, uniquingKeysWith: { first, _ in first })
         // Match the engine's macOS reservation keys, including canonical
         // equivalents and case folds that change the number of characters.
         let paths = choices.compactMap { choice in
             choice.destination?.folding(options: .caseInsensitive, locale: nil)
         }
         duplicateDestination = Set(paths).count != paths.count
+        // The review is immutable. Progress updates only need to validate
+        // the live rows, without rebuilding every path and advisory.
+        includesOriginals = choices.contains { !$0.torrent.seedSource.isEmpty }
+        includesCurrentFolder = choices.contains(where: \.sameFolder)
+        wouldNest = !relinkOnly && choices.contains(where: \.wouldNest)
+        canMove = !relinkOnly && !duplicateDestination && choices.allSatisfy(\.canMove)
+        canCheckBatch = choices.count > 1 && !relinkOnly && paths.count == choices.count &&
+            rows.allSatisfy { [40, 64].contains($0.infoHash.utf8.count) }
     }
 
     func matches(_ rows: [Torrent]) -> Bool {
-        guard !duplicateDestination else { return false }
+        guard !duplicateDestination, offsetsByID.count == choices.count, rows.count >= choices.count else { return false }
         if !many { return rows.contains(where: choices[0].matches) }
-        let byID = Dictionary(uniqueKeysWithValues: choices.map { ($0.id, $0) })
-        var matched = 0
+        var remaining = offsetsByID
         for row in rows {
-            guard let choice = byID[row.id] else { continue }
-            guard choice.matches(row) else { return false }
-            matched += 1
-            if matched == choices.count { return true }
+            guard let offset = remaining.removeValue(forKey: row.id) else { continue }
+            guard choices[offset].matches(row) else { return false }
+            if remaining.isEmpty { return true }
         }
         return false
     }
 
     func action(moveData: Bool) -> GUIAction {
+        if relinkOnly { return .library(choices.map(\.id), "drive-relink", choices[0].parent.path) }
         if !many { return choices[0].action(moveData: moveData) }
         return .library(choices.map(\.id), moveData ? "move" : "locate", choices[0].parent.path)
     }
@@ -233,12 +249,12 @@ final class TorrentLocationFlow: ObservableObject {
     @Published var choice: TorrentLocationPlan?
     weak var anchor: NSView?
     private weak var store: GUIStore?
-    private var targets: Set<Int> = []
+    private var targets = LibraryTargets([])
     private var retry: String?
 
     private var current: [Torrent]? {
-        guard let rows = store?.state.torrents.filter({ targets.contains($0.id) && !$0.changingLocation }),
-              !rows.isEmpty, rows.count == targets.count else { return nil }
+        guard let store, SwellStoreLifetime.active(store), let rows = targets.resolve(in: store.state.torrents),
+              rows.allSatisfy(\.canRevise) else { return nil }
         return rows
     }
 
@@ -247,12 +263,22 @@ final class TorrentLocationFlow: ObservableObject {
     }
 
     func start(_ rows: [Torrent], in store: GUIStore) {
-        guard !busy, let torrent = rows.first, !rows.contains(where: \.changingLocation) else { return }
+        guard SwellStoreLifetime.active(store), !busy, let torrent = rows.first, rows.allSatisfy(\.canRevise) else { return }
         busy = true
         self.store = store
-        targets = Set(rows.map(\.id))
+        targets = LibraryTargets(rows)
         // Let AppKit end menu tracking before attaching a document sheet.
         DispatchQueue.main.async { self.choose(at: torrent.downloadDir) }
+    }
+
+    // Finder supplied the proposed roots. Review them using the same sheet
+    // and identity checks, without offering any operation that moves files.
+    func review(_ rows: [Torrent], parent: URL, in store: GUIStore) {
+        guard SwellStoreLifetime.active(store), !busy, !rows.isEmpty, rows.allSatisfy(\.canRevise) else { return }
+        busy = true
+        self.store = store
+        targets = LibraryTargets(rows)
+        choice = TorrentLocationPlan(rows: rows, parent: parent, relinkOnly: true)
     }
 
     private func choose(at path: String) {
@@ -279,14 +305,18 @@ final class TorrentLocationFlow: ObservableObject {
         }
     }
 
-    func confirm(moveData: Bool) {
+    func confirm(moveData: Bool, verifiedOnly: Bool = false) {
         guard let choice, let current, choice.matches(current), !moveData || choice.canMove else { return }
         self.choice = nil
-        store?.send(choice.action(moveData: moveData))
+        if verifiedOnly && !moveData && choice.canCheckBatch {
+            store?.send(.library(choice.choices.map(\.id), "drive-relink", choice.choices[0].parent.path))
+        } else {
+            store?.send(choice.action(moveData: moveData))
+        }
     }
 
     func chooseAgain() {
-        guard let choice else { return }
+        guard let choice, !choice.relinkOnly else { return }
         retry = choice.choices[0].parent.deletingLastPathComponent().path
         self.choice = nil
     }
@@ -301,7 +331,7 @@ final class TorrentLocationFlow: ObservableObject {
     }
 
     private func finish() {
-        targets = []
+        targets = LibraryTargets([])
         store = nil
         retry = nil
         busy = false
@@ -328,84 +358,151 @@ struct TorrentLocationSheet: View {
     @ObservedObject var store: GUIStore
     let location: TorrentLocationFlow
     let choice: TorrentLocationPlan
+    @SwiftUI.State private var verifiedOnly = true
 
     var body: some View {
         let first = choice.choices[0]
         let matches = choice.matches(store.state.torrents)
-        VStack(alignment: .leading, spacing: 16) {
+        let checked = choice.relinkOnly || (choice.canCheckBatch && verifiedOnly)
+        VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: "folder.badge.gearshape")
-                    .font(.system(size: 28)).foregroundStyle(.secondary)
+                    .font(.system(size: 26, weight: .medium)).symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(Color.accentColor).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(choice.includesOriginals ? "Locate Existing Files" : "Change Download Folder").font(.headline)
+                    Text(choice.includesOriginals || choice.relinkOnly ? "Locate Existing Files" : "Change Download Folder")
+                        .font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
                     Text(choice.many ? "\(choice.choices.count) transfers" : first.torrent.name)
-                        .lineLimit(2).truncationMode(.middle).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                        .help(choice.many ? "Review the destinations below." : first.torrent.name)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 16)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    destination(first)
+                    if choice.duplicateDestination {
+                        warning("Two transfers have the same destination. Move them separately to different folders.")
+                    } else if !matches {
+                        warning("The transfer changed. Choose the folder again.")
+                    } else {
+                        options(checked: checked)
+                    }
+                    if choice.many { destinations }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20).padding(.vertical, 14)
+            }
+            Divider()
+            HStack(spacing: 10) {
+                if checked && !choice.includesOriginals && !choice.relinkOnly { moveButton(matches, primary: false) }
+                Spacer(minLength: 0)
+                Button("Cancel") { location.choice = nil }.keyboardShortcut(.cancelAction)
+                Button(checked ? "Relink Verified Files" : "Use Existing Folder") {
+                    location.confirm(moveData: false, verifiedOnly: verifiedOnly)
+                }
+                .keyboardShortcut(choice.includesOriginals || checked ? .defaultAction : nil)
+                .disabled(!matches)
+                if !checked && !choice.includesOriginals { moveButton(matches, primary: true) }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 14)
+        }
+        .controlSize(.regular)
+        .frame(minWidth: 410, idealWidth: 580, maxWidth: .infinity,
+               minHeight: 280, idealHeight: choice.many ? 480 : 376, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func moveButton(_ matches: Bool, primary: Bool) -> some View {
+        Button("Move Data") { location.confirm(moveData: true) }
+            .keyboardShortcut(primary ? .defaultAction : nil)
+            .disabled(!choice.canMove || !matches)
+    }
+
+    private func destination(_ first: TorrentLocationChoice) -> some View {
+        let folder = choice.many || first.destination == nil
+        let path = folder ? first.parent.path : first.preview
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(folder ? "New parent folder" : "New location").font(.headline)
+                Spacer()
+                if !choice.relinkOnly {
+                    Button("Choose Again…") { location.chooseAgain() }.controlSize(.small)
                 }
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                if choice.many {
-                    Text("New locations").font(.subheadline.weight(.semibold))
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(choice.choices) { item in
-                                let path = item.destination ?? "\(item.torrent.name) — parent folder \(item.preview)"
-                                Text(path).textSelection(.enabled).lineLimit(2).truncationMode(.middle).help(path)
-                            }
-                        }
-                    }.frame(height: 100)
-                } else {
-                    Text(first.destination == nil ? "New parent folder" : "New location")
-                        .font(.subheadline.weight(.semibold))
-                    Text(first.preview)
-                        .textSelection(.enabled).lineLimit(4).truncationMode(.middle).help(first.preview)
-                }
+            Text(path).textSelection(.enabled).lineLimit(3).truncationMode(.middle).help(path)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !choice.many && choice.canMove {
+                let current = first.torrent.downloadDir
+                Text("Current folder  \(current)").font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(current)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+    }
 
-            if choice.duplicateDestination {
-                Label("Two transfers have the same destination. Move them separately to different folders.", systemImage: "exclamationmark.triangle")
-            } else if !matches {
-                Label("The transfer changed. Choose the folder again.", systemImage: "exclamationmark.triangle")
-            } else if choice.includesOriginals {
+    private func warning(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(message).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private func options(checked: Bool) -> some View {
+        if !choice.relinkOnly {
+            if choice.includesOriginals {
                 Label("Originals are read-only. Move them in Finder, then choose the parent folder here.", systemImage: "lock")
-            } else if choice.choices.contains(where: \.sameFolder) {
+            } else if choice.includesCurrentFolder {
                 Text(choice.many ? "Some transfers already use this folder. Choose another folder to move all the files." :
                         "This is the current download folder. Choose another folder to move the files.")
-            } else if choice.choices.contains(where: \.wouldNest) {
-                Label("This creates another folder with the same name. If the files are already here, choose the parent folder.", systemImage: "exclamationmark.triangle")
+            } else if choice.wouldNest {
+                warning("This creates another folder with the same name. If the files are already here, choose the parent folder.")
             } else if !choice.canMove {
                 Text("Move Data will be available once the torrent metadata is verified.")
             }
-            VStack(alignment: .leading, spacing: 8) {
-                if choice.canMove {
-                    let source = choice.many ? "their current folders" : "“\(first.torrent.downloadDir)”"
-                    (Text("Move Data").bold() + Text(" copies the files from \(source) and removes the originals after verification."))
-                        .lineLimit(4).truncationMode(.middle).help(source)
-                }
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            if choice.canMove {
+                Text("Move Data").bold() + Text(" copies the files and removes the originals after verification.")
+            }
+            if checked {
+                Text("Relink Verified Files").bold() + Text(" updates matching locations. A mismatch keeps the original location and pauses the transfer.")
+            } else {
                 Text("Use Existing Folder").bold() + Text(" checks the files here and leaves the originals untouched.")
             }
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-            Divider()
-            HStack {
-                Button("Choose Again…") { location.chooseAgain() }
-                Spacer()
-                Button("Cancel") { location.choice = nil }.keyboardShortcut(.cancelAction)
-                Button("Use Existing Folder") { location.confirm(moveData: false) }
-                    .keyboardShortcut(choice.includesOriginals ? .defaultAction : nil)
-                    .disabled(!matches)
-                if !choice.includesOriginals {
-                    Button("Move Data") { location.confirm(moveData: true) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!choice.canMove || !matches)
+        }
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        if choice.canCheckBatch {
+            Toggle("Require matching files before relinking each transfer", isOn: $verifiedOnly)
+                .toggleStyle(.checkbox)
+                .help("Keep the old location if files are missing or previously verified pieces have changed.")
+        }
+    }
+
+    // Display the common parent once, so long folder names never hide the
+    // individual destinations. Keep complete paths available for review.
+    private var destinations: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            Text("Files and folders").font(.headline).padding(.bottom, 6)
+            ForEach(choice.choices) { item in
+                let resolved = item.destination
+                let path = resolved ?? "\(item.torrent.name) — parent folder \(item.parent.path)"
+                Divider()
+                HStack(spacing: 6) {
+                    Text(item.torrent.name).lineLimit(1).truncationMode(.middle)
+                        .textSelection(.enabled).help(path).accessibilityLabel(path)
+                    if resolved == nil {
+                        Spacer()
+                        Text("Parent only").font(.caption).foregroundStyle(.secondary).fixedSize()
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
             }
         }
-        .padding(22)
-        .frame(width: 580, alignment: .leading)
-        .background(Color(nsColor: .windowBackgroundColor))
     }
 }

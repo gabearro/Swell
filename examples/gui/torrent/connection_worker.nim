@@ -74,6 +74,9 @@ proc stopForNetworkChange(queue: TransferCommands, requested: seq[int]) =
   for id in gClients.keys:
     if id notin queue.stops or queue.stops[id].finished: ids.incl(id)
   for id in ids:
+    # An earlier stop owns its acknowledgement. A newer start queued
+    # behind that stop still needs cancellation and its own reply.
+    if id notin queue.starts and id in queue.stops and not queue.stops[id].finished: continue
     queue.scheduleStop(id, false, "", reconfiguring = true)
 
 proc retirePreview(preview: MetadataPreview, source: string) =

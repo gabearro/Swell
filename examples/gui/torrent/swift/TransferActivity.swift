@@ -6,13 +6,14 @@ import SwiftUI
 extension Component_SelectedOverview: Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.isDark == rhs.isDark &&
-            lhs.selected == rhs.selected && lhs.history == rhs.history
+            lhs.selected == rhs.selected && lhs.history == rhs.history && lhs.report == rhs.report
     }
 }
 
 struct TransferInformation: View {
     let store: GUIStore
     let torrent: Torrent
+    let report: String
     fileprivate static let labelWidth: CGFloat = 110
 
     var body: some View {
@@ -20,6 +21,11 @@ struct TransferInformation: View {
             VStack(alignment: .leading, spacing: 12) {
                 if torrent.hasTransferTotals {
                     totals
+                    Divider()
+                }
+                if torrent.hasTransferTotals || torrent.hasMetadata || !report.isEmpty {
+                    SeedInsightsView(torrent: torrent, encoded: report)
+                        .id(LibraryTransferIdentity(torrent))
                     Divider()
                 }
                 location
@@ -94,7 +100,7 @@ struct TransferInformation: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: 5) {
             heading("Details")
-            if torrent.seedRatio > 0 || torrent.seedMinutes > 0 {
+            if torrent.seedRatio > 0 || torrent.seedMinutes > 0 || torrent.seedHealthyCopies > 0 {
                 row("Seeding goal", torrent.seedingSummary)
             }
             if torrent.totalSize > 0 { row("Total size", formatBytes(torrent.totalSize)) }
@@ -107,8 +113,12 @@ struct TransferInformation: View {
             if torrent.trackerCount > 0 || torrent.hasProtocolDetails {
                 row("Trackers", torrent.trackerCount.formatted())
             }
-            if torrent.hasProtocolDetails { row("Tracker seeds", torrent.trackerSeedLabel) }
-            if !torrent.addedDate.isEmpty { row("Added", torrent.addedDate) }
+            if torrent.hasProtocolDetails {
+                row("Tracker estimate", torrent.seedCount < 0 ? "—" :
+                        "\(torrent.trackerSeedLabel) \(torrent.seedCount == 1 ? "seed" : "seeds")")
+                    .help("Trackers estimate seed counts across the swarm. Seeding shows full copies advertised by connected peers.")
+            }
+            if !torrent.addedDate.isEmpty { row("Added", String(torrent.addedDate.prefix(16))) }
             if !torrent.lastActivity.isEmpty { row("Last activity", torrent.lastActivity) }
             if !torrent.completedDate.isEmpty { row("Completed", torrent.completedDate) }
             if !torrent.infoHash.isEmpty { OverviewHash(hash: torrent.infoHash) }
@@ -135,16 +145,16 @@ struct TransferInformation: View {
                     }
                 }
                 if torrent.protocolWebSeedEnabled {
-                    row("Web seeds", "\(formatBytes(torrent.protocolWebSeedBytes)) · \(torrent.protocolWebSeedFailures) failures")
+                    row("Web seeds", "\(formatBytes(torrent.webSources.bytes)) · \(torrent.webSources.failures) failures")
                 }
                 if torrent.protocolHolepunchEnabled {
                     row("Hole punching", torrent.holepunchActiveLabel)
                         .help("Current peer connections established by a relay introduction. H in the Peers tab means a peer supports hole punching.")
                     row("This run", torrent.holepunchStatusLabel)
-                    if torrent.protocolDhtProbes > 0 {
+                    if torrent.introductions.dhtProbes > 0 {
                         row("DHT relays", torrent.dhtRelayLabel).help(torrent.dhtRelayHelp)
                     }
-                    if !torrent.protocolHolepunchLastError.isEmpty {
+                    if !torrent.introductions.lastError.isEmpty {
                         row("Last relay error", torrent.holepunchErrorLabel)
                             .help("The last unsuccessful introduction. A different relay may still be able to reach that peer.")
                     }
@@ -204,8 +214,8 @@ private struct OverviewHash: View {
 // Use SwiftUI's property wrapper directly on the command-line macOS SDK.
 private typealias ChartState = SwiftUI.State
 
-struct TransferTrace: Decodable {
-    struct Sample: Decodable {
+struct TransferTrace: Decodable, Sendable {
+    struct Sample: Decodable, Sendable {
         let time, down, up: Double
         let clockTime: Double?
         let peers, interested, choked, requests, requestTarget, pending: Double?
@@ -221,7 +231,7 @@ struct TransferTrace: Decodable {
         }
     }
 
-    struct Event: Decodable {
+    struct Event: Decodable, Sendable {
         let time: Double
         let kind, message: String
         let level: String?
@@ -229,6 +239,7 @@ struct TransferTrace: Decodable {
 
     let id: Int
     let diagnosis: String?
+    var remedy: String? = nil
     let resumeReason: String?
     var samples: [Sample]
     var events: [Event]
@@ -244,6 +255,15 @@ struct TransferTrace: Decodable {
         return trace
     }
 
+    static func resolve<State>(_ state: State?, _ text: String, for id: Int) -> TransferTrace? {
+        if text.first == "@" {
+            guard let snapshot = (state as? SwellTraceReading)?.swellTrace,
+                  snapshot.token == text, snapshot.trace.id == id else { return nil }
+            return snapshot.trace
+        }
+        return decode(text, for: id)
+    }
+
     func recent(seconds: Int) -> ArraySlice<Sample> {
         guard let last = samples.last else { return [] }
         return samples.drop { $0.time < last.time - Double(seconds) }
@@ -251,6 +271,73 @@ struct TransferTrace: Decodable {
 
     func history(kind: String) -> [Event] {
         kind == "all" ? events : events.filter { $0.kind == kind }
+    }
+}
+
+// Kept on the value-type GUIState, so any number of intermediate SwiftUI
+// redraws may be skipped. An older copy of the state remains immutable.
+// Generic bridge clients without this capability still receive full JSON.
+protocol SwellTraceReading {
+    var swellTrace: SwellTraceSnapshot? { get }
+}
+
+struct SwellTraceSnapshot: Sendable {
+    let revision: Int
+    let token: String
+    let trace: TransferTrace
+
+    private struct Frame: Decodable {
+        let revision, base, id: Int
+        let diagnosis: String
+        let remedy, resumeReason: String?
+        let samples: [TransferTrace.Sample]
+        let events: [TransferTrace.Event]?
+    }
+
+    init?(payload: Data, previous: Self?) {
+        guard let frame = try? JSONDecoder().decode(Frame.self, from: payload),
+              frame.id >= 0, frame.base >= 0, frame.revision > frame.base,
+              frame.revision > (previous?.revision ?? 0),
+              frame.samples.count <= 120, (frame.events?.count ?? 0) <= 128 else { return nil }
+        var points: [TransferTrace.Sample]
+        let events: [TransferTrace.Event]
+        if frame.base > 0 {
+            guard let previous, previous.revision == frame.base,
+                  previous.trace.id == frame.id else { return nil }
+            points = previous.trace.samples
+        } else {
+            guard frame.events != nil else { return nil }
+            points = []
+        }
+        if !frame.samples.isEmpty {
+            var last = points.last?.time ?? 0
+            var ordered = true
+            for point in frame.samples {
+                guard point.time > 0 else { return nil }
+                if point.time < last { ordered = false }
+                last = point.time
+            }
+            if points.isEmpty {
+                points = frame.samples
+            } else {
+                var combined = [TransferTrace.Sample]()
+                combined.reserveCapacity(min(120, points.count + frame.samples.count))
+                combined.append(contentsOf: points.suffix(120 - frame.samples.count))
+                combined.append(contentsOf: frame.samples)
+                points = combined
+            }
+            if !ordered { points.sort { $0.time < $1.time } }
+        }
+        if let updated = frame.events {
+            events = updated.filter { $0.time > 0 && !$0.message.isEmpty }.sorted { $0.time > $1.time }
+        } else {
+            guard let previous else { return nil }
+            events = previous.trace.events
+        }
+        revision = frame.revision
+        token = "@\(revision)"
+        trace = TransferTrace(id: frame.id, diagnosis: frame.diagnosis, remedy: frame.remedy,
+                              resumeReason: frame.resumeReason, samples: points, events: events)
     }
 }
 
@@ -745,10 +832,99 @@ private struct ActivityDiagnostics: View {
     }
 }
 
+/// Bind a health suggestion to the transfer and the user intent it described.
+/// A timer replaced while a click is pending must remain in force.
+struct TransferHealthTarget: Equatable {
+    let owner: LibraryTransferIdentity
+    let state: String
+    let pauseUntil: Int
+    let yielded: Bool
+
+    init(_ torrent: Torrent) {
+        owner = LibraryTransferIdentity(torrent)
+        state = torrent.state
+        pauseUntil = torrent.timers.pauseUntil
+        yielded = torrent.queueYielded
+    }
+
+    func resolve(_ action: TransferRemedy, in current: GUIState) -> Torrent? {
+        guard current.selectedTorrentId == owner.id, current.detailTab == TransferTab.overview.rawValue,
+              !current.showAddTorrent, !current.showRemoveConfirm, !current.showSettings,
+              let item = current.torrents.first(where: owner.matches),
+              self == Self(item), item.canRevise,
+              let live = TransferTrace.resolve(current, current.transferActivity, for: item.id),
+              live.remedy == action.rawValue else { return nil }
+        switch action {
+        case .resume, .retry: guard item.canResumeFromMenu else { return nil }
+        case .first: guard item.state == "queued", pauseUntil == 0 else { return nil }
+        default: break
+        }
+        return item
+    }
+}
+
+enum TransferRemedy: String, CaseIterable {
+    case first, resume, retry, drives, settings, files, peers, trackers, pieces, limits
+
+    var title: String {
+        switch self {
+        case .first: "Finish First"
+        case .resume: "Resume"
+        case .retry: "Retry"
+        case .drives: "Download Drives…"
+        case .settings: "Network Settings…"
+        case .files: "Choose Files"
+        case .peers: "Show Peers"
+        case .trackers: "Show Trackers"
+        case .pieces: "Show Pieces"
+        case .limits: "Transfer Limits…"
+        }
+    }
+
+    @MainActor func perform(_ target: TransferHealthTarget, store: GUIStore,
+                            controls: TorrentLibraryControls, location: TorrentLocationFlow) {
+        guard LibraryCommandContext.canPresent(store, controls, location),
+              let item = target.resolve(self, in: store.state) else { return }
+        switch self {
+        case .resume, .retry: store.send(.library([item.id], "resume"))
+        case .first: store.send(.library([item.id], "priority", TransferPriority.first.rawValue))
+        case .files: TransferTab.files.select(in: store)
+        case .peers: TransferTab.peers.select(in: store)
+        case .trackers: TransferTab.trackers.select(in: store)
+        case .pieces: TransferTab.pieces.select(in: store)
+        case .drives: NotificationCenter.default.post(name: .torrentManageDrives, object: store)
+        case .settings: TorrentSettingsWindow.open(store, pane: .network)
+        case .limits:
+            let editor = TransferLimitsPanel.editor([item], store: store, controls: controls,
+                                                     parent: location.anchor?.window)
+            editor.panel.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+private struct TransferRemedyButton: View {
+    let store: GUIStore
+    let target: TransferHealthTarget
+    let action: TransferRemedy
+    @EnvironmentObject private var controls: TorrentLibraryControls
+    @EnvironmentObject private var location: TorrentLocationFlow
+
+    var body: some View {
+        Button(action.title) {
+            action.perform(target, store: store, controls: controls, location: location)
+        }
+        .buttonStyle(.link)
+        .font(.callout)
+        .fixedSize()
+    }
+}
+
 private struct ActivityDashboard: View {
     let trace: TransferTrace
     let checks: CheckOutcomes
     let dark: Bool
+    let target: TransferHealthTarget
+    let store: GUIStore?
     @ChartState private var metric = ActivityMetric.traffic
     @ChartState private var seconds = 120
     @ChartState private var showDetails = false
@@ -783,12 +959,25 @@ private struct ActivityDashboard: View {
             ActivityChart(plot: ActivityPlot(trace, metric: metric, seconds: seconds, dark: dark))
 
             if let diagnosis = trace.diagnosis, !diagnosis.isEmpty {
-                Label(diagnosis, systemImage: "info.circle")
+                let info = Label(diagnosis, systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
                     .help(diagnosis)
                     .textSelection(.enabled)
+                if let store, let value = trace.remedy, let action = TransferRemedy(rawValue: value) {
+                    let button = TransferRemedyButton(store: store, target: target, action: action)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            info.fixedSize()
+                            Spacer(minLength: 0)
+                            button
+                        }
+                        VStack(alignment: .leading, spacing: 5) { info; button }
+                    }
+                } else {
+                    info
+                }
             }
             if let sample = trace.samples.last {
                 Divider()
@@ -819,22 +1008,29 @@ private struct ActivityDashboard: View {
 /// Isolate the bounded activity payload from unrelated sidebar and form updates.
 /// A selection change must never display the previous torrent's measurements.
 struct TransferActivity: View, Equatable {
-    let id: Int
+    let target: TransferHealthTarget
     let encoded: String
     let checks: CheckOutcomes
     let isDark: Bool
+    let store: GUIStore?
 
-    init(torrent: Torrent, encoded: String, isDark: Bool) {
-        id = torrent.id
+    init(torrent: Torrent, encoded: String, isDark: Bool, store: GUIStore? = nil) {
+        target = TransferHealthTarget(torrent)
         checks = CheckOutcomes(torrent)
         self.encoded = encoded
         self.isDark = isDark
+        self.store = store
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.store === rhs.store && lhs.target == rhs.target &&
+            lhs.encoded == rhs.encoded && lhs.checks == rhs.checks && lhs.isDark == rhs.isDark
     }
 
     var body: some View {
-        if let trace = TransferTrace.decode(encoded, for: id) {
-            ActivityDashboard(trace: trace, checks: checks, dark: isDark)
-                .id(id)
+        if let trace = TransferTrace.resolve(store?.state, encoded, for: target.owner.id) {
+            ActivityDashboard(trace: trace, checks: checks, dark: isDark, target: target, store: store)
+                .id(target.owner)
                 .padding(16)
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
         }

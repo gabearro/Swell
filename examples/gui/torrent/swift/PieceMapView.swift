@@ -851,10 +851,69 @@ struct PieceMapView: View, Equatable {
                    width: pitch - 1, height: pitch - 1)
         }
 
+        // Send one texel per piece and repeat one antialiased silhouette.
+        // The intermediate image is bounded by the visible columns × tile rows,
+        // never the size of the torrent or the display's backing store.
+        func raster(in environment: EnvironmentValues) -> CGImage? {
+            guard !colors.isEmpty, !cells.isEmpty, (1...16_384).contains(columns),
+                  cells.count <= columns * PieceMapView.tileRows,
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+            let rows = (cells.count + columns - 1) / columns
+            let palette = colors.map { color -> UInt32 in
+                let value = color.resolve(in: environment)
+                func byte(_ f: Float) -> UInt32 { UInt32((min(1, max(0, f)) * 255).rounded()) }
+                let a = value.opacity
+                let red = byte(value.red * a), green = byte(value.green * a), blue = byte(value.blue * a)
+                return (red | green << 8 | blue << 16 | byte(a) << 24).littleEndian
+            }
+            // Data zero-fills the unused cells in a short last row.
+            var data = Data(count: columns * rows * 4)
+            data.withUnsafeMutableBytes { raw in
+                for (offset, byte) in cells.enumerated() {
+                    let i = Int(byte) - 0x30
+                    let pixel = palette[palette.indices.contains(i) ? i : 0]
+                    raw.storeBytes(of: pixel, toByteOffset: offset * 4, as: UInt32.self)
+                }
+            }
+            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+            return CGImage(width: columns, height: rows, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: columns * 4, space: space,
+                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                           provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        }
+
+        func silhouette(scale: CGFloat) -> CGImage? {
+            guard columns > 0, (3...32).contains(pitch), (1...4).contains(scale),
+                  let side = Int(exactly: pitch * scale),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let bitmap = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
+                                         bytesPerRow: 0, space: space,
+                                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            // Bitmap coordinates start at the bottom. Leave a one-point gap
+            // on the right and bottom to match cellRect and the marker layer.
+            bitmap.scaleBy(x: scale, y: scale)
+            bitmap.setFillColor(gray: 1, alpha: 1)
+            bitmap.addPath(CGPath(roundedRect: cellRect(0).offsetBy(dx: 0, dy: 1),
+                                  cornerWidth: 1, cornerHeight: 1, transform: nil))
+            bitmap.fillPath()
+            return bitmap.makeImage()
+        }
+
         var body: some View {
             Canvas { context, _ in
-                // Each state shares a fill. Bound the number of draw commands
-                // independently of the visible piece count.
+                guard columns > 0, !cells.isEmpty, !colors.isEmpty else { return }
+                let scale = context.environment.displayScale
+                if let pixels = raster(in: context.environment), let mask = silhouette(scale: scale) {
+                    let bounds = CGRect(x: 0, y: 0, width: CGFloat(columns) * pitch,
+                                        height: CGFloat(pixels.height) * pitch)
+                    context.draw(Image(decorative: pixels, scale: 1).interpolation(.none), in: bounds)
+                    context.blendMode = .destinationIn
+                    let tile = Image(decorative: mask, scale: scale).interpolation(.none)
+                    context.fill(Path(bounds), with: .tiledImage(tile))
+                    return
+                }
+                // Preserve vector output for fractional pixel pitches.
                 var paths = [Path](repeating: Path(), count: colors.count)
                 for (offset, byte) in cells.enumerated() {
                     let state = Int(byte) - 0x30

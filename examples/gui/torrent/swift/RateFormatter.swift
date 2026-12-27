@@ -1,6 +1,27 @@
 import Foundation
 import SwiftUI
 
+// A full replacement row clears missing counters and destinations. Avoid
+// serializing empty groups for every inactive torrent on every refresh.
+extension Torrent {
+    var timers: TransferTimers {
+        get { activeTimers ?? TransferTimers() }
+        set { activeTimers = newValue }
+    }
+    var introductions: PeerIntroductions {
+        get { introductionStats ?? PeerIntroductions() }
+        set { introductionStats = newValue }
+    }
+    var webSources: WebSourceCounters {
+        get { webSourceStats ?? WebSourceCounters() }
+        set { webSourceStats = newValue }
+    }
+    var completion: TransferDestination {
+        get { completionDestination ?? TransferDestination() }
+        set { completionDestination = newValue }
+    }
+}
+
 /// Use the same binary units as the speed limits in Settings.
 func formatRate(_ bytesPerSec: Double) -> String {
     guard bytesPerSec.isFinite else { return "—" }
@@ -222,10 +243,19 @@ extension Torrent {
                              locationPhase == "comparing")
     }
 
+    var temporaryLimitSummary: String? {
+        guard timers.limitUntil > 0 else { return nil }
+        func limit(_ rate: Int) -> String { rate == 0 ? "unlimited" : "\(rate.formatted()) KiB/s" }
+        return "Until \(SwellProfiles.time(timers.limitUntil)) · Download \(limit(timers.download)) · Upload \(limit(timers.upload))"
+    }
+
     var activityLabel: String {
         if pendingAction == "removing" { return "Removing…" }
         if pendingAction == "pausing" { return "Pausing…" }
-        if state == "queued" { return "Queued · #\(queuePosition + 1)" }
+        if state == "paused" && timers.pauseUntil > 0 {
+            return "Paused until \(SwellProfiles.time(timers.pauseUntil))"
+        }
+        if state == "queued" { return queueYielded ? "Looking for sources" : "Queued · #\(queuePosition + 1)" }
         if showsMetadataStage { return metadataStage }
         if openingFiles { return "Opening files" }
         if changingLocation {
@@ -417,7 +447,8 @@ extension Torrent {
 
     private var queueNotice: String? {
         switch state {
-        case "queued": "Waiting for a transfer slot. Position \(queuePosition + 1) in the queue."
+        case "queued": queueYielded ? "Looking for sources without using a download slot." :
+            "Waiting for a transfer slot. Position \(queuePosition + 1) in the queue."
         case "waiting": "Reconnect the download drive or choose another download folder."
         default: nil
         }
@@ -499,24 +530,24 @@ extension Torrent {
     }
 
     var holepunchActiveLabel: String {
-        protocolHolepunchActive == 1 ? "1 active peer" : "\(protocolHolepunchActive) active peers"
+        introductions.active == 1 ? "1 active peer" : "\(introductions.active) active peers"
     }
 
     var dhtRelayLabel: String {
-        let asked = protocolDhtProbes == 1 ? "1 request" : "\(protocolDhtProbes) requests"
-        return "\(asked) · \(protocolDhtDeclines) declined · \(protocolDhtIntroduced) connected"
+        let asked = introductions.dhtProbes == 1 ? "1 request" : "\(introductions.dhtProbes) requests"
+        return "\(asked) · \(introductions.dhtDeclines) declined · \(introductions.dhtIntroduced) connected"
     }
 
     var dhtRelayHelp: String {
-        let replies = protocolDhtConnects == 1 ? "1 CONNECT reply" : "\(protocolDhtConnects) CONNECT replies"
+        let replies = introductions.dhtConnects == 1 ? "1 CONNECT reply" : "\(introductions.dhtConnects) CONNECT replies"
         return "For DHT peers without a PEX hint, the client asks a relay while connecting directly. " +
             "The relay may not know the peer. \(replies) matched a request. " +
             "Connected counts peers that completed the BitTorrent handshake over uTP after an introduction."
     }
 
     var holepunchStatusLabel: String {
-        let attempts = protocolHolepunchAttempts
-        let connected = protocolHolepunchSuccesses
+        let attempts = introductions.attempts
+        let connected = introductions.successes
         if attempts == 0 && connected == 0 { return "No attempts yet" }
         let count = connected == 1 ? "1 connection" : "\(connected) connections"
         // Older clients counted accepted connections only in the numerator.
@@ -525,12 +556,12 @@ extension Torrent {
     }
 
     var holepunchErrorLabel: String {
-        switch protocolHolepunchLastError {
+        switch introductions.lastError {
         case "NoSuchPeer": return "Unknown peer address"
         case "NotConnected": return "Relay has no connection to the peer"
         case "NoSupport": return "Peer does not support hole punching"
         case "NoSelf": return "Relay rejected a self-connection"
-        default: return protocolHolepunchLastError
+        default: return introductions.lastError
         }
     }
 
@@ -591,6 +622,14 @@ extension TrackerInfo {
 
 func stateLabel(_ state: String) -> String {
     switch state {
+    // Frequent protocol states are already known. Avoid allocating a
+    // capitalized string per row and per comparison in a status sort.
+    case "downloading": return "Downloading"
+    case "seeding": return "Seeding"
+    case "queued": return "Queued"
+    case "paused": return "Paused"
+    case "checking": return "Checking"
+    case "error": return "Error"
     case "waiting": return "Waiting for drive"
     case "moving": return "Changing download folder…"
     case "selected": return "Selection complete"

@@ -239,7 +239,8 @@ proc testCompletionEdits(home, incoming, done: string) =
   doAssert edits.len == 3
   for i, edit in edits:
     doAssert edit.kind == cmdSetFilePriority and edit.boolParam
-    doAssert injectEvent(gRuntime, UiEvent(kind: uiSelectionApplied, torrentId: row.id))
+    doAssert injectEvent(gRuntime, UiEvent(kind: uiSelectionApplied, torrentId: row.id,
+                                         intParam: edit.metadataGeneration))
     if i < edits.high: doAssert injectEvent(gRuntime, completeA(uiProgress))
   discard processUiEvents()
   doAssert row.location == nil and not row.completion.due
@@ -290,6 +291,72 @@ proc testCompletionEdits(home, incoming, done: string) =
   doAssert not row.paused and not row.clientActive and row.downloadDir == done
   doAssert gCommandQueue.drainAll().len == 0
   echo "PASS: active and paused selection edits ignore stale completion, shutdown and network changes preserve intent"
+
+  for approved in [false, true]:
+    setup(false)
+    row.status = tsSelected
+    row.noteCompletion()
+    doAssert row.completion.due
+    let check = SeedCheck(id: row.id, full: false, expires: peerSampleTime() + 30)
+    row.goalCheck = check
+    check.claimed.store(approved, moRelease)
+    # Force both outcomes of a check issued just before the move planner.
+    doAssert scheduleCompletedMoves() == not approved
+    doAssert row.completion.issue.len == 0 and row.completion.due
+    if approved:
+      doAssert row.location == nil and gCommandQueue.drainAll().len == 0
+      doAssert row.goalCheck == check
+    else:
+      doAssert row.goalCheck == nil and check.claimed.load(moAcquire)
+    doAssert injectEvent(gRuntime, UiEvent(kind: uiSeedCheck, torrentId: row.id,
+                                         seedCheck: check, boolParam: approved))
+    if approved: doAssert injectEvent(gRuntime, completeA(uiTorrentPaused))
+    discard processUiEvents()
+    let commands = gCommandQueue.drainAll()
+    doAssert commands.len == 1 and commands[0].kind == cmdChangeLocation
+    doAssert row.location.automatic and row.location.resume != approved
+    doAssert row.completion.issue.len == 0 and row.policy.seedGoalMet == approved
+  echo "PASS: a completed selection moves once whether the seeding check or the move wins"
+
+  for published in [false, true]:
+    setup(false)
+    row.status = tsSelected
+    row.noteCompletion()
+    doAssert scheduleCompletedMoves()
+    doAssert gCommandQueue.drainAll()[0].kind == cmdChangeLocation
+    if published:
+      doAssert injectEvent(gRuntime, completeA(uiTorrentPaused))
+      var ready = completeA(uiLocationPrepared)
+      ready.downloadDir = done
+      doAssert injectEvent(gRuntime, move ready)
+      discard processUiEvents()
+      doAssert gCommandQueue.drainAll()[0].kind == cmdCommitLocation
+    doAssert row.location.resume
+    let deadline = epochTime().int + 900
+    doAssert setTemporaryPause(initHashSet[int](), true, deadline)
+    doAssert addSource("other.torrent", false, home, false, expected = repeat("da", 20))
+    let other = gTorrents[1].id
+    requestActivity(toHashSet([other]), "resume")
+    doAssert gTorrents[1].clientActive
+    discard gCommandQueue.drainAll()
+    gCommandQueue.count.store(MailboxMaxCapacity)
+    issue(tagPauseAll)
+    gCommandQueue.count.store(0)
+    doAssert row.location.resume and gRuntime.bandwidthChoices.pauseUntil == deadline
+    issue(tagPauseAll)
+    doAssert not row.location.resume and gRuntime.bandwidthChoices.pauseUntil == 0
+    let stops = gCommandQueue.drainAll()
+    doAssert stops.len == 1 and stops[0].pauseIds == @[other]
+    doAssert parseJson(buildSessionJson())["torrents"][0]["paused"].getBool
+    doAssert injectEvent(gRuntime, UiEvent(kind: uiTorrentPaused, torrentId: other))
+    if not published: doAssert injectEvent(gRuntime, completeA(uiTorrentPaused))
+    doAssert injectEvent(gRuntime, UiEvent(kind: uiLocationFinished, torrentId: row.id,
+                                         boolParam: published, text: if published: "" else: "Offline."))
+    discard processUiEvents()
+    doAssert row.location == nil and row.paused and not row.clientActive
+    doAssert row.downloadDir == (if published: done else: incoming)
+    doAssert gTorrents[1].paused and gCommandQueue.drainAll().len == 0
+  echo "PASS: Pause All is atomic and durable while completed moves are copying or saving"
 
 proc fixture(home, name, bytes: string): tuple[path, hash: string] =
   var info = "d6:lengthi" & $bytes.len & "e4:name" & $name.len & ":" & name &

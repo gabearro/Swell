@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 // Keep the property wrapper available to the command-line Swift toolchain.
 typealias LibraryState = SwiftUI.State
@@ -37,7 +38,12 @@ extension Torrent {
         var goals: [String] = []
         if seedRatio > 0 { goals.append("Ratio \(seedRatio.formatted())") }
         if seedMinutes > 0 { goals.append("\(seededMinutes.formatted()) of \(seedMinutes.formatted()) min") }
-        let target = goals.joined(separator: " or ")
+        var target = goals.joined(separator: " or ")
+        if seedHealthyCopies > 0 {
+            if !target.isEmpty { target = (goals.count > 1 ? "(\(target))" : target) + " and " }
+            target += "\(seedHealthyCopies) other full \(seedHealthyCopies == 1 ? "copy" : "copies")"
+        }
+        if seedProtected { return "Protected · \(target)" }
         return seedGoalMet ? "Reached · \(target)" : target
     }
 
@@ -45,7 +51,8 @@ extension Torrent {
         var limits: [String] = []
         if downloadLimit > 0 { limits.append("Download up to \(downloadLimit.formatted()) KiB/s") }
         if uploadLimit > 0 { limits.append("Upload up to \(uploadLimit.formatted()) KiB/s") }
-        if seedRatio > 0 || seedMinutes > 0 { limits.append(seedingSummary) }
+        if let temporary = temporaryLimitSummary { limits.append(temporary) }
+        if seedRatio > 0 || seedMinutes > 0 || seedHealthyCopies > 0 { limits.append(seedingSummary) }
         return limits.joined(separator: "\n")
     }
 }
@@ -71,6 +78,8 @@ struct TransferLimitDraft {
     var upload: String
     var ratio: String
     var minutes: String
+    var healthyCopies: String
+    var lastSeed: String
 
     init(_ rows: [Torrent]) {
         func shared<T: Equatable>(_ key: KeyPath<Torrent, T>) -> String {
@@ -82,6 +91,8 @@ struct TransferLimitDraft {
         upload = shared(\.uploadLimit)
         ratio = shared(\.seedRatio)
         minutes = shared(\.seedMinutes)
+        healthyCopies = shared(\.seedHealthyCopies)
+        lastSeed = shared(\.protectLastSeed)
     }
 
     // The library stays usable while a panel is open. Do not write old
@@ -92,6 +103,8 @@ struct TransferLimitDraft {
         if upload == original.upload { changed.upload = "" }
         if ratio == original.ratio { changed.ratio = "" }
         if minutes == original.minutes { changed.minutes = "" }
+        if healthyCopies == original.healthyCopies { changed.healthyCopies = "" }
+        if lastSeed == original.lastSeed { changed.lastSeed = "" }
         return changed.payload
     }
 
@@ -100,9 +113,14 @@ struct TransferLimitDraft {
         var values: [String: Any] = [:]
         for (key, text, ceiling) in [("downloadLimit", download, 10_000_000),
                                      ("uploadLimit", upload, 10_000_000),
-                                     ("seedMinutes", minutes, 5_256_000)] where !text.isEmpty {
+                                     ("seedMinutes", minutes, 5_256_000),
+                                     ("seedHealthyCopies", healthyCopies, 16)] where !text.isEmpty {
             guard let n = Int(text), (0...ceiling).contains(n) else { return nil }
             values[key] = n
+        }
+        if !lastSeed.isEmpty {
+            guard let enabled = Bool(lastSeed) else { return nil }
+            values["protectLastSeed"] = enabled
         }
         if !ratio.isEmpty {
             guard let n = Double(ratio.replacingOccurrences(of: ",", with: ".")), n.isFinite,
@@ -122,12 +140,16 @@ struct TransferLimitDraft {
     private let store: GUIStore
     private let ids: [Int]
     private let targets: Set<Int>
+    private let reviewed: LibraryTargets
     private weak var controls: TorrentLibraryControls?
 
     static func editor(_ rows: [Torrent], store: GUIStore, controls: TorrentLibraryControls,
                        parent: NSWindow?) -> TransferLimitsPanel {
         let targets = Set(rows.map(\.id))
-        if let existing = controls.limitPanels[targets] { return existing }
+        if let existing = controls.limitPanels[targets] {
+            if existing.store === store && existing.reviewed == LibraryTargets(rows) { return existing }
+            existing.panel.close()
+        }
         let editor = TransferLimitsPanel(rows, store: store, controls: controls, parent: parent)
         controls.limitPanels[targets] = editor
         return editor
@@ -137,6 +159,7 @@ struct TransferLimitDraft {
         self.store = store
         ids = rows.map(\.id)
         targets = Set(ids)
+        reviewed = LibraryTargets(rows)
         self.controls = controls
         panel = NSPanel(contentRect: .zero, styleMask: [.titled, .closable, .utilityWindow],
                         backing: .buffered, defer: false)
@@ -148,7 +171,18 @@ struct TransferLimitDraft {
         panel.hidesOnDeactivate = true
         panel.animationBehavior = .none
         panel.delegate = self
-        let editor = TransferLimitsEditor(rows: rows, cancel: { [weak self] in self?.panel.close() }) {
+        NotificationCenter.default.addObserver(self, selector: #selector(parentClosed(_:)),
+                                               name: .swellStoreClosing, object: store)
+        let availability = store.$state.map(\.torrents)
+            .scan((rows: [Torrent](), available: false)) { [reviewed] prior, rows in
+                let available = reviewed.sameAvailability(from: prior.rows, to: rows)
+                    ? prior.available : reviewed.resolve(in: rows)?.allSatisfy(\.canRevise) == true
+                return (rows, available)
+            }
+            .map(\.available)
+            .removeDuplicates().eraseToAnyPublisher()
+        let editor = TransferLimitsEditor(rows: rows, availability: availability,
+                                          cancel: { [weak self] in self?.panel.close() }) {
             [weak self] payload in self?.apply(payload) ?? false
         }
         let host = NSHostingController(rootView: editor)
@@ -169,9 +203,8 @@ struct TransferLimitDraft {
     }
 
     func apply(_ payload: String) -> Bool {
-        guard controls?.limitPanels[targets] === self, !ids.isEmpty else { return false }
-        let current = store.state.torrents.filter { targets.contains($0.id) }
-        guard current.count == ids.count, current.allSatisfy(\.canRevise) else { return false }
+        guard SwellStoreLifetime.active(store), controls?.limitPanels[targets] === self, !ids.isEmpty else { return false }
+        guard let current = reviewed.resolve(in: store.state.torrents), current.allSatisfy(\.canRevise) else { return false }
         // End the edit before making a synchronous bridge call. A
         // selection change cannot retarget this command.
         panel.close()
@@ -183,6 +216,7 @@ struct TransferLimitDraft {
 
     func windowWillClose(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
+        panel.contentViewController = nil
         if controls?.limitPanels[targets] === self { controls?.limitPanels.removeValue(forKey: targets) }
     }
 }
@@ -190,13 +224,16 @@ struct TransferLimitDraft {
 struct TransferLimitsEditor: View {
     private let title: String
     private let original: TransferLimitDraft
+    let availability: AnyPublisher<Bool, Never>
     let cancel: () -> Void
     let apply: (String) -> Bool
     @LibraryState private var draft: TransferLimitDraft
     @LibraryState private var targetUnavailable = false
 
-    init(rows: [Torrent], cancel: @escaping () -> Void, apply: @escaping (String) -> Bool) {
+    init(rows: [Torrent], availability: AnyPublisher<Bool, Never>,
+         cancel: @escaping () -> Void, apply: @escaping (String) -> Bool) {
         title = rows.count == 1 ? rows[0].name : "\(rows.count) transfers"
+        self.availability = availability
         original = TransferLimitDraft(rows)
         _draft = LibraryState(initialValue: original)
         self.cancel = cancel
@@ -225,10 +262,28 @@ struct TransferLimitsEditor: View {
             Text("Pause seeding after either goal").font(.subheadline.weight(.semibold))
             field("Share ratio", $draft.ratio)
             field("Active seeding", $draft.minutes, unit: "minutes")
-            Text("Zero turns a limit off. Blank fields stay unchanged. Global speed limits still apply. Resume after reaching a goal to keep sharing.")
+            Divider()
+            Text("Swarm health").font(.subheadline.weight(.semibold))
+            field("Seed until healthy", $draft.healthyCopies, unit: "copies")
+            HStack(spacing: 10) {
+                Text("Protect the last seed").accessibilityHidden(true)
+                Spacer(minLength: 4)
+                Picker("Protect the last seed", selection: $draft.lastSeed) {
+                    if original.lastSeed.isEmpty { Text("Unchanged").tag("") }
+                    Text("On").tag("true")
+                    Text("Off").tag("false")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: original.lastSeed.isEmpty ? 188 : 112, alignment: .leading)
+                .frame(width: 188, alignment: .leading)
+            }
+            Text("Swell must see at least this many other full copies for 30 seconds before pausing. You can use this goal alone. Last-seed protection keeps sharing when Swell sees no other full copies.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if draft.payload == nil && ![draft.download, draft.upload, draft.ratio, draft.minutes].allSatisfy(\.isEmpty) {
-                Text("Enter whole numbers up to 10,000,000 KiB/s or 5,256,000 minutes, or a ratio from 0 to 10,000.")
+            Text("Zero turns a limit off. Blank fields stay unchanged. Global limits still apply. Resume after a goal to keep sharing.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if draft.payload == nil && ![draft.download, draft.upload, draft.ratio, draft.minutes, draft.healthyCopies].allSatisfy(\.isEmpty) {
+                Text("Use up to 10,000,000 KiB/s, 5,256,000 minutes, 16 copies or a ratio from 0 to 10,000.")
                     .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             } else if targetUnavailable {
                 Text("A transfer is busy or was removed. No limits were changed.")
@@ -242,11 +297,12 @@ struct TransferLimitsEditor: View {
                     if !apply(payload) { targetUnavailable = true }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(draft.payload == nil)
+                .disabled(targetUnavailable || draft.payload == nil)
             }
         }
         .padding(22)
         .frame(width: 420)
+        .onReceive(availability) { targetUnavailable = !$0 }
     }
 }
 
@@ -396,12 +452,19 @@ struct LibraryCommands: View {
 
     // The menu keeps its original targets. A transfer may have finished,
     // moved or been removed while the user was choosing a command.
-    private func current(_ perform: ([Torrent]) -> Void) {
+    private func current(requireEditable: Bool = true, _ perform: ([Torrent]) -> Void) {
         guard LibraryCommandContext.canPresent(store, controls, location) else { return }
-        let targets = Set(ids)
-        let rows = store.state.torrents.filter { targets.contains($0.id) }
-        guard rows.count == targets.count, rows.allSatisfy(\.canRevise) else { return }
+        guard let rows = LibraryTargets(entries).resolve(in: store.state.torrents),
+              !requireEditable || rows.allSatisfy(\.canRevise) else { return }
         perform(rows)
+    }
+
+    private func toggle(_ operation: String, eligible: KeyPath<Torrent, Bool>) {
+        let requested = Set(entries.filter { $0[keyPath: eligible] }.map(\.id))
+        current(requireEditable: false) { rows in
+            let valid = rows.filter { requested.contains($0.id) && $0[keyPath: eligible] }
+            if !valid.isEmpty { store.send(.library(valid.map(\.id), operation)) }
+        }
     }
 
     var items: [Item] {
@@ -411,13 +474,13 @@ struct LibraryCommands: View {
         var rows: [Item] = []
         if entries.contains(where: \.canPause) {
             rows.append(Item(title: many ? "Pause Selected" : "Pause", symbol: "pause.fill") {
-                store.send(.library(entries.filter(\.canPause).map(\.id), "pause"))
+                toggle("pause", eligible: \.canPause)
             })
         }
         if entries.contains(where: \.canResumeFromMenu) {
             rows.append(Item(title: many ? "Resume Selected" : first.state == "paused" ? "Resume" : "Retry",
                              symbol: "play.fill") {
-                store.send(.library(entries.filter(\.canResumeFromMenu).map(\.id), "resume"))
+                toggle("resume", eligible: \.canResumeFromMenu)
             })
         }
         if !rows.isEmpty { rows.append(.divider) }
@@ -438,7 +501,8 @@ struct LibraryCommands: View {
                 editor.panel.makeKeyAndOrderFront(nil)
             }
         })
-        var tags = [Item(title: "Add Tag…") { current { _ in controls.editor = .tag(ids) } }]
+        rows.append(SwellProfiles.selection(entries, store: store))
+        var tags = [Item(title: "Add Tag…") { current { controls.editTags($0) } }]
         let labels = controls.index.labels
         if !labels.isEmpty {
             let counts = tagCounts
@@ -456,7 +520,7 @@ struct LibraryCommands: View {
         rows.append(.divider)
         if !many {
             rows.append(Item(title: "Copy Magnet Link", symbol: "link") {
-                if LibraryCommandContext.canPresent(store, controls, location) {
+                current(requireEditable: false) { _ in
                     store.send(.copyMagnetLink(torrentId: first.id))
                 }
             })
@@ -471,7 +535,9 @@ struct LibraryCommands: View {
         if !many {
             if first.canVerifyData {
                 rows.append(Item(title: "Verify Data", symbol: "checkmark.shield") {
-                    current { _ in store.send(.recheckTorrent(torrentId: first.id)) }
+                    current { rows in
+                        if rows.first?.canVerifyData == true { store.send(.recheckTorrent(torrentId: first.id)) }
+                    }
                 })
             }
             rows.append(.divider)

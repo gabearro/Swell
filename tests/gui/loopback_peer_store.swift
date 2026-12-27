@@ -70,7 +70,7 @@ struct PeerStoreProbe {
                 labels[peer.transport] = peer.connectionID + peer.sourceLabel
                 report("ROW \(peer.transport) \(peer.connectionID) \(peer.sourceLabel)")
             }
-            if !complete && transfer.progress == 1 && transfer.protocolHolepunchSuccesses == 1 {
+            if !complete && transfer.progress == 1 && transfer.introductions.successes == 1 {
                 complete = true
                 report("STORE verified")
             }

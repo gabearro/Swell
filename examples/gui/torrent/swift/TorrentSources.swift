@@ -131,6 +131,8 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
         var size: Int64?
         var seeders: Int?
         var leechers: Int?
+        var published: Date?
+        var copies = 1
         var magnet: Bool { address.lowercased().hasPrefix("magnet:?") }
     }
 
@@ -147,8 +149,16 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
     private var size: Int64?
     private var seeders: Int?
     private var leechers: Int?
+    private var published: Date?
+    private lazy var rssDates = ["EEE, d MMM yyyy HH:mm:ss Z", "d MMM yyyy HH:mm:ss Z"].map { pattern in
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateFormat = pattern
+        return formatter
+    }
     private var items: [Item] = []
-    private var seen = Set<String>()
+    private var seen: [String: Int] = [:]
     private var entries = 0
     private var problem: SourceProblem?
 
@@ -244,9 +254,11 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
             size = nil
             seeders = nil
             leechers = nil
+            published = nil
         }
         guard entryDepth > 0, depth == entryDepth + 1 else { return }
-        if ["title", "guid", "id", "magneturi", "magnet", "link", "size", "seeders", "leechers"].contains(tag) {
+        if ["title", "guid", "id", "magneturi", "magnet", "link", "size", "seeders", "leechers",
+            "pubdate", "published", "updated", "date"].contains(tag) {
             capture = tag
             text = ""
         }
@@ -291,6 +303,14 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
             case "title": title = value
             case "guid", "id": guid = value
             case "size", "seeders", "leechers": setStatistic(capture, value)
+            case "pubdate", "published", "updated", "date":
+                if value.utf8.count <= 80, capture != "updated" || published == nil {
+                    if let date = (try? Date(value, strategy: .iso8601)) ??
+                        (try? Date(value, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))) ??
+                        rssDates.lazy.compactMap({ $0.date(from: value) }).first {
+                        published = date
+                    }
+                }
             default: consider(value)
             }
             self.capture = nil
@@ -310,9 +330,16 @@ final class TorrentFeed: NSObject, XMLParserDelegate {
         item.size = size
         item.seeders = seeders
         item.leechers = leechers
+        item.published = published
         // A feed may list a magnet twice under different release titles.
         // An excluded title must never obscure a later matching title.
-        if matches?(item.title) != false && seen.insert(item.identity).inserted { items.append(item) }
+        guard matches?(item.title) != false else { return }
+        if let index = seen[item.identity] {
+            items[index].copies += 1
+        } else {
+            seen[item.identity] = items.count
+            items.append(item)
+        }
     }
 }
 
@@ -470,7 +497,7 @@ struct SourceScan: Sendable {
         }, as: UTF8.self)
     }
 
-    private static func fileStamp(_ url: URL) throws -> TorrentCreation.Stamp? {
+    static func fileStamp(_ url: URL) throws -> TorrentCreation.Stamp? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else { throw SourceProblem("A watched file is unavailable.") }
         guard info.st_mode & S_IFMT == S_IFREG else { return nil }
@@ -562,6 +589,7 @@ struct SourceScan: Sendable {
             let stamp = TorrentCreation.Stamp(value)
             guard let data = try? read(file, stamp: stamp), key(data) + ".torrent" == name,
                   (try? fileStamp(file)) == stamp else { continue }
+            guard !Task.isCancelled else { break }
             try? recycle(file)
         }
     }
@@ -741,6 +769,7 @@ final class TorrentSources: ObservableObject {
     private static let concurrentChecks = 3
     private weak var store: GUIStore?
     private var availability: AnyCancellable?
+    private var closing: AnyCancellable?
     private let defaults: UserDefaults?
     private let cache: URL
     private var cacheReady: Task<Void, Never>?
@@ -779,8 +808,13 @@ final class TorrentSources: ObservableObject {
     }
 
     func start(store: GUIStore) {
-        guard self.store !== store else { return }
+        guard SwellStoreLifetime.active(store), self.store !== store else { return }
+        retireJobs()
         self.store = store
+        closing = NotificationCenter.default.publisher(for: .swellStoreClosing).sink { [weak self, weak store] note in
+            guard let store, note.object as? GUIStore === store else { return }
+            self?.stop(store: store)
+        }
         // Keep source menus independent of progress and rate updates.
         availability = store.$state.map(\.pollActive).removeDuplicates().sink { [weak self] in
             self?.available = $0
@@ -789,13 +823,37 @@ final class TorrentSources: ObservableObject {
         cacheReady = Task { [weak store] in
             // Both native appear handlers run before this task. If startup
             // was incomplete we have no reliable list and skip housekeeping.
-            guard let keys = store?.state.sourceCacheKeys, !keys.isEmpty else { return }
-            store?.state.sourceCacheKeys = ""
-            await Task.detached(priority: .utility) {
+            guard !Task.isCancelled, let store, SwellStoreLifetime.active(store) else { return }
+            let keys = store.state.sourceCacheKeys
+            guard !keys.isEmpty else { return }
+            store.state.sourceCacheKeys = ""
+            let job = Task.detached(priority: .utility) {
                 SourceScan.trimCache(directory, protecting: keys, now: Date())
-            }.value
+            }
+            await withTaskCancellationHandler {
+                await job.value
+            } onCancel: { job.cancel() }
         }
         for source in sources { schedule(source) }
+    }
+
+    func stop(store: GUIStore) {
+        guard self.store === store else { return }
+        retireJobs()
+    }
+
+    private func retireJobs() {
+        store = nil
+        closing = nil
+        availability = nil
+        available = false
+        cacheReady?.cancel()
+        cacheReady = nil
+        for job in jobs.values { job.cancel() }
+        jobs.removeAll()
+        checking.removeAll()
+        snapshots.removeAll()
+        watchedFolders.removeAll()
     }
 
     func problem(for source: TorrentSource) -> String? {
@@ -882,7 +940,7 @@ final class TorrentSources: ObservableObject {
 
     private func schedule(_ source: TorrentSource) {
         stop(source.id)
-        guard source.enabled, store != nil else { return }
+        guard source.enabled, let store, SwellStoreLifetime.active(store) else { return }
         jobs[source.id] = Task { [weak self] in
             while !Task.isCancelled {
                 guard let delay = await self?.check(source) else { return }
@@ -894,6 +952,8 @@ final class TorrentSources: ObservableObject {
     private func submit(_ files: [SourceScan.Download], from source: TorrentSource,
                         store: GUIStore) async throws -> [String] {
         guard !files.isEmpty else { return [] }
+        try Task.checkCancellation()
+        guard self.store === store, SwellStoreLifetime.active(store) else { throw CancellationError() }
         guard store.state.pollActive else {
             throw SourceProblem("The transfer service is unavailable. Imports will be retried.")
         }
@@ -918,6 +978,7 @@ final class TorrentSources: ObservableObject {
             try Task.checkCancellation()
             addresses = try JSONEncoder().encode(["token": token])
         }
+        guard self.store === store, SwellStoreLifetime.active(store) else { throw CancellationError() }
         store.state.importResult = ""
         store.send(.importTransfers(sources: String(decoding: addresses, as: UTF8.self),
                                     folder: source.destination, policy: source.policy))
@@ -941,7 +1002,7 @@ final class TorrentSources: ObservableObject {
     private func check(_ source: TorrentSource) async -> Int? {
         guard let store else { return nil }
         await cacheReady?.value
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, self.store === store, SwellStoreLifetime.active(store) else { return nil }
         guard store.state.pollActive else { return 2 }
         guard checking.count < Self.concurrentChecks else { return 1 }
         let id = source.id
@@ -1110,9 +1171,10 @@ private struct SourceManager: View {
                 .font(.title2).foregroundStyle(source.enabled ? Color.accentColor : Color.secondary)
                 .frame(width: 26).accessibilityLabel(source.kind.rawValue)
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text(verbatim: source.title).font(.body.weight(.medium))
                         .lineLimit(1).truncationMode(.middle).help(source.title)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(source.paused ? "Starts paused" : "Starts automatically")
                         .foregroundStyle(.secondary).font(.callout).fixedSize()
                 }

@@ -63,11 +63,10 @@ extension FocusedValues {
 
     init(store: GUIStore, controls: TorrentLibraryControls, location: TorrentLocationFlow,
          torrents: [Torrent], selectedID: Int) {
-        let rows = controls.index.rows(torrents, order: controls.order, query: controls.query,
-                                      filter: controls.filter, group: controls.group, rules: controls.rules,
-                                      reversed: controls.reversed)
+        let rows = controls.visibleRows(torrents)
         selection = LibrarySelection(id: selectedID, rows: rows, total: torrents.count,
-                                     selected: controls.selected)
+                                     selected: controls.selected, libraryIDs: controls.index.torrentIDs,
+                                     matchingIDs: controls.index.matchingIDs)
         context = LibraryCommandContext(store: store, controls: controls, location: location,
                                         rows: rows, ids: selection.visible, torrents: torrents)
     }
@@ -93,6 +92,7 @@ extension FocusedValues {
     private let directions: Set<HistoryDirection>
     fileprivate let filter: LibraryFilter
     fileprivate let group: LibraryGroup
+    let smartCollections: SmartCollectionMenuState
     fileprivate let order: LibraryOrder
     fileprivate let reversed: Bool
     private let presentation: LibraryPresentation
@@ -104,13 +104,17 @@ extension FocusedValues {
     private let groups: [LibraryGroup: Int]
     private let presentationAvailable: Bool
     private let targets: [Target]
+    private let bandwidthState: String
+    fileprivate let undoTitle: String
+    fileprivate let undoRevision: Int
 
-    private struct Target: Equatable {
-        let id: Int
+    fileprivate struct Target: Equatable {
+        let identity: LibraryTransferIdentity
         let state, pendingAction, tags, priority, name: String
         let source, checking, hasFolder: Bool
+        let temporaryPauseUntil, temporaryLimitUntil, temporaryDownload, temporaryUpload: Int
         init(_ item: Torrent) {
-            id = item.id
+            identity = LibraryTransferIdentity(item)
             state = item.state
             pendingAction = item.pendingAction
             tags = item.tags
@@ -119,6 +123,41 @@ extension FocusedValues {
             source = !item.seedSource.isEmpty
             checking = item.canVerifyData
             hasFolder = !item.downloadDir.isEmpty
+            temporaryPauseUntil = item.timers.pauseUntil
+            temporaryLimitUntil = item.timers.limitUntil
+            temporaryDownload = item.timers.download
+            temporaryUpload = item.timers.upload
+        }
+    }
+
+    /// Keep only command-relevant values, in library order. Rapid updates
+    /// to counters can then reuse one batch across all three view readers.
+    struct Batch {
+        fileprivate let ids: Set<Int>
+        fileprivate let targets: [Target]
+        fileprivate let canPause, canResume: Bool
+
+        fileprivate init(_ ids: Set<Int>, in rows: [Torrent]) {
+            self.ids = ids
+            var targets = [Target]()
+            targets.reserveCapacity(ids.count)
+            var pause = false, resume = false
+            for offset in rows.indices where ids.contains(rows[offset].id) {
+                let item = rows[offset]
+                targets.append(Target(item))
+                pause = pause || item.canPause
+                resume = resume || item.canResumeFromMenu
+            }
+            self.targets = targets
+            canPause = pause
+            canResume = resume
+        }
+
+        func accepts(_ changed: [Int]?, from before: [Torrent], to after: [Torrent]) -> Bool {
+            guard let changed else { return false }
+            return changed.allSatisfy {
+                !ids.contains(after[$0].id) || Target(before[$0]) == Target(after[$0])
+            }
         }
     }
 
@@ -130,12 +169,16 @@ extension FocusedValues {
         self.rows = rows
         self.ids = ids
         settingsOpen = store.state.showSettings
+        bandwidthState = store.state.bandwidthState
+        undoTitle = store.state.undoTitle
+        undoRevision = store.state.undoRevision
         directions = controls.directions
         sidebarVisible = store.state.sidebarVisible
         activeTab = ids.isEmpty || (controls.tableLayout && controls.presentation == .list)
             ? nil : TransferTab(rawValue: store.state.detailTab)
         filter = controls.filter
         group = controls.group
+        smartCollections = SmartCollectionMenuState(controls)
         order = controls.order
         reversed = controls.reversed
         presentation = controls.presentation
@@ -148,11 +191,27 @@ extension FocusedValues {
         presentationAvailable = Self.canPresent(store, controls, location)
         canPauseAll = controls.index.canPause
         canResumeAll = controls.index.canResume
-        primary = ids.isEmpty ? nil : torrents.first { $0.id == store.state.selectedTorrentId }
+        primary = ids.isEmpty ? nil : controls.index.torrent(store.state.selectedTorrentId, in: torrents)
+        if ids.count > 64 {
+            let current = controls.index.represents(torrents)
+            let batch: Batch
+            if current, let prior = controls.index.menuBatch, prior.ids == ids {
+                batch = prior
+            } else {
+                batch = Batch(ids, in: torrents)
+                if current { controls.index.menuBatch = batch }
+            }
+            targets = batch.targets
+            canPause = batch.canPause
+            canResume = batch.canResume
+            canRemove = false
+            return
+        }
+        controls.index.menuBatch = nil
         let items: [Torrent]
         if ids.isEmpty { items = [] }
         else if ids.count == 1, let primary, ids.contains(primary.id) { items = [primary] }
-        else { items = torrents.filter { ids.contains($0.id) } }
+        else { items = controls.index.entries(ids, in: torrents) }
         targets = items.map(Target.init)
         canPause = items.contains(where: \.canPause)
         canResume = items.contains(where: \.canResumeFromMenu)
@@ -161,12 +220,14 @@ extension FocusedValues {
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.store === b.store && a.controls === b.controls && a.location === b.location &&
+        a.bandwidthState == b.bandwidthState && a.undoTitle == b.undoTitle && a.undoRevision == b.undoRevision &&
         a.sidebarVisible == b.sidebarVisible && a.activeTab == b.activeTab && a.directions == b.directions &&
         a.settingsOpen == b.settingsOpen && a.filter == b.filter && a.group == b.group && a.order == b.order && a.reversed == b.reversed &&
         a.tableLayout == b.tableLayout && a.presentation == b.presentation && a.compactRows == b.compactRows && a.hasQuery == b.hasQuery && a.labels == b.labels &&
         a.targets == b.targets && a.rows.count == b.rows.count && a.canPauseAll == b.canPauseAll &&
         a.canResumeAll == b.canResumeAll && a.primary?.id == b.primary?.id &&
-        a.counts == b.counts && a.groups == b.groups && a.presentationAvailable == b.presentationAvailable &&
+        a.counts == b.counts && a.groups == b.groups && a.smartCollections == b.smartCollections &&
+        a.presentationAvailable == b.presentationAvailable &&
         a.canPause == b.canPause && a.canResume == b.canResume && a.canRemove == b.canRemove
     }
 
@@ -174,7 +235,7 @@ extension FocusedValues {
         TransferSnapshot(store: store, controls: controls, location: location).context
     }
 
-    var isFiltered: Bool { filter != .all || group != .all || hasQuery }
+    var isFiltered: Bool { filter != .all || group != .all || hasQuery || smartCollections.selectedID != nil }
     var showingDetails: Bool { presentation != .list && !ids.isEmpty }
     var detailsTitle: String { showingDetails ? "Hide Details" : "Show Details" }
     var prefersResume: Bool { canResume && (!canPause || (ids.count == 1 && primary?.state == "waiting")) }
@@ -189,8 +250,8 @@ extension FocusedValues {
 
     var canReorder: Bool { order == .queue && !reversed && !isFiltered }
     static func canPresent(_ store: GUIStore, _ controls: TorrentLibraryControls, _ location: TorrentLocationFlow) -> Bool {
-        !store.state.showAddTorrent && !store.state.showRemoveConfirm && !controls.showSearch &&
-        controls.editor == nil && !location.busy
+        SwellStoreLifetime.active(store) && !store.state.showAddTorrent && !store.state.showRemoveConfirm && !controls.showSearch &&
+        controls.editor == nil && controls.collectionEditor == nil && !controls.showCommandPalette && !location.busy
     }
 
     var canPresent: Bool { Self.canPresent(store, controls, location) }
@@ -205,7 +266,9 @@ extension FocusedValues {
     }
 
     func show(_ tab: TransferTab) {
-        guard !ids.isEmpty, canPresent else { return }
+        guard !ids.isEmpty, canPresent, let primary, primary.id == store.state.selectedTorrentId,
+              current.ids.contains(primary.id),
+              selectedCommands.entries.contains(where: LibraryTransferIdentity(primary).matches) else { return }
         if controls.presentation == .list { controls.presentation = .split }
         tab.select(in: store)
     }
@@ -223,35 +286,40 @@ extension FocusedValues {
     }
 
     func toggleDetails() {
-        guard !ids.isEmpty else { return }
-        controls.presentation = showingDetails ? .list : .split
+        guard canPresent else { return }
+        let live = current
+        guard !live.ids.isEmpty else { return }
+        controls.presentation = live.showingDetails ? .list : .split
     }
 
     func togglePause() {
+        guard canPresent else { return }
         let resume = prefersResume
-        let valid = store.state.torrents.filter { ids.contains($0.id) && (resume ? $0.canResumeFromMenu : $0.canPause) }
+        let valid = selectedCommands.entries.filter { resume ? $0.canResumeFromMenu : $0.canPause }
         guard !valid.isEmpty else { return }
         store.send(.library(valid.map(\.id), resume ? "resume" : "pause"))
     }
 
     func remove() {
-        guard canRemove, canPresent, let id = ids.first,
-              store.state.torrents.contains(where: { $0.id == id && $0.canRevise }) else { return }
+        guard canRemove, canPresent, let item = selectedCommands.entries.first, item.canRevise else { return }
+        let id = item.id
         store.send(.showRemoveConfirm(torrentId: id))
     }
 
     func selectAll() {
+        guard canPresent else { return }
         // Re-evaluate the current filter. An equally sized set of matches can
         // change without invalidating the menu (for example during a search).
-        let visible = controls.index.rows(store.state.torrents, order: controls.order, query: controls.query,
-                                          filter: controls.filter, group: controls.group, rules: controls.rules,
-                                          reversed: controls.reversed)
+        let visible = controls.visibleRows(store.state.torrents)
         controls.select(Set(visible.map(\.id)), rows: visible, store: store)
     }
 
     var selectedCommands: LibraryCommands {
-        LibraryCommands(store: store, entries: store.state.torrents.filter { ids.contains($0.id) },
-                        controls: controls, location: location)
+        let expected = Set(targets.map(\.identity))
+        let current = controls.index.entries(ids, in: store.state.torrents)
+        let matches = current.count == ids.count && expected.count == ids.count &&
+            Set(current.map(LibraryTransferIdentity.init)) == expected
+        return LibraryCommands(store: store, entries: matches ? current : [], controls: controls, location: location)
     }
 }
 
@@ -300,6 +368,7 @@ struct LibraryFilterCommands: View {
         LibraryStatusPicker(controls: c, selected: context.filter, total: context.counts.values.reduce(0, +),
                             counts: context.counts)
         LibraryGroupPicker(controls: c, selected: context.group, labels: context.labels)
+        SmartCollectionMenu(controls: c, state: context.smartCollections)
         Button("Clear Filters", action: c.clearFilters).disabled(!context.isFiltered)
         Divider()
         LibrarySortCommands(controls: c, order: context.order, reversed: context.reversed,
@@ -330,12 +399,23 @@ struct TorrentMenuCommands: Commands {
             Button("Search Torrents…") { library?.search() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(library?.canPresent != true || library?.settingsOpen == true)
+            Divider()
+            Button("Back Up Library…") { LibraryBackup.export(store: store) }
+                .disabled(library?.canPresent != true || library?.settingsOpen == true)
+            Button("Restore Library…") { LibraryBackup.restore(store: store) }
+                .disabled(library?.canPresent != true || library?.settingsOpen == true)
         }
         CommandGroup(replacing: .help) {
             Button("Swell Help", action: TorrentHelpWindow.show)
                 .keyboardShortcut("?", modifiers: .command)
         }
         CommandGroup(after: .sidebar) {
+            Button("Command Palette…") { library?.openCommandPalette() }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(library?.canPresent != true || library?.settingsOpen == true)
+            Button("Activity…") { ActivityWindow.show(store) }
+                .disabled(library?.canPresent != true)
+            Divider()
             Button("Back") { library?.navigate(.back) }
                 .keyboardShortcut("[", modifiers: .command)
                 .disabled(library?.canNavigate(.back) != true)
@@ -400,6 +480,16 @@ struct TorrentMenuCommands: Commands {
                 .disabled(library?.canPauseAll != true || library?.canPresent != true)
             Button("Resume All") { store.send(.resumeAll) }
                 .disabled(library?.canResumeAll != true || library?.canPresent != true)
+            SwellProfiles.menu(store: store)
+                .disabled(library?.canPresent != true || library?.settingsOpen == true)
+            if let library, library.undoRevision > 0 {
+                Divider()
+                Button("Undo \(library.undoTitle)") {
+                    guard library.canPresent, store.state.undoRevision == library.undoRevision else { return }
+                    store.send(.library([], "undo", String(library.undoRevision)))
+                }
+                .disabled(!library.canPresent || library.settingsOpen)
+            }
         }
     }
 }

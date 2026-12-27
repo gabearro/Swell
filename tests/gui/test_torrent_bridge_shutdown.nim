@@ -153,6 +153,8 @@ proc testFinalTransfers(home, path: string) =
       gTorrents[^1].downloaded = 0
       gTorrents[^1].downloadedAtStart = 0
       gTorrents[^1].policy.seedRatio = 21
+      # This case isolates the final byte crossing an explicit ratio goal.
+      gTorrents[^1].policy.protectLastSeed = false
       when declared(SeedSourceKind): config.seedSource = sskFile
     let tc = newTorrentClient(TorrentMetainfo(info: info), config)
     tc.state = if id == 2: csSeeding else: csDownloading
@@ -209,6 +211,7 @@ proc testFinalTransfers(home, path: string) =
   let interim = gNextRevision
   doAssert interim > initial and gSavedRevision.load(moAcquire) < interim
   doAssert gTorrents[0].uploaded == 87 and gTorrents[0].clientActive
+  doAssert gTorrents[0].lastActivity > 0 and gTorrents[1].lastActivity > 0
   doAssert gTorrents[1].uploaded == 85 and not gTorrents[1].clientActive
   doAssert gTorrents[4].uploaded == 80 and gTorrents[5].uploaded == 80
   doAssert gTorrents[2].paused and not gTorrents[3].paused and gTorrents[3].status == tsQueued

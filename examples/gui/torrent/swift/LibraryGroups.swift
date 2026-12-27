@@ -188,8 +188,9 @@ struct LibraryRuleEditor: View {
 
 struct LibraryTagEditor: View {
     let count: Int
-    let apply: (String) -> Void
+    let apply: (String) -> Bool
     @LibraryState private var tag = ""
+    @LibraryState private var unavailable = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -198,11 +199,16 @@ struct LibraryTagEditor: View {
             TextField("Tag name", text: $tag)
             Text("Use up to 64 characters without commas. Tags appear in the Groups menu.")
                 .font(.callout).foregroundStyle(.secondary)
+            if unavailable {
+                Text("A transfer changed or was removed. Close this sheet and select the transfers again.")
+                    .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Add Tag") {
-                    if let name = LibraryGroup.cleanLabel(tag) { apply(name); dismiss() }
+                    guard let name = LibraryGroup.cleanLabel(tag) else { return }
+                    if apply(name) { dismiss() } else { unavailable = true }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(LibraryGroup.cleanLabel(tag) == nil)

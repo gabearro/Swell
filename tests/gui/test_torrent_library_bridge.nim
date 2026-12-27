@@ -174,6 +174,7 @@ proc quietSeeds() =
   discard gCommandQueue.drainAll()
   gRuntime.publishedCount = gTorrents.len
   gTorrents[1].policy.seedMinutes = 10
+  gTorrents[1].policy.protectLastSeed = false
   gTorrents[1].policy.seededSeconds = 59
   gTorrents[1].lastSeedTick = 100
   gDirtyMask = 0
@@ -229,8 +230,9 @@ proc policyTests() =
   let endCommands = gCommandQueue.drainAll()
   doAssert endCommands.len == 1 and endCommands[0].config.downloadBandwidth == 3 * 1_048_576
   doAssert gRuntime.activeProfile.name.len == 0 and gDownloadBandwidth == "3"
+  let originalLimit = downloadSlots()
   issue(tagSaveSettings, [input(fldMaxConcurrent, "-1"), input(fldScheduleRules, "[]")])
-  doAssert gRuntime.settingsError.len > 0 and downloadSlots() == 0
+  doAssert gRuntime.settingsError.len > 0 and downloadSlots() == originalLimit
   issue(tagSaveSettings, [input(fldMaxConcurrent, "2"), input(fldScheduleRules, "[]")])
   doAssert gRuntime.settingsError.len == 0 and downloadSlots() == 2
   doAssert updateTags("Work,Été", "work,été,New") == "Work,Été,New"
@@ -265,7 +267,7 @@ proc queueTests() =
   library("0,2", "addTag", "Linux,Ubuntu")
   library("0,2", "removeTag", "LINUX")
   library("0", "limits", """{"downloadLimit":50,"uploadLimit":10}""")
-  library("0,2", "limits", """{"seedRatio":1.25,"seedMinutes":10}""")
+  library("0,2", "limits", """{"seedRatio":1.25,"seedMinutes":10,"protectLastSeed":false}""")
   library("0,2", "limits", """{"seedRatio":-1,"uploadLimit":500}""")
   doAssert gTorrents[0].policy.uploadLimit == 10 and gTorrents[2].policy.uploadLimit == 0
   doAssert gTorrents[0].policy.seedMinutes == 10 and gTorrents[2].policy.seedRatio == 1.25
@@ -297,14 +299,17 @@ proc queueTests() =
   gTorrents[2].wantedBytes = 100
   gTorrents[2].wantedProgress = 1
   doAssert gTorrents[2].ratio == 1.25
-  doAssert serviceSeeding(802)
-  doAssert gCommandQueue.drainAll()[0].pauseIds == @[2]
+  doAssert not serviceSeeding(802)
+  let check = gCommandQueue.drainAll()[0].seedChecks[0]
+  doAssert check.id == 2 and not check.full and not gTorrents[2].pausePending
+  delivery(UiEvent(kind: uiSeedCheck, torrentId: 2, seedCheck: check, boolParam: true))
+  doAssert gTorrents[2].pausePending and gTorrents[2].policy.seedGoalMet
   echo "PASS: stable queue preemption and restore, bulk edits, slot release, seeding goals and sleep gaps"
 
 proc seedExistingFiles() =
   reset()
   discard registerTorrent("Existing", "", false, @[], torrentPath = "disk.torrent",
-    policy = TransferPolicy(priority: "normal", seedRatio: 1.25))
+    policy = TransferPolicy(priority: "normal", seedRatio: 1.25, protectLastSeed: false))
   discard gCommandQueue.drainAll()
   gTorrents[0].totalSize = 100
   delivery(UiEvent(kind: uiCompleted, torrentId: 0,
@@ -401,6 +406,19 @@ proc originalSeeds() =
     doAssert startCommand(gTorrents[1]).config.seedSource == sskFolder
     gTorrents[0].status = tsQueued
     doAssert not needsDownloadSlot(gTorrents[0])
+    let opening = issue(tagLibraryCommand, [input(fldLibraryIds, "0,1"),
+        input(fldLibraryOperation, "resume")])
+    let display = parseJson(opening.stringValue(fldTorrents))
+    for row in display:
+      doAssert row["state"].getStr == "checking" and row["openingSource"].getBool
+    doAssert display.len == 2
+    var restored = TorrentState(status: tsDownloading, pieceCount: 8, progress: 1, openingSource: true)
+    doAssert restored.displayedState(0) == "checking"
+    restored.progress = 0.75
+    doAssert restored.displayedState(0) == "downloading"
+    restored.wantedBytes = 1024
+    restored.wantedProgress = 1
+    doAssert restored.displayedState(0) == "checking"
     reset()
     seed.delete("seedSource")
     doAssert not restoreTorrentEntry(seed)
@@ -642,6 +660,17 @@ proc historySelection() =
   doAssert gDetailTab == 0
   issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 0), input(fldDetailTab, -2)])
   doAssert gSelectedTorrentId == 0 and gDetailTab == 0
+  issue(tagReadPieceLayout, [input(fldSelectedTorrentId, 2), input(fldDetailTab, 4)])
+  doAssert gSelectedTorrentId == 0 and gDetailTab == 0
+  doAssert gSelectedTorrentIdAtomic.load(moAcquire) == 0
+  issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 1), input(fldDetailTab, 4)])
+  let stale = issue(tagReadPieceLayout, [input(fldSelectedTorrentId, 0), input(fldDetailTab, 4)])
+  doAssert gSelectedTorrentId == 1 and gDetailTab == 4 and stale.statePatch.len == 0
+  gFiles.add((0, "another file", 32.0, 0.25, "normal", 0.0))
+  let empty = issue(tagSelectTorrent, [input(fldSelectedTorrentId, -1), input(fldDetailTab, 0)])
+  doAssert gFiles.len == 0 and gSelectedTorrentId == -1
+  for id in [fldFiles, fldPeers, fldTrackers]:
+    doAssert empty.stringValue(id) == "[]"
   echo "PASS: navigation restores the transfer and tab in one patch, rejects missing targets"
 
 proc appendPatches() =
@@ -768,6 +797,7 @@ proc batchPressure() =
 
 proc unlimitedPressure() =
   reset()
+  gRuntime.maxConcurrent = "0"
   doAssert downloadSlots() == 0
   for _ in 1 ..< MailboxMaxCapacity:
     doAssert gCommandQueue.send(BridgeCommand(kind: cmdReadMetadata))

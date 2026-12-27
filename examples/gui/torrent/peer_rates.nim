@@ -12,6 +12,9 @@ type
     downloaded, uploaded: int64
     traffic: PeerTraffic
     seen: float
+    # A payload burst between heartbeats belongs to this connection only.
+    # Clearing history or opting out invalidates its recording generation.
+    burstSession: int64
   PeerRates* = object
     # Generations are unique within one running TorrentClient. A new run
     # starts with a new table even when it reuses a library ID.
@@ -44,10 +47,20 @@ proc sample(p: var Previous, downloaded, uploaded: int64,
   p.seen = now
   p.traffic
 
+proc samplePeerInterval*(rates: var PeerRates, generation: uint32, downloaded, uploaded: int64,
+                         restored: bool, session: int64, interim: bool):
+                         tuple[traffic: PeerTraffic, active: bool] {.inline.} =
+  let p = addr rates.peers.mgetOrPut(generation, Previous())
+  result.traffic = p[].sample(downloaded, uploaded, rates.stamp, rates.elapsed, rates.weight, restored)
+  # The live flags cover this read only. The optional archive observes
+  # activity once per heartbeat, including bytes seen by an interim read.
+  if session > 0:
+    result.active = p.burstSession == session or result.traffic.receiving or result.traffic.sending
+    p.burstSession = if interim and result.active: session else: 0'i64
+
 proc samplePeer*(rates: var PeerRates, generation: uint32, downloaded, uploaded: int64,
                  restored = false): PeerTraffic =
-  rates.peers.mgetOrPut(generation, Previous()).sample(downloaded, uploaded,
-    rates.stamp, rates.elapsed, rates.weight, restored)
+  rates.samplePeerInterval(generation, downloaded, uploaded, restored, 0, false).traffic
 
 proc currentPeer*(rates: PeerRates, generation: uint32): PeerTraffic =
   rates.peers.getOrDefault(generation).traffic

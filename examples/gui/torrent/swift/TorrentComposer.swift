@@ -818,6 +818,137 @@ private struct ComposerFileList: View {
     }
 }
 
+/// The bridge retains the URLs and issues a new ticket when the verified
+/// identity or tracker proposal changes. This sheet only needs display hosts.
+struct DuplicateReview: Decodable, Equatable {
+    let ticket, id: Int
+    let hosts: [String]
+    let privateTorrent, verified: Bool
+
+    static func read(_ raw: String) -> Self? {
+        guard !raw.isEmpty,
+              let value = try? JSONDecoder().decode(Self.self, from: Data(raw.utf8)),
+              value.ticket > 0 else { return nil }
+        return value
+    }
+
+    enum Choice: String, Encodable { case show, resume, merge, locate, cancel }
+
+    private struct Answer: Encodable {
+        let ticket: Int
+        let choice: Choice
+        let folder: String?
+    }
+
+    func offersMerge(_ item: Torrent) -> Bool {
+        item.id == id && verified && !privateTorrent && !item.protocolPrivate && !hosts.isEmpty
+    }
+
+    func answer(_ choice: Choice, in state: GUIState, target: LibraryTransferIdentity?,
+                folder: URL? = nil) -> GUIAction? {
+        guard state.showAddTorrent, Self.read(state.duplicateInfo) == self else { return nil }
+        if choice != .cancel {
+            guard let target, let item = state.torrents.first(where: { $0.id == id }),
+                  target.matches(item) else { return nil }
+            if choice != .show {
+                guard item.canRevise, !item.openingSource else { return nil }
+                switch choice {
+                case .merge: guard offersMerge(item) else { return nil }
+                case .resume: guard item.canResumeFromMenu else { return nil }
+                case .locate: guard verified, folder?.isFileURL == true else { return nil }
+                default: return nil
+                }
+            }
+        }
+        let reply = Answer(ticket: ticket, choice: choice, folder: choice == .locate ? folder?.path : nil)
+        guard let data = try? JSONEncoder().encode(reply) else { return nil }
+        return .library([], "duplicate", String(decoding: data, as: UTF8.self))
+    }
+}
+
+private struct DuplicateTransferSheet: View {
+    let store: GUIStore
+    let review: DuplicateReview
+    let item: Torrent?
+    @EnvironmentObject private var panels: TorrentPanels
+
+    private func resolve(_ choice: DuplicateReview.Choice, folder: URL? = nil) {
+        guard SwellStoreLifetime.active(store),
+              let action = review.answer(choice, in: store.state, target: item.map(LibraryTransferIdentity.init),
+                                         folder: folder) else { return }
+        store.send(action)
+    }
+
+    private func locate() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.title = "Use Existing Files"
+        panel.prompt = "Check Files"
+        panel.message = "Choose the folder containing the existing download. Swell will check the files in place."
+        panels.present(panel) { url in resolve(.locate, folder: url) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let item {
+                TorrentSourceSummary(name: item.name, path: item.downloadDir, symbol: "folder")
+                if review.offersMerge(item) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Additional Trackers").font(.headline)
+                            Spacer()
+                            Button(review.hosts.count == 1 ? "Merge Tracker" : "Merge \(review.hosts.count) Trackers") {
+                                resolve(.merge)
+                            }
+                            .disabled(!item.canRevise || item.openingSource)
+                        }
+                        ScrollView {
+                            Text(verbatim: review.hosts.joined(separator: "\n"))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 80)
+                        .fixedSize(horizontal: false, vertical: true)
+                        Text("Announcing to these trackers shares your IP address and this torrent’s info hash.")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+                } else {
+                    Text(review.privateTorrent || item.protocolPrivate
+                         ? "Swell keeps the original trackers for private torrents."
+                         : review.verified ? "The original transfer already has these files in its list."
+                         : "File and tracker options require verified metadata.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("This transfer is no longer in the library. Close the review and add it again.")
+            }
+            if !store.state.addError.isEmpty {
+                Text(verbatim: store.state.addError).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 10) {
+                if let item, review.verified {
+                    Button("Use Existing Files…", action: locate)
+                        .disabled(!item.canRevise || item.openingSource)
+                }
+                Spacer()
+                Button("Cancel") { resolve(.cancel) }.keyboardShortcut(.cancelAction)
+                if let item {
+                    if item.canResumeFromMenu { Button("Resume") { resolve(.resume) } }
+                    Button("Show Existing") { resolve(.show) }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding([.horizontal, .bottom], 20)
+    }
+}
+
 struct TorrentComposer: View {
     @ObservedObject var store: GUIStore
     @StateObject private var panels = TorrentPanels()
@@ -844,29 +975,35 @@ struct TorrentComposer: View {
     }
 
     var body: some View {
+        let duplicate = DuplicateReview.read(store.state.duplicateInfo)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: creating ? "doc.badge.plus" : readOnly ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                Image(systemName: duplicate != nil ? "doc.on.doc" : creating ? "doc.badge.plus" : readOnly ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
                     .font(.system(size: 28, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(Color.accentColor)
                     .accessibilityHidden(true)
-                Text(title)
+                Text(duplicate != nil ? "Already in Library" : title)
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Picker("Torrent action", selection: $creating) {
-                    Text("Add").tag(false).help("Add a torrent file or magnet link")
-                    Text("Create").tag(true).help("Create a torrent from a file or folder")
+                if duplicate == nil {
+                    Picker("Torrent action", selection: $creating) {
+                        Text("Add").tag(false).help("Add a torrent file or magnet link")
+                        Text("Create").tag(true).help("Create a torrent from a file or folder")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .disabled(creator.busy)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .disabled(creator.busy)
             }
             .padding(20)
 
-            if creating {
+            if let duplicate {
+                DuplicateTransferSheet(store: store, review: duplicate,
+                    item: store.state.torrents.first { $0.id == duplicate.id })
+            } else if creating {
                 TorrentCreationForm(creator: creator, close: close, review: openCreatedFile)
             } else {
                 addContent
@@ -877,7 +1014,7 @@ struct TorrentComposer: View {
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .environmentObject(panels)
         .onChange(of: source, initial: true) { _, value in
-            if !creating { review.changeSource(value, in: store) }
+            if !creating && duplicate == nil { review.changeSource(value, in: store) }
         }
         .onChange(of: store.state.addPreviewSource) { _, _ in review.acceptResponse(in: store) }
         .onChange(of: store.state.addPreviewJSON) { _, _ in review.acceptResponse(in: store) }

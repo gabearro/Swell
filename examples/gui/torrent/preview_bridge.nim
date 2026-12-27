@@ -24,7 +24,7 @@ type
   PlaybackRead = object
     token, id, file, length, rate: int
     offset: int64
-    binary: bool
+    binary, verifiedOnly: bool
 
 proc sourcePreview(cmd: BridgeCommand): PreparedSource {.gcsafe.} =
   new(result)
@@ -117,6 +117,7 @@ proc previewTask(service: MetadataPreview, cmd: BridgeCommand): CpsVoidFuture {.
                          metadataGeneration: cmd.metadataGeneration, text: cmd.text)
   try:
     let source = await spawnBlocking(proc(): PreparedSource {.gcsafe.} = sourcePreview(cmd))
+    let resolvingMagnet = cmd.boolParam and source.meta == nil
     if service.generation == cmd.metadataGeneration and not gClosingNetwork and source.meta == nil:
       await previewMagnet(service, cmd, source)
     if source.meta != nil and service.generation == cmd.metadataGeneration and not gClosingNetwork:
@@ -125,6 +126,12 @@ proc previewTask(service: MetadataPreview, cmd: BridgeCommand): CpsVoidFuture {.
       response.text2 = move formatted
       response.expectedLayout = source.meta.info.magnetCacheKey
       response.protocol.isPrivate = source.meta.info.isPrivate
+      # Only a successful first resolution establishes the exact source.
+      # A cache hit verifies the file list, never a new URI's tracker.
+      response.freshPrivateMagnet = response.protocol.isPrivate and resolvingMagnet and
+        not cmd.originalPrivateMagnet
+      if not response.protocol.isPrivate and not cmd.boolParam:
+        response.trackerTiers = publicSuggestions(originalTiers(source.meta.announce, source.meta.announceList))
       (response.hashV1, response.hashV2) = verifiedAliases(source.meta.info)
   except CatchableError as err:
     response.text3 = err.msg
@@ -160,6 +167,7 @@ proc playbackRead(text: string): PlaybackRead =
   result.length = data{"length"}.getInt(-1)
   result.offset = data{"offset"}.getBiggestInt(-1)
   result.rate = data{"rate"}.getInt(0)
+  result.verifiedOnly = data{"verifiedOnly"}.getBool(false)
   if result.token < 0 or result.id < 0 or result.file < 0 or result.length notin 0..65536 or
      result.offset < 0 or result.rate notin 0..1_000_000_000:
     raise newException(ValueError, "Invalid media range.")
@@ -190,22 +198,25 @@ when declared(readPlayback) and declared(setPlaybackWindow):
       if req.length > 0:
         if tc == nil or tc.state notin {csDownloading, csSeeding}:
           raise newException(ValueError, "Resume this transfer to play its media.")
-        # Refresh the deadline once per advance through the window or on
-        # seek, instead of re-running the scheduler for every 64 KiB read.
-        let rate = if req.rate == 0: 1_048_576'i64 else: req.rate.int64
-        let span = clamp(rate * 20, 2_097_152'i64, 33_554_432'i64)
-        # A jump inside the old window (especially to a small file's
-        # trailer) must not wait behind all its earlier missing pieces.
-        let jumpAhead = req.offset > service.nextOffset and req.offset - service.nextOffset > 65_536
-        if service.current != tc or service.file != req.file or service.rate != req.rate or jumpAhead or
-            req.offset < service.anchor or req.offset - service.anchor >= span div 4:
-          await tc.prioritizePlayback(req.file, req.offset, span, rate)
-          service.current = tc
-          service.anchor = req.offset
-          service.file = req.file
-          service.rate = req.rate
-          if generation != service.generation or gClosingNetwork: return
-        service.nextOffset = req.offset + min(req.length.int64, high(int64) - req.offset)
+        # Quick Look samples an already verified prefix. Looking at a
+        # file must not start a streaming window or reprioritize pieces.
+        if not req.verifiedOnly:
+          # Refresh the deadline once per advance through the window or on
+          # seek, instead of re-running the scheduler for every 64 KiB read.
+          let rate = if req.rate == 0: 1_048_576'i64 else: req.rate.int64
+          let span = clamp(rate * 20, 2_097_152'i64, 33_554_432'i64)
+          # A jump inside the old window (especially to a small file's
+          # trailer) must not wait behind all its earlier missing pieces.
+          let jumpAhead = req.offset > service.nextOffset and req.offset - service.nextOffset > 65_536
+          if service.current != tc or service.file != req.file or service.rate != req.rate or jumpAhead or
+              req.offset < service.anchor or req.offset - service.anchor >= span div 4:
+            await tc.prioritizePlayback(req.file, req.offset, span, rate)
+            service.current = tc
+            service.anchor = req.offset
+            service.file = req.file
+            service.rate = req.rate
+            if generation != service.generation or gClosingNetwork: return
+          service.nextOffset = req.offset + min(req.length.int64, high(int64) - req.offset)
         let pending = tc.readPlayback(req.file, req.offset, req.length)
         service.pendingRead = pending
         let bytes = await pending
