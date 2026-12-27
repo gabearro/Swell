@@ -4,60 +4,122 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  openssl:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: stable
-      - name: Show stable toolchain and check release architecture
+      - name: Identify the Apple toolchain
+        id: apple
         run: |
-          nim --version
-          nimble --version
+          test "$(uname -m)" = arm64
+          sdk=$(xcrun --sdk macosx --show-sdk-build-version)
+          compiler=$(clang --version | shasum -a 256 | cut -c1-16)
+          id="$sdk-$compiler"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Cache static OpenSSL for macOS 14
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/openssl
+          key: openssl-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.apple.outputs.id }}-${{ hashFiles('scripts/build_openssl.sh') }}
+      - name: Verify or build static OpenSSL
+        run: |
+          dest="$RUNNER_TEMP/openssl"
+          if [[ -f "$dest/contents.sha256" ]] && (cd "$dest" && shasum -a 256 -c contents.sha256); then
+            echo "Reusing verified OpenSSL libraries."
+          else
+            if [[ -d "$dest" ]]; then mv "$dest" "$dest.invalid"; fi
+            bash scripts/build_openssl.sh "$dest"
+            (cd "$dest" && shasum -a 256 libssl.a libcrypto.a LICENSE.txt > contents.sha256)
+          fi
+          test -s "$dest/LICENSE.txt"
+          for file in libssl.a libcrypto.a; do
+            test "$(lipo -archs "$dest/$file")" = arm64
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openssl-macOS-arm64
+          path: ${{ runner.temp }}/openssl/
+          if-no-files-found: error
+
+  test:
+    needs: openssl
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: nim
+            shard: "1/3"
+          - suite: nim
+            shard: "2/3"
+          - suite: nim
+            shard: "3/3"
+          - suite: interface
+          - suite: package
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-cps
+        with:
+          publish-packages: ${{ matrix.suite == 'package' }}
+          # Only test jobs can reuse C objects. Compile the release bridge afresh.
+          objects: ${{ matrix.suite != 'package' && format('{0}-{1}', matrix.suite, matrix.shard) || '' }}
+      - name: Check the release architecture and Swift toolchain
+        run: |
           swift --version
           test "$(uname -m)" = arm64
-      - name: Install locked dependencies
+      - uses: actions/download-artifact@v8
+        with:
+          name: openssl-macOS-arm64
+          path: ${{ runner.temp }}/openssl
+      - name: Use this run's static libraries
         run: |
-          bash .github/install-locked.sh
-      - name: Build static OpenSSL for macOS 14
-        run: |
-          bash scripts/build_openssl.sh "$RUNNER_TEMP/openssl"
+          (cd "$RUNNER_TEMP/openssl" && shasum -a 256 -c contents.sha256)
           echo "CPS_OPENSSL_STATIC_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
       - name: Run Nim and CLI tests
+        if: matrix.suite == 'nim'
+        env:
+          CPS_TEST_SHARD: ${{ matrix.shard }}
         run: nimble test -y
       - name: Build the locked GUI generator
+        if: matrix.suite != 'nim'
         run: |
           nim c -d:release --out:"$RUNNER_TEMP/gui" scripts/generate_gui.nim
           echo "GUI_CLI=$RUNNER_TEMP/gui" >> "$GITHUB_ENV"
       - name: Run Swift and native menu tests
+        if: matrix.suite == 'interface'
         run: bash tests/gui/run_swift_tests.sh
       - name: Run remote control and WebKit tests on loopback
+        if: matrix.suite == 'interface'
         run: bash tests/gui/run_remote_tests.sh --web
       - name: Verify Sparkle and test update controls in an isolated app
-        if: github.repository == 'gabearro/Swell'
+        if: matrix.suite == 'package' && github.repository == 'gabearro/Swell'
         run: |
           export SWELL_SPARKLE_DIR="$RUNNER_TEMP/sparkle"
           bash scripts/fetch_sparkle.sh "$SWELL_SPARKLE_DIR"
           bash tests/gui/run_swell_update_tests.sh
           echo "SWELL_SPARKLE_DIR=$SWELL_SPARKLE_DIR" >> "$GITHUB_ENV"
       - name: Build and verify the archived app with a disposable library
+        if: matrix.suite == 'package'
         env:
           CPS_WEBTORRENT: "1"
         run: |
           bash scripts/build_macos.sh
           bash scripts/package_macos.sh
       - name: Test release signing and rejection of altered downloads
-        if: github.repository == 'gabearro/Swell'
+        if: matrix.suite == 'package' && github.repository == 'gabearro/Swell'
         run: bash tests/gui/run_swell_feed_tests.sh out/Swell.app
       - uses: actions/upload-artifact@v7
+        if: matrix.suite == 'package'
         with:
           name: Swell-macOS-arm64
           path: |
@@ -65,6 +127,9 @@ jobs:
             out/Swell-macOS-arm64.zip.sha256
           if-no-files-found: error
           compression-level: 0
+      - name: Show compiler cache statistics
+        if: always() && env.CCACHE_DIR != ''
+        run: ccache --show-stats
 
   release:
     needs: test

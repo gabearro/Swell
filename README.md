@@ -996,8 +996,28 @@ For local development checks, start from a checkout without
 sibling CPS projects, follow [Install dependencies](#install-dependencies)
 and leave `GUI_CLI` unset. This exercises the revisions in `nimble.lock`.
 The Nim command includes the offline CLI tests. [CI](.github/workflows/ci.yml)
-also builds [static OpenSSL](#build-a-distributable-zip) before the tests
-and verifies the archived application afterwards.
+restores or builds [static OpenSSL](#build-a-distributable-zip) once and
+shares it with the test jobs. The Mac runners try the Homebrew bottle for Nim and
+fall back to the standard installer if it differs from the stable channel.
+Three groups run the Nim and CLI tests alongside the interface tests and
+the app build. Signing the update and publishing it require all five jobs
+to pass.
+
+CI caches the installed Nimble packages and registry index by OS,
+architecture, tool versions, manifest, lockfile and setup files. Each job
+verifies the cached files and regenerates its paths. An incomplete restore
+falls back to a clean install. Test jobs also use [ccache](https://ccache.dev/)
+for C compilation, with a 96 MB limit per job and separate caches for each
+platform, compiler and test group. Every selected test runs on a cache hit.
+The static OpenSSL build is keyed by its pinned build script, architecture,
+macOS SDK and Clang version. Jobs check the library hashes before linking.
+The release bridge compiles from scratch. The signed app, Sparkle signing
+tools and keys stay out of the caches. **Run workflow** in GitHub Actions
+repeats the tests and packaging without publishing a preview.
+
+To repeat one group, use its one-based index and group count, for example
+`CPS_TEST_SHARD=2/3 nimble test`. This runs tests 2, 5, 8 and so on. Leave
+the selector unset to run the full suite.
 
 ```sh
 nimble test
