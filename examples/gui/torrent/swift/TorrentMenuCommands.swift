@@ -90,6 +90,7 @@ extension FocusedValues {
     let settingsOpen: Bool
     let sidebarVisible: Bool
     let activeTab: TransferTab?
+    private let directions: Set<HistoryDirection>
     fileprivate let filter: LibraryFilter
     fileprivate let group: LibraryGroup
     fileprivate let order: LibraryOrder
@@ -129,6 +130,7 @@ extension FocusedValues {
         self.rows = rows
         self.ids = ids
         settingsOpen = store.state.showSettings
+        directions = controls.directions
         sidebarVisible = store.state.sidebarVisible
         activeTab = ids.isEmpty || (controls.tableLayout && controls.presentation == .list)
             ? nil : TransferTab(rawValue: store.state.detailTab)
@@ -159,7 +161,7 @@ extension FocusedValues {
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.store === b.store && a.controls === b.controls && a.location === b.location &&
-        a.sidebarVisible == b.sidebarVisible && a.activeTab == b.activeTab &&
+        a.sidebarVisible == b.sidebarVisible && a.activeTab == b.activeTab && a.directions == b.directions &&
         a.settingsOpen == b.settingsOpen && a.filter == b.filter && a.group == b.group && a.order == b.order && a.reversed == b.reversed &&
         a.tableLayout == b.tableLayout && a.presentation == b.presentation && a.compactRows == b.compactRows && a.hasQuery == b.hasQuery && a.labels == b.labels &&
         a.targets == b.targets && a.rows.count == b.rows.count && a.canPauseAll == b.canPauseAll &&
@@ -192,6 +194,15 @@ extension FocusedValues {
     }
 
     var canPresent: Bool { Self.canPresent(store, controls, location) }
+
+    func canNavigate(_ direction: HistoryDirection) -> Bool {
+        canPresent && directions.contains(direction)
+    }
+
+    func navigate(_ direction: HistoryDirection) {
+        guard canPresent else { return }
+        controls.navigate(direction, store: store)
+    }
 
     func show(_ tab: TransferTab) {
         guard !ids.isEmpty, canPresent else { return }
@@ -325,6 +336,13 @@ struct TorrentMenuCommands: Commands {
                 .keyboardShortcut("?", modifiers: .command)
         }
         CommandGroup(after: .sidebar) {
+            Button("Back") { library?.navigate(.back) }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(library?.canNavigate(.back) != true)
+            Button("Forward") { library?.navigate(.forward) }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(library?.canNavigate(.forward) != true)
+            Divider()
             Button(library?.sidebarVisible == false ? "Show Sidebar" : "Hide Sidebar") {
                 store.send(.toggleSidebar)
             }

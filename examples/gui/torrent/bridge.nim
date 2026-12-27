@@ -62,6 +62,7 @@ import cps/io/tcp
 import cps/io/timeouts
 import cps/io/nat
 import ./port_mapping
+import ./listener_reachability
 import cps/bittorrent/utp_stream
 import cps/bittorrent/utils
 # completion_folders uses anyIt with either version of the magnet parser.
@@ -280,6 +281,7 @@ const
   tagPauseAll = actionTagFor("PauseAll")
   tagResumeAll = actionTagFor("ResumeAll")
   tagSelectTorrent = actionTagFor("SelectTorrent")
+  tagNavigateTransfer = actionTagFor("NavigateTransfer")
   tagSetDetailTab = actionTagFor("SetDetailTab")
   tagShowAddTorrent = actionTagFor("ShowAddTorrent")
   tagHideAddTorrent = actionTagFor("HideAddTorrent")
@@ -437,6 +439,9 @@ const
   # 105 is the native form's removal target.
   fldWebTorrentEnabled = 106'u16
   fldWebTorrentAvailable = 107'u16
+  fldNatIpv6Firewall = 108'u16
+  fldNatInbound4 = 109'u16
+  fldNatInbound6 = 110'u16
 
 const
   dmTorrents = 1'u32 shl 0
@@ -1155,6 +1160,9 @@ var
   gSharedBandwidthLimiter: BandwidthLimiter
   gNatMgr: NatManager
   gPortMapping: PortMappingControl
+  gListenerEvidence: ListenerEvidence
+  gLastReach: PeerReachability
+  gLastMapping: MappingStatus
 
   gClientRuns: Table[int, CpsVoidFuture]
   gMagnetWrites: Table[int, CpsVoidFuture]
@@ -2495,6 +2503,7 @@ proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: 
   # Opening a tab must not reset its baseline or consume a payload sample.
   result.at = now
   if refresh: rates.beginSample(now)
+  let observedAt = if refresh: epochTime() else: 0.0
   for peer in client.activePeers:
     if peer.amInterested:
       inc metrics.interested
@@ -2508,6 +2517,7 @@ proc readPeerCounters(rates: var PeerRates, client: TorrentClient, totalPieces: 
       inc result.tcp
     var traffic: PeerTraffic
     if refresh:
+      if peer.inbound: gListenerEvidence.observe(peer, observedAt)
       let restored = when compiles(peer.reconnectedAt): peer.reconnectedAt > 0 else: false
       traffic = rates.samplePeer(peer.connGeneration, peer.bytesDownloaded, peer.bytesUploaded, restored)
     else:
@@ -3915,6 +3925,18 @@ proc scheduleStop(queue: TransferCommands, id: int, remove: bool, removedHash: s
 include ./location_bridge
 include ./preview_bridge
 
+proc publishReachability(force = false) =
+  if gClosingNetwork or gLastMapping.protocol.len == 0: return
+  let paths = gListenerEvidence.reachability(epochTime())
+  if not force and paths == gLastReach: return
+  gLastReach = paths
+  var snapshot: ref MappingStatus
+  new(snapshot)
+  snapshot[] = gLastMapping
+  snapshot.inbound4 = paths[ipv4Peers].peerSummary
+  snapshot.inbound6 = paths[ipv6Peers].peerSummary
+  pushEvent(UiEvent(kind: uiNatStatus, mapping: snapshot))
+
 proc maintenanceLoop(queue: TransferCommands): CpsVoidFuture {.cps.} =
   ## Sample disk checks and flush pending session changes once a second.
   var previousError = ""
@@ -3931,6 +3953,7 @@ proc maintenanceLoop(queue: TransferCommands): CpsVoidFuture {.cps.} =
     queue.sampleLocation()
     when declared(newLsdDispatcher): releaseIdleDiscovery()
     gPortMapping.refresh()
+    publishReachability()
     if gPendingSessionSave.count.load(moAcquire) > 0:
       let problem = await spawnBlocking(proc(): string {.gcsafe.} =
         flushSessionSave()
@@ -3985,12 +4008,18 @@ proc updatePendingLimits(queue: TransferCommands, config: ClientConfig) =
 
 proc publishMapping(status: MappingStatus) =
   if gClosingNetwork: return
-  var snapshot: ref MappingStatus
-  new(snapshot)
-  snapshot[] = status
+  let now = epochTime()
+  gListenerEvidence.setWanAddress(status.externalIp, now)
+  if status.tcp != gLastMapping.tcp or status.gateway != gLastMapping.gateway:
+    gListenerEvidence.invalidate(ipv4Peers, mpTcp, now)
+  if status.udp != gLastMapping.udp or status.gateway != gLastMapping.gateway:
+    gListenerEvidence.invalidate(ipv4Peers, mpUdp, now)
+  if status.ipv6Firewall != gLastMapping.ipv6Firewall:
+    for proto in MappingProto: gListenerEvidence.invalidate(ipv6Peers, proto, now)
+  gLastMapping = status
   logBridge "[NAT] " & status.protocol & " TCP " & status.tcp & " UDP " & status.udp &
     " " & status.detail
-  pushEvent(UiEvent(kind: uiNatStatus, mapping: snapshot))
+  publishReachability(force = true)
 
 proc attachPortMapping(manager: NatManager) =
   # Update both views on the owning reactor. A client scanning disk may
@@ -4003,6 +4032,26 @@ proc attachPortMapping(manager: NatManager) =
       client.config.sharedNatMgr = manager
       client.natMgr = manager
 
+proc recordBinding(bindings: var ListenerBindings, proto: MappingProto, fd: SocketHandle) =
+  # Resolve the address families once, on a listener change. Do not query
+  # socket options or network routes in the per-peer sampling loop.
+  try:
+    let domain = fd.getSockDomain()
+    if domain == nativesockets.AF_INET6:
+      let (address, _) = fd.getLocalAddr(domain)
+      let dual = address == "::" and
+        fd.getSockOptInt(toInt(nativesockets.IPPROTO_IPV6), posix.IPV6_V6ONLY) == 0
+      bindings.paths[ipv4Peers][proto] = if dual: lpListening else: lpMissing
+      bindings.paths[ipv6Peers][proto] = lpListening
+      if address != "::": bindings.localV6 = address
+    elif domain == nativesockets.AF_INET:
+      bindings.paths[ipv4Peers][proto] = lpListening
+      bindings.paths[ipv6Peers][proto] = lpMissing
+    else:
+      for family in ListenerFamily: bindings.paths[family][proto] = lpUnknown
+  except CatchableError:
+    for family in ListenerFamily: bindings.paths[family][proto] = lpUnknown
+
 proc startPortMapping(options: NetworkOptions) =
   # The peer listener may have fallen back to an ephemeral port. Never
   # open a router mapping for a configured port with no matching socket.
@@ -4011,14 +4060,31 @@ proc startPortMapping(options: NetworkOptions) =
   let allowed = gWorkerNetwork == nil or not gWorkerNetwork.profile.constrained
   let enabled = options.portMapping and allowed
   let tcpEnabled = options.incomingPeersEnabled and allowed
+  var bindings = ListenerBindings(ports: [tcpPort, udpPort])
+  let accepting = options.incomingPeersEnabled and (gWorkerNetwork == nil or
+    (gWorkerNetwork.profile.proxyKind == 0 and gWorkerNetwork.profile.error.len == 0))
+  if accepting:
+    for family in ListenerFamily:
+      bindings.paths[family][mpTcp] = lpMissing
+      if options.utp: bindings.paths[family][mpUdp] = lpMissing
+    if tcpPort != 0: bindings.recordBinding(mpTcp, gSharedListener.fd)
+    if options.utp and udpPort != 0: bindings.recordBinding(mpUdp, gSharedUtpMgr.udpSock.fd)
+  var ipv6: Ipv6Listeners
+  if accepting and allowed and lpListening in bindings.paths[ipv6Peers]:
+    if bindings.localV6.len == 0: bindings.localV6 = getLocalIpv6()
+    ipv6 = Ipv6Listeners(accepting: true, address: bindings.localV6)
+    for proto in MappingProto:
+      if bindings.paths[ipv6Peers][proto] == lpListening: ipv6.transports.incl(proto)
+  gListenerEvidence.configure(bindings, epochTime())
   if gPortMapping == nil:
     gPortMapping = newPortMappingControl(tcpPort, udpPort, options.utp and allowed, enabled,
-      publishMapping, attachPortMapping, tcpEnabled = tcpEnabled)
+      publishMapping, attachPortMapping, tcpEnabled = tcpEnabled, ipv6 = ipv6)
   else:
     # Only quit shortens the router deadline. A replacement keeps the same
     # controller so a pending live removal can finish and report its result.
     gPortMapping.updateListeners(tcpPort, udpPort, options.utp and allowed, enabled,
-      tcpEnabled = tcpEnabled)
+      tcpEnabled = tcpEnabled, ipv6 = ipv6)
+  publishReachability()
 
 proc socketBinding(fd: SocketHandle): string =
   # Read the kernel's actual binding. A wildcard IPv6 socket can also
@@ -4040,8 +4106,7 @@ proc localPeerSockets(): string =
             else: socketBinding(gSharedListener.fd)
   let udp = if gSharedUtpMgr == nil or gSharedUtpMgr.closed: "off"
             else: socketBinding(gSharedUtpMgr.udpSock.fd)
-  "At last check on this Mac, TCP " & tcp & " · uTP " & udp &
-    ". Internet reachability was not tested."
+  "Local sockets · TCP " & tcp & " · uTP " & udp
 
 proc checkRouterTask(mgr: NatManager): CpsVoidFuture {.cps.} =
   var report: string
@@ -6238,6 +6303,9 @@ proc buildPatchBinary(includeEditableFields: bool, dirtyMask: uint32,
     addPatchStringField(fields, fldNatDetail, gRuntime.mapping.detail)
     addPatchStringField(fields, fldNatTcpMapping, gRuntime.mapping.tcp)
     addPatchStringField(fields, fldNatUdpMapping, gRuntime.mapping.udp)
+    addPatchStringField(fields, fldNatIpv6Firewall, gRuntime.mapping.ipv6Firewall)
+    addPatchStringField(fields, fldNatInbound4, gRuntime.mapping.inbound4)
+    addPatchStringField(fields, fldNatInbound6, gRuntime.mapping.inbound6)
     addPatchStringField(fields, fldRouterCheck, gRuntime.routerCheck)
     addPatchStringField(fields, fldRouterMappings, gRuntime.routerMappings)
 
@@ -6895,8 +6963,13 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
       if actionTag in [tagPauseTorrent, tagPauseAll]: "pause" else: "resume",
       all = actionTag in [tagPauseAll, tagResumeAll])
 
-  of tagSelectTorrent, tagSetDetailTab:
-    if actionTag == tagSelectTorrent:
+  of tagSelectTorrent, tagSetDetailTab, tagNavigateTransfer:
+    if actionTag == tagNavigateTransfer:
+      if findTorrentIdx(gSelectedTorrentId) < 0:
+        gSelectedTorrentId = -1
+        gSelectedTorrentIdAtomic.store(-1, moRelease)
+      if gDetailTab notin 0..4: gDetailTab = 0
+    if actionTag in [tagSelectTorrent, tagNavigateTransfer]:
       if gSelectedTorrentId < 0: gDetailTab = 0
       requestPausedMetadata()
     if gDetailTab == 2:
@@ -7068,7 +7141,7 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
   # Swift owns editable form state. Never replace a live sheet or rebuild
   # all detail lists in response to a field edit or context-menu command.
   case actionTag
-  of tagSelectTorrent, tagSetDetailTab:
+  of tagSelectTorrent, tagSetDetailTab, tagNavigateTransfer:
     markDirty(dmSelection or detailMask(gDetailTab))
     if gDetailTab == 0: markDirty(dmActivity)
     if gDetailTab == 4: markDirty(dmFiles)
@@ -7092,7 +7165,7 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
     # live overlays independently, even if we already have the exact cells.
     if currentDetail == dmPieceMap and
         (previousDetail != dmPieceMap or previousSelection != gSelectedTorrentId or
-         actionTag == tagSelectTorrent):
+         actionTag in [tagSelectTorrent, tagNavigateTransfer]):
       let ts = findTorrentById(gSelectedTorrentId)
       if ts != nil and ts.clientActive and ts.pieceCount > 0 and
           not ts.metadataPending and not ts.pausePending and not ts.removalPending:

@@ -162,7 +162,7 @@ extension GUIState {
                 return "Save to stop renewals and ask the router to remove this app’s mappings."
             }
         }
-        return "Ask the router to map the current listening ports. Changes apply when you save."
+        return "Request IPv4 mappings and IPv6 firewall pinholes where supported."
     }
 
     // Only the live gateway snapshot describes this session.
@@ -190,9 +190,9 @@ extension GUIState {
         case .discovering: return "Looking for a compatible router on this network."
         case .unavailable: return "Couldn’t find a compatible router on this network."
         case .pending: return "Waiting for the router to respond."
-        case .inactive: return "The router has no active mappings for this app."
-        case .partial: return "Some requested port mappings are missing."
-        case .complete: return "The router reports all requested mappings."
+        case .inactive: return "The router has no active IPv4 mappings for this app."
+        case .partial: return "Some requested IPv4 mappings are missing."
+        case .complete: return "The router reports all requested IPv4 mappings."
         }
     }
 
@@ -205,6 +205,7 @@ extension GUIState {
         var lines = [mappingNotice]
         if !natTcpMapping.isEmpty { lines.append("TCP " + natTcpMapping) }
         if !natUdpMapping.isEmpty { lines.append("UDP " + natUdpMapping) }
+        if !natIpv6Firewall.isEmpty { lines.append("IPv6 firewall · " + natIpv6Firewall) }
         return lines.joined(separator: "\n")
     }
 

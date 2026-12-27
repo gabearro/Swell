@@ -21,7 +21,7 @@ app Swell {
     // and services keep the complete published state.
     scene.observeFields = "TorrentApp,TorrentBrowser,LiveWorkspace,TorrentSidebar,TransferTabs,StatusBar,TorrentDetail,DetailOverview,SelectedOverview,DetailFiles,DetailPeers,DetailTrackers,DetailPieces"
     scene.keepAlivePreference = "TorrentMenuBar"
-    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable"
+    bridge.outputOnly = "pieceMapData,pieceAvailability,pieceRequests,transferActivity,addPreviewSource,addPreviewJSON,addPreviewError,previewRequest,previewResult,importResult,importSavedRevision,sourceCacheKeys,activeSchedule,checkedImports,pieceLayout,connectionRequest,connectionReplies,routerMappings,webTorrentAvailable,natIpv6Firewall,natInbound4,natInbound6"
     bridge.messages = "ReadPreview,previewRequest,previewResult;ConnectionCommand,connectionRequest,connectionReplies"
 
     color.accent = "#0A84FF"
@@ -291,6 +291,9 @@ app Swell {
     removalTargetId: Int = -1
     webTorrentEnabled: Bool = true
     webTorrentAvailable: Bool = false
+    natIpv6Firewall: String = ""
+    natInbound4: String = ""
+    natInbound6: String = ""
 
     computed hasSelection: Bool = selectedTorrentId >= 0
   }
@@ -342,6 +345,7 @@ app Swell {
   action DropTorrents(sources: String) owner both
   action ReadPieceLayout owner nim
   action ConnectionCommand(request: String) owner nim
+  action NavigateTransfer(torrentId: Int, tab: Int) owner both
 
   reducer {
     on ToggleSidebar {
@@ -354,6 +358,10 @@ app Swell {
     }
     on SelectTorrent(torrentId) {
       set selectedTorrentId = torrentId
+    }
+    on NavigateTransfer(torrentId, tab) {
+      set selectedTorrentId = torrentId
+      set detailTab = tab
     }
     on LibraryCommand(ids, operation, value) {
       set libraryIds = ids
@@ -474,6 +482,7 @@ app Swell {
   }
 
   escape swiftFile "swift/TorrentLibrary.swift"
+  escape swiftFile "swift/TransferHistory.swift"
   escape swiftFile "swift/TransferArtwork.swift"
   escape swiftFile "swift/TransferTable.swift"
   escape swiftFile "swift/TorrentWorkspace.swift"

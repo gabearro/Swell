@@ -45,7 +45,251 @@ extension TorrentLibraryTests {
         print("PASS: self-updates require a configured release and development builds offer GitHub Releases")
     }
 
+    @MainActor static func testTransferHistory() {
+        testHistoryTransitions()
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        let location = TorrentLocationFlow()
+        store.state.torrents = [
+            Torrent(id: 1, name: "One", state: "downloading"),
+            Torrent(id: 2, name: "Two", state: "paused"),
+            Torrent(id: 3, name: "Three", state: "seeding")
+        ]
+        func context() -> LibraryCommandContext {
+            TransferSnapshot(store: store, controls: controls, location: location).context
+        }
+        func record() {
+            controls.recordVisit(TransferVisit(store: store, controls: controls), store: store)
+        }
+        func select(_ id: Int, _ tab: TransferTab) {
+            controls.restorePrimary(id, tab: tab, store: store)
+            record()
+        }
+        func check(_ id: Int, _ tab: TransferTab) {
+            precondition(store.state.selectedTorrentId == id && store.state.detailTab == tab.rawValue)
+            precondition(controls.selected == [id])
+            record() // The restored SwiftUI selection must not fork history.
+        }
+        select(1, .overview)
+        precondition(controls.directions.isEmpty)
+        let first = context()
+        let initialToolbar = LibrarySummary(first, total: 3)
+        select(1, .peers)
+        let withBack = LibrarySummary(context(), total: 3)
+        precondition(initialToolbar != withBack && withBack.directions == [.back])
+        context().navigate(.back)
+        let withForward = LibrarySummary(context(), total: 3)
+        precondition(withForward != withBack && withForward.directions == [.forward])
+        first.navigate(.forward)
+        check(1, .peers)
+        select(2, .peers)
+        let current = context()
+        precondition(current.canNavigate(.back) && !current.canNavigate(.forward))
+        store.state.torrents[0].uploadRate += 512
+        controls.sort(by: .speed)
+        controls.query = "T"
+        record()
+        controls.query = "Two"
+        record()
+        precondition(controls.history.count == 3)
+        current.navigate(.back)
+        check(1, .peers)
+        precondition(context().canNavigate(.forward) && controls.query.isEmpty)
+        current.navigate(.back) // The retained toolbar uses live history.
+        check(1, .overview)
+        precondition(!context().canNavigate(.back) && first != context())
+        current.navigate(.forward)
+        current.navigate(.forward)
+        check(2, .peers)
+        precondition(controls.query == "Two" && !context().canNavigate(.forward))
+        current.navigate(.back)
+        select(1, .files)
+        precondition(!context().canNavigate(.forward))
+        controls.filter = .downloading
+        record()
+        controls.clearFilters()
+        select(2, .trackers)
+        store.state.torrents[0].state = "seeding"
+        context().navigate(.back)
+        check(1, .files)
+        precondition(controls.filter == .all && context().canNavigate(.forward))
+        context().navigate(.forward)
+        check(2, .trackers)
+        controls.tableLayout = true
+        controls.presentation = .split
+        record()
+        select(3, .overview)
+        controls.presentation = .detail
+        select(3, .pieces)
+        store.state.torrents.removeAll { $0.id == 2 }
+        controls.pruneVisits(store: store)
+        context().navigate(.back)
+        check(3, .overview)
+        precondition(controls.presentation == .split)
+        context().navigate(.back)
+        check(1, .files)
+        store.state.showAddTorrent = true
+        precondition(!context().canNavigate(.forward))
+        context().navigate(.forward)
+        check(1, .files)
+        store.state.showAddTorrent = false
+        for i in 0...TransferHistory.limit + 8 { select(3, i.isMultiple(of: 2) ? .peers : .files) }
+        precondition(controls.history.count == TransferHistory.limit)
+        // Hold the original menu and simulate a delayed SwiftUI callback.
+        let stale = TransferVisit(store: store, controls: controls)
+        controls.restorePrimary(1, tab: .trackers, store: store)
+        current.navigate(.back)
+        check(stale.id, stale.tab)
+        current.navigate(.forward)
+        controls.recordVisit(stale, store: store)
+        check(1, .trackers)
+        precondition(!controls.directions.contains(.forward))
+
+        controls.history = TransferHistory()
+        controls.tableLayout = false
+        store.state.torrents = [
+            Torrent(id: 1, name: "One", state: "downloading", tags: "ISOs"),
+            Torrent(id: 2, name: "Two", state: "paused"),
+            Torrent(id: 3, name: "Three", state: "seeding")
+        ]
+        controls.group = .tag("ISOs")
+        controls.filter = .downloading
+        controls.query = "One"
+        select(1, .pieces)
+        controls.clearFilters()
+        select(2, .files)
+        select(3, .peers)
+        current.navigate(.back)
+        check(2, .files)
+        // The middle torrent disappears, and an unrelated replacement arrives
+        // in the same patch. The old forward path must survive the replacement.
+        store.state.torrents[1] = Torrent(id: 4, name: "Four", state: "checking")
+        select(4, .overview)
+        precondition(controls.directions == [.back, .forward])
+        current.navigate(.forward)
+        check(3, .peers)
+        store.state.torrents[0].tags = ""
+        store.state.torrents[0].state = "seeding"
+        current.navigate(.back)
+        check(4, .overview)
+        current.navigate(.back)
+        check(1, .pieces)
+        precondition(controls.group == .all && controls.filter == .all && controls.query == "One")
+        // If a former filter now resolves to the same page, skip it in one press.
+        controls.clearFilters()
+        select(4, .overview)
+        controls.filter = .seeding
+        select(3, .peers)
+        controls.clearFilters()
+        record()
+        store.state.torrents[2].state = "paused"
+        current.navigate(.back)
+        check(4, .overview)
+        current.navigate(.forward)
+        check(3, .peers)
+        precondition(!controls.directions.contains(.forward))
+        store.state.torrents = []
+        controls.pruneVisits(store: store)
+        current.navigate(.back)
+        precondition(controls.history.count == 0 && controls.directions.isEmpty)
+        // A live status update can make the current row disappear while
+        // browsing history. Reconciliation must not fork the forward path.
+        store.state.torrents = [
+            Torrent(id: 5, name: "Five", state: "downloading"),
+            Torrent(id: 6, name: "Six", state: "seeding")
+        ]
+        controls.clearFilters()
+        select(5, .overview)
+        controls.filter = .downloading
+        select(5, .pieces)
+        controls.clearFilters()
+        select(6, .files)
+        current.navigate(.back)
+        check(5, .pieces)
+        store.state.torrents[0].state = "seeding"
+        let hidden = TransferSnapshot(store: store, controls: controls, location: location).selection
+        precondition(hidden.hidden)
+        controls.reconcile(hidden, store: store)
+        record()
+        precondition(controls.directions == [.back, .forward], "A live filter change discarded Forward")
+        current.navigate(.forward)
+        check(6, .files)
+        current.navigate(.back)
+        precondition(store.state.selectedTorrentId == -1 && controls.filter == .downloading)
+        current.navigate(.back)
+        check(5, .overview)
+        // A deliberate filter change is a new choice even if the same row
+        // disappears. It must still abandon the old forward path.
+        controls.filter = .paused
+        controls.reconcile(TransferSnapshot(store: store, controls: controls, location: location).selection,
+                           store: store)
+        record()
+        precondition(controls.directions == [.back])
+        print("PASS: Back and Forward preserve tabs, filters and layout, skip deleted transfers and ignore live sorting")
+    }
+
+    // Compare the two stacks against a separate, linear timeline on every
+    // operation. A fixed seed keeps any failure reproducible in CI.
+    @MainActor static func testHistoryTransitions() {
+        let store = GUIStore()
+        let controls = TorrentLibraryControls()
+        var candidates: [TransferVisit] = []
+        for id in 0...12 {
+            store.state.selectedTorrentId = id
+            for tab in TransferTab.allCases {
+                store.state.detailTab = tab.rawValue
+                candidates.append(TransferVisit(store: store, controls: controls))
+            }
+        }
+        var seed: UInt64 = 0x5EED
+        func draw(_ count: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int(seed >> 32) % count
+        }
+        var history = TransferHistory()
+        var timeline: [TransferVisit] = []
+        var cursor = -1
+        for step in 0..<30_000 {
+            switch draw(20) {
+            case 0...12:
+                let back = draw(5) < 3
+                let next = cursor + (back ? -1 : 1)
+                let expected = timeline.indices.contains(next) ? timeline[next] : nil
+                if expected != nil { cursor = next }
+                precondition(history.move(back ? .back : .forward) == expected, "Move at \(step)")
+            case 13 where cursor >= 0:
+                let removed = draw(13)
+                if removed == timeline[cursor].id { continue }
+                var ids = Set(0...12)
+                ids.remove(removed)
+                history.prune(keeping: ids)
+                var next: [TransferVisit] = []
+                let previous = cursor
+                for (i, visit) in timeline.enumerated() where visit.id != removed {
+                    if next.last != visit { next.append(visit) }
+                    if i == previous { cursor = next.count - 1 }
+                }
+                timeline = next
+            default:
+                let visit = candidates[draw(candidates.count)]
+                history.record(visit)
+                if cursor < 0 || timeline[cursor] != visit {
+                    timeline = Array(timeline.prefix(cursor + 1))
+                    timeline.append(visit)
+                    if timeline.count > TransferHistory.limit { timeline.removeFirst() }
+                    cursor = timeline.count - 1
+                }
+            }
+            precondition(history.count == timeline.count && history.count <= TransferHistory.limit)
+            precondition(history.current == (cursor < 0 ? nil : timeline[cursor]), "Visit at \(step)")
+            precondition(history.directions.contains(.back) == (cursor > 0))
+            precondition(history.directions.contains(.forward) == (cursor + 1 < timeline.count))
+        }
+        print("PASS: 30000 deterministic navigation operations match an independent timeline")
+    }
+
     @MainActor static func testTransferMenus() {
+        testTransferHistory()
         testUpdateMenu()
         let store = GUIStore()
         let controls = TorrentLibraryControls()

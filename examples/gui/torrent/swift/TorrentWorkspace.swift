@@ -371,6 +371,9 @@ struct LibrarySummary: Equatable {
     let groups: [LibraryGroup: Int]
     let subtitle: String
     let canToggle, settingsOpen, hasSelection, canPresent: Bool
+    // The toolbar must refresh at history boundaries even if selection,
+    // library counts and the rest of the toolbar are unchanged.
+    let directions: Set<HistoryDirection>
     let pauseTitle: String
     let filtered, compactRows, tableLayout: Bool
     // Equal row counts need not mean the same title or toolbar.
@@ -390,6 +393,7 @@ struct LibrarySummary: Equatable {
         pauseTitle = context.pauseTitle
         settingsOpen = context.settingsOpen
         canPresent = context.canPresent
+        directions = controls.directions
         hasSelection = !context.ids.isEmpty
         compactRows = context.compactRows
         tableLayout = context.tableLayout
@@ -589,12 +593,17 @@ struct LiveTransferWorkspace: View {
         let _ = (store.fieldChanges.changed_detailTab, store.fieldChanges.changed_sidebarVisible)
         let snapshot = TransferSnapshot(store: store, controls: controls, location: location,
                                         torrents: torrents, selectedID: selectedID)
+        let visit = TransferVisit(store: store, controls: controls)
         workspace(snapshot.context)
             .focusedSceneValue(\.torrentLibrary, menu.value)
             .onChange(of: snapshot.context, initial: true) { _, context in menu.update(context) }
             .onChange(of: snapshot.selection, initial: true) { _, target in
                 controls.reconcile(target, store: store)
                 if target.visible.isEmpty && controls.presentation == .detail { controls.presentation = .split }
+            }
+            .onChange(of: controls.index.torrentIDs) { _, _ in controls.pruneVisits(store: store) }
+            .onChange(of: visit, initial: true) { _, next in
+                if !snapshot.selection.hidden { controls.recordVisit(next, store: store) }
             }
     }
 }
@@ -603,6 +612,18 @@ private struct TransferToolbar: ToolbarContent {
     let context: LibraryCommandContext
 
     var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button { context.navigate(.back) } label: {
+                Label("Back", systemImage: "chevron.backward")
+            }
+            .disabled(!context.canNavigate(.back))
+            .help("Back (⌘[)")
+            Button { context.navigate(.forward) } label: {
+                Label("Forward", systemImage: "chevron.forward")
+            }
+            .disabled(!context.canNavigate(.forward))
+            .help("Forward (⌘])")
+        }
         ToolbarItemGroup(placement: .primaryAction) {
             Button(action: context.add) {
                 Label("Add Torrent…", systemImage: "plus")

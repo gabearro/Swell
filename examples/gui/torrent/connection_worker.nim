@@ -2,6 +2,7 @@
 ## Only an open peer inspector samples the queue, routing and disk details.
 
 proc closeNetworkSockets() =
+  gListenerEvidence = ListenerEvidence()
   closePendingIncomingPeers()
   gIncomingPeers = nil
   if gSharedListener != nil:

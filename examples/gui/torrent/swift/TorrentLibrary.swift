@@ -131,6 +131,17 @@ struct LibraryIndex {
     private(set) var groupCounts: [LibraryGroup: Int] = [:]
     private(set) var canPause = false
     private(set) var canResume = false
+    private(set) var torrentIDs: Set<Int> = []
+
+    func ids(for torrents: [Torrent]) -> Set<Int> {
+        Self.sharesStorage(previous, torrents) ? torrentIDs : Set(torrents.lazy.map(\.id))
+    }
+
+    static func matches(_ torrent: Torrent, tags: [String], term: String) -> Bool {
+        term.isEmpty || torrent.name.localizedCaseInsensitiveContains(term) ||
+            torrent.infoHash.localizedCaseInsensitiveContains(term) ||
+            tags.contains { $0.localizedCaseInsensitiveContains(term) }
+    }
 
     mutating func rows(_ torrents: [Torrent], order: LibraryOrder, query: String, filter: LibraryFilter,
                        group: LibraryGroup = .all, rules: [LibraryRule] = [], reversed: Bool = false) -> [Row] {
@@ -168,6 +179,10 @@ struct LibraryIndex {
                 return cached
             }
         } else {
+            if !sameInput && (previous.count != torrents.count ||
+                torrents.indices.contains(where: { previous[$0].id != torrents[$0].id })) {
+                torrentIDs = Set(torrents.lazy.map(\.id))
+            }
             cached.removeAll(keepingCapacity: true)
             cached.reserveCapacity(torrents.count)
             var allLabels: [String: String] = [:]
@@ -185,9 +200,7 @@ struct LibraryIndex {
                 }
                 guard group.includes(tags) else { continue }
                 if filter != .all && torrents[offset].state != state { continue }
-                if !term.isEmpty && !torrents[offset].name.localizedCaseInsensitiveContains(term)
-                    && !torrents[offset].infoHash.localizedCaseInsensitiveContains(term)
-                    && !tags.contains(where: { $0.localizedCaseInsensitiveContains(term) }) { continue }
+                guard Self.matches(torrents[offset], tags: tags, term: term) else { continue }
                 cached.append(Row(id: torrents[offset].id, offset: offset, groups: tags.joined(separator: ", ")))
             }
             groupCounts = [.all: torrents.count, .untagged: untagged]
@@ -303,6 +316,13 @@ struct LibrarySelection: Equatable {
 
 @MainActor
 final class TorrentLibraryControls: ObservableObject {
+    var history = TransferHistory() {
+        didSet {
+            let next = history.directions
+            if directions != next { directions = next }
+        }
+    }
+    @Published private(set) var directions: Set<HistoryDirection> = []
     @Published var query = ""
     @Published var filter = LibraryFilter.all
     @Published var order: LibraryOrder { didSet { saveOrder() } }
@@ -377,6 +397,16 @@ final class TorrentLibraryControls: ObservableObject {
         group = .all
     }
 
+    func restorePrimary(_ id: Int, tab: TransferTab, store: GUIStore) {
+        if selected.count > 1 { objectWillChange.send() }
+        selected = id < 0 ? [] : [id]
+        lastSelection = id
+        let nextTab = id < 0 ? 0 : tab.rawValue
+        if id != store.state.selectedTorrentId || nextTab != store.state.detailTab {
+            store.send(.navigateTransfer(torrentId: id, tab: nextTab))
+        }
+    }
+
     func reconcile(_ selection: LibrarySelection, store: GUIStore) {
         guard selection.id == store.state.selectedTorrentId else { return }
         defer { lastSelection = store.state.selectedTorrentId }
@@ -390,6 +420,7 @@ final class TorrentLibraryControls: ObservableObject {
         if selection.hidden {
             // A status or filter change can hide only the detail owner. Keep
             // the rest of the batch and show the next visible selected row.
+            history.willHide(TransferVisit(store: store, controls: self))
             store.selectLibraryRow(selection.replacement)
         }
     }

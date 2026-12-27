@@ -11,7 +11,7 @@ struct PortMappingSettings: View {
             Section {
                 Toggle(isOn: $store.state.incomingPeersEnabled) {
                     Text("Accept incoming connections")
-                    Text("Turning this off closes the IPv4 and IPv6 TCP listener and declines incoming WebRTC offers. Existing peers stay connected. New incoming uTP connections require a confirmed hole punch.")
+                    Text("Turning this off closes the TCP listener and declines WebRTC offers. Existing peers stay connected. Incoming uTP requires a confirmed hole punch.")
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Toggle(isOn: $store.state.portMappingEnabled) {
@@ -33,40 +33,43 @@ struct PortMappingSettings: View {
                         Text("\(state.natActiveMappings) active").foregroundStyle(.secondary)
                             .accessibilityLabel("\(state.natActiveMappings) active port mappings")
                     }
-                }
-                Text(state.mappingNotice).fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                if detected {
-                    detail("TCP", state.natTcpMapping)
-                    detail("UDP", state.natUdpMapping)
-                }
-            } header: {
-                Text("Current status")
-            } footer: {
-                if detected && (!state.natTcpMapping.isEmpty || !state.natUdpMapping.isEmpty) {
-                    Text(state.natActiveMappings > 0
-                         ? "Local port → router port. Incoming connections haven’t been tested."
-                         : "Local port → router port.")
-                }
-            }
-
-            Section {
-                HStack(spacing: 16) {
-                    Text("This read-only check lists IPv4 UPnP mappings. IPv6 connections depend on your router and Mac firewall settings.")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
                     Button("Check Router") { store.send(.checkRouter) }
                         .disabled(state.routerCheck == "Checking…")
+                        .help("Check router services and list IPv4 UPnP mappings without opening ports.")
                         .fixedSize()
+                }
+                if mapping != .complete || !state.natDetail.isEmpty {
+                    Text(state.mappingNotice).fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
                 if !state.routerCheck.isEmpty {
                     Text(state.routerCheck).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if detected {
+                    detail("IPv4 TCP", state.natTcpMapping)
+                    detail("IPv4 UDP", state.natUdpMapping)
+                }
+                detail("IPv6 firewall", state.natIpv6Firewall)
             } header: {
-                Text("Router check")
+                Text("Router grants")
+            } footer: {
+                if detected && (!state.natTcpMapping.isEmpty || !state.natUdpMapping.isEmpty) {
+                    Text("Local port → router port. A grant alone doesn’t confirm incoming traffic.")
+                }
             }
+
+            if !state.natInbound4.isEmpty || !state.natInbound6.isEmpty {
+                Section {
+                    detail("IPv4", state.natInbound4)
+                    detail("IPv6", state.natInbound6)
+                } header: {
+                    Text("Incoming peers")
+                } footer: {
+                    Text("Confirmed means a public peer connected directly in the last 10 minutes. UDP uses uTP. Hole punches and WebRTC don’t count.")
+                }
+            }
+
             if !state.routerCheck.isEmpty && !state.routerMappings.isEmpty {
                 RouterMappings(payload: state.routerMappings)
             }
@@ -83,9 +86,11 @@ struct PortMappingSettings: View {
                 Section {
                     if outer { detail("Protocol", state.natOuterProtocol) }
                     detail("Router address", state.natOuterGatewayIp)
-                    Text(outer ? "Incoming connections may require mappings on both routers."
-                         : "Couldn’t detect a compatible outer router. Check port forwarding on both routers.")
-                        .fixedSize(horizontal: false, vertical: true)
+                    if outer {
+                        Text("IPv4 forwarding requires a mapping on both routers.")
+                    } else if state.natDetail.isEmpty {
+                        Text("Couldn’t confirm an upstream gateway.")
+                    }
                 } header: {
                     Text("Outer router")
                 }
@@ -114,6 +119,7 @@ struct PortMappingSettings: View {
         if !value.isEmpty {
             LabeledContent(name) {
                 Text(verbatim: value).monospacedDigit().textSelection(.enabled)
+                    .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

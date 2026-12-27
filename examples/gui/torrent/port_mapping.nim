@@ -18,8 +18,16 @@ type
     protocol*, gateway*, localIp*, externalIp*: string
     outerProtocol*, outerGateway*: string
     tcp*, udp*, detail*: string
+    ipv6Firewall*, inbound4*, inbound6*: string
     doubleNat*, forwarded*: bool
     active*: int
+
+  Ipv6Listeners* = object
+    ## Set only for accepting IPv6 sockets. A uTP socket kept for outbound
+    ## traffic and BEP 55 does not authorize an IPv6 pinhole.
+    address*: string
+    accepting*: bool
+    transports*: set[MappingProto]
 
   MappingUpdate* = proc(status: MappingStatus) {.nimcall.}
 
@@ -29,6 +37,9 @@ type
     tcpEnabled, udpEnabled, closing: bool
     tcpDone, udpDone: bool
     tcpProblem, udpProblem, discoveryProblem, cleanupProblem: string
+    ipv6: Ipv6Listeners
+    checkedFirewall: bool
+    pinholeProblems: array[MappingProto, string]
     ready: bool
     last: MappingStatus
     report: MappingUpdate
@@ -39,6 +50,7 @@ type
     ## deletes before a new one can request those same ports.
     tcpPort, udpPort: uint16
     tcpEnabled, udpEnabled, enabled, closed: bool
+    ipv6: Ipv6Listeners
     session: PortMappingSession
     when supportsGracefulShutdown:
       retiring: NatManager
@@ -54,10 +66,45 @@ proc protocolLabel(proto: NatProtocol): string =
   of npUpnpIgd: "UPnP IGD"
   of npNone: "Not available"
 
+when declared(discoverIpv6Firewall):
+  proc firewallLabel(status: Ipv6FirewallStatus): string =
+    case status
+    of ifsUnknown: "Status unknown"
+    of ifsUnsupported: "No control service advertised"
+    of ifsDisabled: "Firewall off"
+    of ifsProhibited: "Pinholes prohibited"
+    of ifsEnabled: "Pinholes permitted"
+
+  proc protocolReport(mgr: NatManager): string =
+    for via in NatPreference:
+      if result.len > 0: result.add(" · ")
+      result.add(protocolLabel(via))
+      result.add(if via in mgr.available: " responded" else: " unavailable")
+    result.add("\nIPv6 firewall · " & firewallLabel(mgr.firewallStatus))
+    if mgr.upstreamNotice.len > 0: result.add("\n" & mgr.upstreamNotice)
+
+  proc checkAlternates(mgr: NatManager): CpsFuture[string] {.cps.} =
+    # Discovery stops at the first response. The explicit check also tests
+    # alternate services, without ever asking for a grant.
+    var index = 0
+    while index < NatPreference.len and not mgr.isShuttingDown:
+      discard await mgr.probeProtocol(NatPreference[index])
+      inc index
+    if not mgr.isShuttingDown: discard await mgr.discoverIpv6Firewall()
+    return mgr.protocolReport()
+else:
+  proc checkAlternates(mgr: NatManager): CpsFuture[string] = completedFuture("")
+
+proc ownsGrants(mgr: NatManager): bool =
+  if mgr == nil: return false
+  when compiles(mgr.pinholes):
+    if mgr.pinholes.len > 0: return true
+  mgr.mappings.len > 0 or mgr.outerMgr != nil
+
 when declared(pcpBuildAnnounceRequest):
   proc checkRouter*(mgr: NatManager, listing: RouterListing = nil): CpsFuture[string] {.cps.} =
     ## Use a dedicated manager. No MAP request or lease renewal is allowed.
-    if mgr == nil or mgr.mappings.len != 0 or mgr.protocol != npNone:
+    if mgr == nil or mgr.ownsGrants or mgr.protocol != npNone:
       return "Router check requires a fresh session."
     let probe = mgr.discover()
     defer:
@@ -70,7 +117,14 @@ when declared(pcpBuildAnnounceRequest):
       problem = err.msg
     let address = if mgr.gatewayIp.len > 0: mgr.gatewayIp else: "this network"
     let detected = mgr.protocol
-    if listing != nil and detected != npNone:
+    var canList = detected != npNone
+    var report = ""
+    if listing != nil:
+      report = await mgr.checkAlternates()
+      when declared(discoverIpv6Firewall):
+        canList = npUpnpIgd in mgr.available
+        report = mgr.protocolReport()
+    if listing != nil and canList:
       when declared(listRouterMappings):
         try:
           let snapshot = await mgr.listRouterMappings()
@@ -80,6 +134,9 @@ when declared(pcpBuildAnnounceRequest):
       else:
         listing.payload = $(%*{"entries": [], "notice": "Update the CPS runtime to list mappings.", "local": ""})
     await mgr.shutdown()
+    if report.len > 0:
+      if detected == npNone and problem.len > 0: report.add("\n" & problem)
+      return report & "\nNo ports were opened."
     if detected != npNone:
       return protocolLabel(detected) & " responded on " & address & ". No ports were opened."
     if problem.len == 0: problem = "No port mapping service responded"
@@ -147,12 +204,47 @@ proc noListeners(tcpEnabled, udpEnabled: bool): MappingStatus =
 
 proc newPortMappingSession*(mgr: NatManager, tcpPort, udpPort: uint16,
                             udpEnabled: bool, report: MappingUpdate = nil,
-                            tcpEnabled = tcpPort != 0): PortMappingSession =
+                            tcpEnabled = tcpPort != 0,
+                            ipv6 = Ipv6Listeners()): PortMappingSession =
   ## Pass the ports returned by the sockets, which can differ from preferences.
   ## A zero TCP port means disabled unless tcpEnabled explicitly indicates
   ## that a listener was requested but could not bind.
   PortMappingSession(manager: mgr, tcpPort: tcpPort, udpPort: udpPort,
-    tcpEnabled: tcpEnabled, udpEnabled: udpEnabled, report: report, stopSignal: newCpsVoidFuture())
+    tcpEnabled: tcpEnabled, udpEnabled: udpEnabled, report: report, ipv6: ipv6,
+    stopSignal: newCpsVoidFuture())
+
+proc boundPort(session: PortMappingSession, proto: MappingProto): uint16 =
+  if proto == mpTcp and session.tcpEnabled: return session.tcpPort
+  if proto == mpUdp and session.udpEnabled: return session.udpPort
+
+proc describeProtocols(status: var MappingStatus, session: PortMappingSession) =
+  # A gateway can support different mapping protocols per transport.
+  let mgr = session.manager
+  let tcp = mgr.findMapping(mpTcp, session.boundPort(mpTcp))
+  let udp = mgr.findMapping(mpUdp, session.boundPort(mpUdp))
+  if tcp.active and udp.active and tcp.natProto != udp.natProto:
+    status.tcp.add(" · " & protocolLabel(tcp.natProto))
+    status.udp.add(" · " & protocolLabel(udp.natProto))
+    status.protocol = protocolLabel(tcp.natProto) & " + " & protocolLabel(udp.natProto)
+  elif tcp.active: status.protocol = protocolLabel(tcp.natProto)
+  elif udp.active: status.protocol = protocolLabel(udp.natProto)
+
+when declared(discoverIpv6Firewall):
+  proc describeFirewall(session: PortMappingSession): string =
+    if not session.ipv6.accepting or session.ipv6.transports == {}: return
+    if not ipv6ListenerAddress(session.ipv6.address): return "No global IPv6 address"
+    if not session.checkedFirewall: return "Checking…"
+    let mgr = session.manager
+    if mgr.firewallStatus != ifsEnabled: return firewallLabel(mgr.firewallStatus)
+    for proto in MappingProto:
+      let port = session.boundPort(proto)
+      if proto notin session.ipv6.transports or port == 0: continue
+      var state = if session.pinholeProblems[proto].len == 0: "pending" else: "unconfirmed"
+      for hole in mgr.pinholes:
+        if hole.proto == proto and hole.internalPort == port and hole.internalClient == session.ipv6.address:
+          state = if hole.isActive: "granted" else: "expired"
+      if result.len > 0: result.add(" · ")
+      result.add((if proto == mpTcp: "TCP " else: "UDP ") & state)
 
 proc snapshot*(session: PortMappingSession): MappingStatus =
   ## Count only current grants for this session's bound transports. The
@@ -165,6 +257,8 @@ proc snapshot*(session: PortMappingSession): MappingStatus =
   let mgr = session.manager
   result.gateway = mgr.gatewayIp
   result.localIp = mgr.localIp
+  when declared(discoverIpv6Firewall):
+    result.ipv6Firewall = session.describeFirewall()
   if not session.ready and mgr.protocol == npNone:
     result.protocol = "Discovering..."
     return
@@ -185,6 +279,7 @@ proc snapshot*(session: PortMappingSession): MappingStatus =
                  result.describe(mgr, mpUdp, session.udpPort, session.udpDone)
                else: "Disabled"
   let requested = ord(session.tcpEnabled) + ord(session.udpEnabled)
+  result.describeProtocols(session)
   result.forwarded = result.forwarded and result.active == requested
   result.checkBindings()
   if mgr.protocol == npNone:
@@ -198,7 +293,11 @@ proc snapshot*(session: PortMappingSession): MappingStatus =
   if result.tcp == "Pending" or result.udp == "Pending":
     result.addProblem("Waiting for the router to confirm mappings.")
   elif result.doubleNat and not result.forwarded:
-    result.addProblem("Forwarding through the upstream router is unconfirmed.")
+    when compiles(mgr.upstreamNotice):
+      if mgr.upstreamNotice.len > 0: result.addProblem(mgr.upstreamNotice)
+      else: result.addProblem("Forwarding through the upstream router is unconfirmed.")
+    else:
+      result.addProblem("Forwarding through the upstream router is unconfirmed.")
   if result.forwarded and requested == 2:
     var tcp = mgr.findMapping(mpTcp, session.tcpPort)
     var udp = mgr.findMapping(mpUdp, session.udpPort)
@@ -236,8 +335,32 @@ proc requestMappings(session: PortMappingSession): CpsVoidFuture {.cps.} =
   if session.closing: return
   session.udpDone = true
   session.refresh()
-  if mgr.mappings.len > 0:
-    discard mgr.startRenewal()
+
+when declared(discoverIpv6Firewall):
+  proc requestPinholes(session: PortMappingSession): CpsVoidFuture {.cps.} =
+    let mgr = session.manager
+    if session.closing or session.checkedFirewall or not session.ipv6.accepting or
+        session.ipv6.transports == {} or not ipv6ListenerAddress(session.ipv6.address): return
+    try:
+      discard await mgr.discoverIpv6Firewall()
+    except CatchableError:
+      if session.closing: return
+    session.checkedFirewall = true
+    session.refresh()
+    if session.closing or mgr.firewallStatus != ifsEnabled: return
+    var i = 0
+    while i <= high(MappingProto).ord and not session.closing:
+      let proto = MappingProto(i)
+      inc i
+      let port = session.boundPort(proto)
+      if proto notin session.ipv6.transports or port == 0: continue
+      try:
+        discard await mgr.addPinhole(proto, port, session.ipv6.address)
+      except CatchableError as err:
+        session.pinholeProblems[proto] = err.msg
+      session.refresh()
+else:
+  proc requestPinholes(session: PortMappingSession): CpsVoidFuture = completedVoidFuture()
 
 const canRetryDiscovery = compiles(default(NatManager).discoveryError)
 
@@ -257,7 +380,14 @@ proc runDiscovery(session: PortMappingSession): CpsVoidFuture {.cps.} =
     if mgr.protocol != npNone:
       session.refresh()
       await session.requestMappings()
-      return
+    if session.closing: return
+    await session.requestPinholes()
+    var needsRenewal = mgr.mappings.len > 0
+    when declared(discoverIpv6Firewall):
+      needsRenewal = needsRenewal or mgr.pinholes.len > 0
+    if session.closing: return
+    if needsRenewal: discard mgr.startRenewal()
+    if mgr.protocol != npNone: return
     when compiles(mgr.discoveryError):
       if session.discoveryProblem.len == 0: session.discoveryProblem = mgr.discoveryError
     if session.discoveryProblem.len == 0:
@@ -318,11 +448,11 @@ proc enable(control: PortMappingControl, cleanupProblem = "") =
     return
   try:
     let manager = if control.createManager == nil: newNatManager() else: control.createManager()
-    if manager == nil or manager.mappings.len != 0 or manager.outerMgr != nil:
+    if manager == nil or manager.ownsGrants:
       raise newException(NatError, "Port mapping requires a fresh router session.")
     control.attach(manager)
     control.session = newPortMappingSession(manager, control.tcpPort, control.udpPort,
-      control.udpEnabled, control.report, control.tcpEnabled)
+      control.udpEnabled, control.report, control.tcpEnabled, control.ipv6)
     control.session.cleanupProblem = cleanupProblem
     discard control.session.start()
   except CatchableError as err:
@@ -369,10 +499,11 @@ proc disable(control: PortMappingControl) =
 proc newPortMappingControl*(tcpPort, udpPort: uint16, udpEnabled, enabled: bool,
                             report: MappingUpdate, attach: proc(manager: NatManager) {.nimcall.},
                             createManager: proc(): NatManager {.nimcall.} = nil,
-                            tcpEnabled = tcpPort != 0): PortMappingControl =
+                            tcpEnabled = tcpPort != 0,
+                            ipv6 = Ipv6Listeners()): PortMappingControl =
   result = PortMappingControl(tcpPort: tcpPort, udpPort: udpPort,
     tcpEnabled: tcpEnabled, udpEnabled: udpEnabled,
-    enabled: enabled, report: report, attach: attach, createManager: createManager)
+    enabled: enabled, report: report, attach: attach, createManager: createManager, ipv6: ipv6)
   if enabled: result.enable()
   else: result.disable()
 
@@ -386,11 +517,12 @@ proc setEnabled*(control: PortMappingControl, enabled: bool) =
   else: control.disable()
 
 proc updateListeners*(control: PortMappingControl, tcpPort, udpPort: uint16,
-                      udpEnabled, enabled: bool, tcpEnabled = tcpPort != 0) =
+                      udpEnabled, enabled: bool, tcpEnabled = tcpPort != 0,
+                      ipv6 = Ipv6Listeners()) =
   ## Keep grants on unchanged listener ports. When they change, remove the
   ## old session's grants on the live deadline before opening the latest pair.
   if control == nil or control.closed: return
-  if control.tcpEnabled == tcpEnabled and control.udpEnabled == udpEnabled and
+  if control.tcpEnabled == tcpEnabled and control.udpEnabled == udpEnabled and control.ipv6 == ipv6 and
       (not tcpEnabled or control.tcpPort == tcpPort) and
       (not udpEnabled or control.udpPort == udpPort):
     control.setEnabled(enabled)
@@ -399,6 +531,7 @@ proc updateListeners*(control: PortMappingControl, tcpPort, udpPort: uint16,
   control.udpPort = udpPort
   control.tcpEnabled = tcpEnabled
   control.udpEnabled = udpEnabled
+  control.ipv6 = ipv6
   if control.session == nil:
     # An enabled control can be idle until its first listener binds.
     # A pending close will pick up the latest ports on completion.

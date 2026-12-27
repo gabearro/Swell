@@ -96,6 +96,7 @@ struct TorrentHelp: View {
             ]
             case .shortcuts: [
                 ("Add a torrent", "⌘N"), ("Filter the library", "⌘F"), ("Search for torrents", "⇧⌘F"),
+                ("Go back", "⌘["), ("Go forward", "⌘]"),
                 ("Overview, Files, Peers, Trackers, Pieces", "⌘1 – ⌘5"),
                 ("Toggle sidebar", "⌃⌘S"), ("Show or hide table details", "⌘I"), ("Expand or restore table details", "⇧⌘I"),
                 ("Review removal of a transfer", "⌘⌫"), ("Open Settings", "⌘,"),

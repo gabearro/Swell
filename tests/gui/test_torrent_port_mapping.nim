@@ -98,6 +98,20 @@ block upstream:
   doAssert not udpOnly.snapshot().forwarded and "upstream" in udpOnly.snapshot().detail
   echo "PASS: double NAT requires both live upstream grants and compares WAN ports"
 
+when declared(discoverIpv6Firewall):
+  block mixedRouter:
+    let mgr = NatManager(protocol: npPcp,
+      mappings: @[lease(mpTcp, 7400, 51000), lease(mpUdp, 7401, 51000)])
+    mgr.mappings[0].natProto = npPcp
+    let session = newPortMappingSession(mgr, 7400, 7401, true)
+    let report = session.snapshot()
+    doAssert report.forwarded and report.active == 2 and report.protocol == "PCP + NAT-PMP"
+    doAssert report.tcp == "7400 → 51000 · PCP" and report.udp == "7401 → 51000 · NAT-PMP"
+    mgr.doubleNat = true
+    mgr.upstreamNotice = "Possible CGNAT."
+    doAssert not session.snapshot().forwarded and "CGNAT" in session.snapshot().detail
+    echo "PASS: mixed transport owners and provider-managed upstream paths are visible"
+
 # Only run discovery on runtimes that let us redirect every probe to the fixture.
 privateAccess(NatManager)
 when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
@@ -196,7 +210,10 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
         doAssert updates[^1].forwarded and updates[^1].active == 2
         doAssert updates[^1].udp == "6882 → 49000"
       of denyUdp:
+        when declared(probeProtocol): mgr.upnpTimeoutMs = 100
         server.mappingReply(udp, 0, code = 2)
+        when declared(probeProtocol):
+          for i in 0..<3: doAssert server.receive().data.startsWith("M-SEARCH ")
         finish(started)
         doAssert updates[^1].udp == "Failed" and "UDP:" in updates[^1].detail
         doAssert updates[^1].active == 1 and not updates[^1].forwarded
@@ -321,7 +338,10 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     control.updateListeners(0, 6882, true, true)
     let udp = server.firstRequest(6882, tcp = false)
     doAssert sessions == 1 and updates[^1].tcp == "Disabled" and updates[^1].udp == "Pending"
+    when declared(probeProtocol): attached.upnpTimeoutMs = 100
     server.mappingReply(udp, 0, code = 2)
+    when declared(probeProtocol):
+      for i in 0..<3: doAssert server.receive().data.startsWith("M-SEARCH ")
     finish(control.session.discovery)
     doAssert updates[^1].udp == "Failed" and "UDP:" in updates[^1].detail
     doAssert "TCP" notin updates[^1].detail and not updates[^1].forwarded
@@ -624,3 +644,116 @@ when compiles(NatManager(gatewayPort: 1, ssdpPort: 1)):
     discard getEventLoop().poll()
     doAssert not getEventLoop().hasWork()
     echo "PASS: live UPnP removal tolerates slow replies and quit shortens an in-flight wait"
+
+    when declared(discoverIpv6Firewall):
+      const firewall = "urn:schemas-upnp-org:service:WANIPv6FirewallControl:1"
+      const permissions = "<FirewallEnabled>1</FirewallEnabled>" &
+        "<InboundPinholeAllowed>true</InboundPinholeAllowed>"
+
+      proc serve(server: TcpListener, action, fields: string,
+                 kind = firewall, expected = "", fault = 0) =
+        let client = runCps(withTimeout(server.accept(), 1500)).AsyncStream
+        defer: client.close()
+        let reader = newBufferedReader(client)
+        let headers = runCps(withTimeout(reader.readUntilHeaderEnd(), 1000))
+        var body = fields
+        if action.len == 0:
+          doAssert headers.startsWith("GET /root.xml ")
+        else:
+          doAssert "SOAPAction: \"" & kind & "#" & action & "\"" in headers, headers
+          var length = 0
+          for line in headers.splitLines():
+            if line.startsWith("Content-Length: "): length = parseInt(line.split(": ")[1])
+          let request = runCps(withTimeout(reader.readExact(length), 1000))
+          doAssert length > 0 and expected in request
+          if action == "AddPinhole":
+            doAssert "<InternalClient>2001:db8::1</InternalClient>" in request
+            doAssert "<LeaseTime>7200</LeaseTime>" in request
+          let response = if fault == 0:
+              "<u:" & action & "Response xmlns:u='" & kind & "'>" & fields & "</u:" & action & "Response>"
+            else:
+              "<s:Fault><detail><UPnPError xmlns='urn:schemas-upnp-org:control-1-0'><errorCode>" &
+                $fault & "</errorCode></UPnPError></detail></s:Fault>"
+          body = "<s:Envelope xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body>" &
+            response & "</s:Body></s:Envelope>"
+        let status = if fault == 0: "200 OK" else: "500 Error"
+        finish(client.write("HTTP/1.1 " & status & "\r\nContent-Length: " & $body.len & "\r\n\r\n" & body))
+
+      proc advertise(udp: UdpSocket, http: TcpListener, checkAll: bool) =
+        let search = udp.receive()
+        doAssert "M-SEARCH" in search.data
+        if not checkAll: doAssert firewall in search.data
+        for i in 1..(if checkAll: 2 else: 1): doAssert "M-SEARCH" in udp.receive().data
+        udp.reply(search, "HTTP/1.1 200 OK\r\nLocation: http://127.0.0.1:" &
+          $http.localPort() & "/root.xml\r\n\r\n")
+        http.serve("", "<root><service><serviceType>" & service &
+          "</serviceType><controlURL>/control</controlURL></service><service><serviceType>" &
+          firewall & "</serviceType><controlURL>/firewall</controlURL></service></root>")
+
+      block readOnlyAlternates:
+        let server = newUdpSocket()
+        server.bindAddr("127.0.0.1", 0)
+        let http = tcpListen("127.0.0.1", 0)
+        boundGatewayPort = server.localPort()
+        let mgr = loopbackManager()
+        let listing = RouterListing()
+        let probe = checkRouter(mgr, listing)
+        let first = server.receive()
+        doAssert first.data.startsWith("\2\0")
+        server.reply(first, "\2\x80" & repeat('\0', 22))
+        let second = server.receive()
+        doAssert second.data == "\0\0"
+        server.reply(second, "\0\x80\0\0\0\0\0\1\xcb\0\x71\5")
+        server.advertise(http, true)
+        http.serve("GetExternalIPAddress", "<NewExternalIPAddress>203.0.113.5</NewExternalIPAddress>", service)
+        http.serve("GetFirewallStatus", permissions)
+        http.serve("GetGenericPortMappingEntry", "", service, fault = 713)
+        let report = runCps(withTimeout(probe, 1000))
+        for label in ["PCP responded", "NAT-PMP responded", "UPnP IGD responded",
+                      "Pinholes permitted", "No ports were opened"]:
+          doAssert label in report, report
+        doAssert mgr.mappings.len == 0 and mgr.pinholes.len == 0 and mgr.isShuttingDown
+        doAssert "\"entries\":[]" in listing.payload
+        http.close()
+        server.noMoreRequests()
+        echo "PASS: Check Router probes all three protocols and IPv6 with no grant or deletion"
+
+      for accepting in [false, true]:
+        let server = newUdpSocket()
+        server.bindAddr("127.0.0.1", 0)
+        boundGatewayPort = server.localPort()
+        let http = tcpListen("127.0.0.1", 0)
+        let control = newPortMappingControl(6881, 6882, true, true, capture, attach,
+          loopbackManager, tcpEnabled = accepting, ipv6 = Ipv6Listeners(address: "2001:db8::1",
+            accepting: accepting, transports: {mpTcp, mpUdp}))
+        let mgr = attached
+        if accepting:
+          server.mappingReply(server.firstRequest(), 49001)
+          server.mappingReply(server.receive(), 49001)
+          server.advertise(http, false)
+          http.serve("GetFirewallStatus", permissions)
+          http.serve("AddPinhole", "<UniqueID>4</UniqueID>",
+                     expected = "<InternalPort>6881</InternalPort><Protocol>6</Protocol>")
+          http.serve("AddPinhole", "<UniqueID>5</UniqueID>",
+                     expected = "<InternalPort>6882</InternalPort><Protocol>17</Protocol>")
+        else:
+          server.mappingReply(server.firstRequest(6882, false), 49001)
+        finish(control.session.discovery)
+        let status = control.session.snapshot()
+        doAssert status.forwarded and status.active == 1 + ord(accepting)
+        if accepting: doAssert status.ipv6Firewall == "TCP granted · UDP granted"
+        else: doAssert status.ipv6Firewall.len == 0 and mgr.pinholes.len == 0
+        control.setEnabled(false)
+        var expected = {1'u8}
+        if accepting: expected.incl(2)
+        while expected.card > 0: server.mappingReply(server.receiveDelete(expected), 0)
+        if accepting:
+          for id in ["5", "4"]:
+            http.serve("DeletePinhole", "", expected = "<UniqueID>" & id & "</UniqueID>")
+        finish(control.stopping)
+        doAssert mgr.pinholes.len == 0 and mgr.mappings.len == 0 and mgr.shutdownError.len == 0
+        doAssert updates[^1] == MappingStatus(protocol: "Disabled")
+        finish(control.stop())
+        http.close()
+        server.noMoreRequests()
+      echo "PASS: incoming policy gates both IPv6 pinholes independently of the outbound uTP socket"

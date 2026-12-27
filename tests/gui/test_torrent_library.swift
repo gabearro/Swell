@@ -132,7 +132,7 @@ struct TorrentLibraryTests {
             precondition(!state.mappingNotice.isEmpty && !state.mappingLabel.contains("2×"))
         }
         state.natDoubleNat = false
-        for name in ["NAT-PMP", "PCP", "UPnP IGD"] {
+        for name in ["NAT-PMP", "PCP", "UPnP IGD", "PCP + NAT-PMP"] {
             state.natProtocol = name
             state.natActiveMappings = 0
             state.natTcpMapping = "Pending"
@@ -149,10 +149,16 @@ struct TorrentLibraryTests {
 
         // Exercise the generated field IDs with a partial, double-NAT grant.
         let detail = "The outer router declined one mapping. Check the router settings."
-        for (id, value) in [(UInt16(54), detail), (55, "6881 → 49001"), (56, "Failed")] {
+        for (id, value) in [(UInt16(54), detail), (55, "6881 → 49001"), (56, "Failed"),
+                            (108, "Pinholes prohibited"), (109, "TCP and UDP unverified"),
+                            (110, "TCP confirmed · UDP off")] {
             precondition(guiBridgeApplyPatchField(state: &state, fieldId: id,
                                                   valueType: guiBridgeValueTypeString, payload: Data(value.utf8)))
         }
+        precondition(state.natIpv6Firewall == "Pinholes prohibited")
+        precondition(state.natInbound4 == "TCP and UDP unverified")
+        precondition(state.natInbound6 == "TCP confirmed · UDP off")
+        precondition(state.mappingHelp.contains("IPv6 firewall · Pinholes prohibited"))
         precondition(guiBridgeApplyPatchField(state: &state, fieldId: 57,
                                               valueType: guiBridgeValueTypeString, payload: Data("Checking…".utf8)))
         precondition(state.routerCheck == "Checking…")

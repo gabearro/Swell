@@ -229,12 +229,20 @@ The **Peers** table remembers its own column and direction across torrents
 and launches. If the window is too narrow to show the sorted column,
 hover over its grouped header to check the active sort.
 
+Use **Back** and **Forward** in the toolbar or the View menu to revisit
+transfers and detail tabs. Each window remembers up to 100 stops, including
+the filter, tag and search at each stop. A new destination after Back clears
+the forward path. Removed transfers are skipped. If a transfer no longer
+matches a saved filter, Swell relaxes that filter so you can still see it.
+Sorting and live speed changes don't add stops.
+
 | Task | Shortcut |
 | --- | --- |
 | Add a torrent or magnet | ⌘N |
 | Filter the local transfer list | ⌘F |
 | Search for torrents | ⇧⌘F |
 | Open Overview, Files, Peers, Trackers or Pieces | ⌘1 through ⌘5 |
+| Go Back or Forward | ⌘[ or ⌘] |
 | Toggle sidebar | ⌃⌘S |
 | Show or hide details in Transfer Table | ⌘I |
 | Expand or restore details in Transfer Table | ⇧⌘I |
@@ -728,7 +736,10 @@ Web seeds work independently of WebTorrent.
   direct dial running.
 - **TEX** indicates advertised tracker exchange support. The **Trackers**
   tab shows each tracker's source, the last exchange, URL counts and
-  rejected suggestions with reasons. The peer must negotiate the
+  rejected suggestions with reasons. During negotiation, peers can
+  compare fingerprints of their shareable tracker lists. If the lists
+  match, **No messages yet** is normal until a new tracker becomes
+  available to share. The peer must negotiate the
   extension and send a usable address before a suggestion appears under
   **Peer Exchange**. An accepted tracker is counted as working only
   after a successful response. Suggestions retire after two consecutive
@@ -777,18 +788,19 @@ With uTP enabled, the UDP socket stays open. While incoming connections
 are off, an unsolicited uTP request receives no handshake reply. A relay
 can still introduce a peer on a public torrent when **Hole punching** is
 enabled. The introduction must match the peer address, port and swarm.
-Automatic port mapping, if enabled, can still request the UDP port.
+Automatic port mapping, if enabled, can still request the IPv4 UDP port.
+Swell requests no IPv6 pinholes while incoming connections are off.
 The CLI uses the same saved preference when loading a session.
 
-Open **Settings → NAT → Check router** to look for PCP, NAT-PMP or
-UPnP IGD support. The check works with automatic mapping disabled and
+Open **Settings → NAT → Check Router** to check router services.
+The check works with automatic mapping disabled and
 leaves existing mappings alone. The GUI also requests the router's UPnP
 mapping table, even when PCP or NAT-PMP answers first. Each row shows the
 external port and its local destination. **This Mac** identifies the local
 address, which may include mappings made by other apps.
-The IPv4 mapping list cannot tell you whether IPv6 is reachable. IPv6
-peers may connect directly when the router and Mac firewalls permit it.
-**Check router** also reports the client's actual TCP and uTP ports and
+Swell probes PCP, NAT-PMP and UPnP IGD individually and checks for
+IPv6 firewall control.
+**Check Router** also reports the client's actual TCP and uTP ports and
 address families at the time of the check. These local socket details
 remain available on profiles that disable router discovery. The check
 does not contact an external service to probe your ports.
@@ -810,23 +822,38 @@ Router discovery uses UDP 5351 for PCP and NAT-PMP, UDP 1900 for UPnP
 discovery and the router's advertised HTTP endpoint for UPnP control.
 **Check Router** tests access without opening ports. With automatic
 mapping enabled, Swell retries failed discovery at increasing intervals
-up to five minutes. **Current Status** shows the result for the listeners.
+up to five minutes. **Router grants** shows the result for the listeners.
 
 Change **Automatic port mapping** and click **Save** to apply it to the
 running listeners. Turning it off stops renewals and asks the router to
 remove the mappings granted to this session. **Removing mappings…** stays
 visible while the router responds. On a UPnP timeout, the client checks
 whether the mapping is gone. It retries once only if the router still lists
-the same address, ports, protocol and app description. Check **Current
-Status** for a warning if removal remains uncertain. Enabling it again starts
+the same address, ports, protocol and app description. Check **Router
+grants** for a warning if removal remains uncertain. Enabling it again starts
 fresh discovery after cleanup finishes. Saving a new listen port or uTP
 setting reconnects the active transfers and reopens the listeners.
 
-**Current Status** shows the actual listener and the port granted by the
-router for each transport. A partial result can mean one protocol failed
-or an upstream router still needs forwarding. A grant alone cannot confirm
-that an Internet peer can connect. A second router or carrier-grade NAT
-may still block traffic.
+**Router grants** shows the local and router ports for each transport.
+With the updated runtime, a refusal can move one transport from PCP to
+NAT-PMP to UPnP IGD while the other keeps its lease. A lost response can
+leave a rule on the router. Swell only tries another protocol if it can
+rule out a duplicate grant. It can ask a second router for forwarding
+when the first router supplies a verifiable upstream route. A shared
+carrier address can require help from your provider.
+
+On compatible routers the updated runtime requests temporary IPv6 firewall
+pinholes for accepting listeners. IPv6 peers may also connect directly
+when the router and Mac firewalls permit it. The absence of an IPv6
+control service says nothing about whether the port is open.
+
+**Incoming peers** reports direct public BitTorrent handshakes separately
+for IPv4 and IPv6, TCP and uTP. Confirmation lasts ten minutes from the
+connection, and resets when its listener or mapping changes. Swell allows
+time for a delayed uTP introduction and excludes known hole punches,
+WebRTC and local peers. Quiet swarms stay unverified. A missing listener
+is unreachable, and a disabled transport is off. No external test service
+is used.
 
 Hole punching uses a mutual peer to arrange simultaneous uTP connections.
 Turn on **uTP** and **Hole punching** in **Settings → BitTorrent**. Peer
@@ -838,7 +865,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.1.3`) in the
+Swell sends its name and app version (for example, `Swell/1.1.4`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

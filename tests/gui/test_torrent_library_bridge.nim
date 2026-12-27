@@ -1,5 +1,5 @@
 ## In-memory command, queue, schedule and UI bridge coverage. No listeners.
-import std/tempfiles
+import std/[importutils, tempfiles]
 include ../../examples/gui/torrent/bridge
 when declared(MagnetLink): import ./v2_fixture
 include "bridge_actions.nim.inc"
@@ -528,6 +528,121 @@ proc drivesAndSources() =
   issue(tagSelectTorrent, [input(fldSelectedTorrentId, -1)])
   doAssert gDetailTab == 0
   echo "PASS: mount path, original UUID, manual pause, background imports and detail continuity"
+
+proc peerReachabilityChecks() =
+  reset()
+  var listeners = ListenerBindings(ports: [7100'u16, 7101'u16], localV6: "2600:1:2:3::1")
+  for family in ListenerFamily:
+    for proto in MappingProto: listeners.paths[family][proto] = lpListening
+  var evidence: ListenerEvidence
+  evidence.configure(listeners, 1000)
+  let unverified = evidence.reachability(1001)
+  for family in ListenerFamily:
+    doAssert unverified[family] == [prUnverified, prUnverified]
+  proc incoming(ip: string, transport: TransportKind, t = 1001.0): PeerConn =
+    PeerConn(ip: ip, transport: transport, source: srcIncoming, inbound: true,
+      handshakeComplete: true, connectedAt: t, handshakeAt: t + 0.1)
+  for ip in ["127.0.0.1", "10.0.0.2", "100.69.0.2", "192.168.3.8", "192.0.2.3",
+             "::ffff:ac10:0002", "fe80::a", "2001:db8::1", "2600:1:2:3::f", "incoming"]:
+    evidence.observe(incoming(ip, ptTcp), 1060)
+  let ip = "8.8.8.8" # Synthetic objects only. No sockets or external probes.
+  evidence.observe(incoming(ip, ptWebRtc), 1060)
+  evidence.observe(incoming(ip, ptTcp, 999), 1060)
+  for i in 0..8:
+    let p = incoming(ip, ptUtp)
+    case i
+    of 0: p.inbound = false
+    of 1: p.source = srcHolepunch
+    of 2: p.reconnectedAt = 1004
+    of 3: p.requireIntroduction = true
+    of 4: p.duringRendezvous = true
+    of 5: p.introducedBy = "relay"
+    of 6: p.handshakeComplete = false
+    of 7: p.incomingSynAt = 999
+    else: p.pendingIntroductions.setLen(1)
+    evidence.observe(p, 1060)
+  let udp = incoming("2600:1:2:4::6", ptUtp, 1050)
+  evidence.observe(udp, 1060)
+  doAssert evidence.reachability(1060) == unverified
+  evidence.observe(udp, 1081)
+  evidence.observe(incoming("::ffff:808:808", ptTcp), 1081)
+  doAssert evidence.reachability(1081)[ipv4Peers] == [prConfirmed, prUnverified]
+  doAssert evidence.reachability(1081)[ipv6Peers] == [prUnverified, prConfirmed]
+  evidence.setWanAddress(ip, 1082)
+  evidence.observe(incoming(ip, ptTcp, 1083), 1084)
+  doAssert evidence.reachability(1084)[ipv4Peers][mpTcp] == prUnverified
+  evidence.observe(udp, 1050 + ReachWindow)
+  doAssert evidence.reachability(1050 + ReachWindow) == unverified
+  listeners.paths[ipv4Peers][mpTcp] = lpMissing
+  listeners.paths[ipv6Peers][mpTcp] = lpOff
+  listeners.paths[ipv6Peers][mpUdp] = lpUnknown
+  listeners.ports[mpUdp] = 7200
+  evidence.configure(listeners, 1800)
+  evidence.observe(incoming("9.9.9.9", ptUtp, 1799), 1850)
+  doAssert evidence.reachability(1850)[ipv4Peers] == [prUnreachable, prUnverified]
+  doAssert evidence.reachability(1850)[ipv6Peers] == [prOff, prUnverified]
+
+  # A grant and an actual peer establish separate facts, even when mapping
+  # is turned off. Verify the mailbox and generated patch contract too.
+  gListenerEvidence = ListenerEvidence()
+  gListenerEvidence.configure(listeners, epochTime() - 60)
+  publishMapping(MappingStatus(protocol: "PCP", udp: "7200 → 7200", active: 1,
+    forwarded: true, ipv6Firewall: "Pinholes prohibited"))
+  let first = issue(tagPoll)
+  doAssert first.stringValue(fldNatIpv6Firewall) == "Pinholes prohibited"
+  doAssert "UDP unverified" in first.stringValue(fldNatInbound4)
+  doAssert first.stringValue(fldNatInbound6) == "TCP off · UDP unverified"
+  publishMapping(MappingStatus(protocol: "Disabled"))
+  discard issue(tagPoll)
+  let now = epochTime()
+  gListenerEvidence.observe(incoming("9.9.9.9", ptUtp, now + 1), now + 32)
+  doAssert gListenerEvidence.reachability(now + 32)[ipv4Peers][mpUdp] == prConfirmed
+  doAssert gListenerEvidence.reachability(now)[ipv4Peers][mpUdp] == prUnverified
+  # A background torrent, with no peer table open, updates the actual
+  # mailbox once. Its endpoint never appears in the reachability fields.
+  privateAccess(TorrentClient)
+  let torrent = TorrentClient()
+  let direct = incoming("9.9.9.9", ptUtp, now - 40)
+  direct.connGeneration = 1
+  direct.state = psActive
+  # activePeers walks the same cached key list the engine fills at admission.
+  const key = "9.9.9.9:6881"
+  torrent.peers[key] = direct
+  torrent.peerKeysCached.add(key)
+  gListenerEvidence.invalidate(ipv4Peers, mpUdp, now - 60)
+  var rates: PeerRates
+  var metrics: ActivityMetrics
+  let background = readPeerCounters(rates, torrent, 1, false, true, metrics, peerSampleTime())
+  doAssert background.utp == 1 and background.rows.len == 0
+  publishReachability()
+  let observed = issue(tagPoll)
+  doAssert observed.stringValue(fldNatProtocol) == "Disabled"
+  doAssert observed.stringValue(fldNatInbound4) == "TCP unreachable (no listener) · UDP confirmed"
+  publishReachability()
+  doAssert gEventQueue.count.load(moAcquire) == 0
+  gListenerEvidence = ListenerEvidence()
+  gLastMapping = MappingStatus()
+  gLastReach = default(PeerReachability)
+  echo "PASS: passive listener evidence, address families, direct handshakes, clock rollback and expiry"
+
+proc historySelection() =
+  reset()
+  for i in 0..2:
+    doAssert registerTorrent("item " & $i, "", true, @[]) == i
+  for i in 0..<150:
+    let id = (i * 2) mod 3
+    let tab = i mod 5
+    let reply = issue(tagNavigateTransfer, [input(fldSelectedTorrentId, id), input(fldDetailTab, tab)])
+    doAssert gSelectedTorrentId == id and gSelectedTorrentIdAtomic.load(moAcquire) == id
+    doAssert gDetailTab == tab and gVisibleDetails.load(moAcquire) == detailMask(tab)
+    doAssert decodeInt64Bytes(bytesFromString(reply.stringValue(fldSelectedTorrentId)), -2) == id
+    doAssert decodeInt64Bytes(bytesFromString(reply.stringValue(fldDetailTab)), -2) == tab
+  issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 900), input(fldDetailTab, 2)])
+  doAssert gSelectedTorrentId == -1 and gSelectedTorrentIdAtomic.load(moAcquire) == -1
+  doAssert gDetailTab == 0
+  issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 0), input(fldDetailTab, -2)])
+  doAssert gSelectedTorrentId == 0 and gDetailTab == 0
+  echo "PASS: navigation restores the transfer and tab in one patch, rejects missing targets"
 
 proc appendPatches() =
   reset()
@@ -1106,6 +1221,8 @@ originalSeeds()
 restoredAliases()
 restoredSeeds()
 drivesAndSources()
+peerReachabilityChecks()
+historySelection()
 appendPatches()
 dropBatch()
 batchPressure()

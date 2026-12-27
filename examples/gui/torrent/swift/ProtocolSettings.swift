@@ -47,7 +47,8 @@ enum SettingsPane: Int, CaseIterable {
         case .downloads: 410
         case .bandwidth: 424
         case .network: 530
-        case .nat, .bitTorrent: 574
+        case .nat: 632
+        case .bitTorrent: 574
         }
     }
 }
