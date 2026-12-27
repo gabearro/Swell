@@ -1317,7 +1317,9 @@ private struct ArchiveTransferPicker: View, Equatable {
         let name = selected < 0 ? "All transfers" :
             choices.first(where: { $0.id == selected })?.name ?? "All transfers"
         if choices.count <= ActivityWindow.Choice.menuLimit {
-            Picker("Transfer", selection: Binding(get: { selected }, set: choose)) {
+            // Explicit setters avoid the Swift 6.3 IRGen crash when SwiftUI
+            // converts an actor-isolated function into a generic Binding setter.
+            Picker("Transfer", selection: Binding(get: { selected }, set: { choose($0) })) {
                 Text("All transfers").tag(-1)
                 ForEach(choices) { choice in
                     Text(choice.name).lineLimit(1).tag(choice.id)
@@ -1498,7 +1500,8 @@ struct ActivityPanel: View {
             }
             Divider()
             HStack(spacing: 14) {
-                Toggle("Record on this Mac", isOn: Binding(get: { model.recording }, set: model.setRecording))
+                Toggle("Record on this Mac", isOn: Binding(
+                    get: { model.recording }, set: { model.setRecording($0) }))
                     .toggleStyle(.switch).fixedSize()
                     .help("Recording continues when this window closes. Switching it off keeps previously recorded measurements. Clear History deletes them.")
                 Text("Up to 24 hours of local measurements. Names, file paths and peer addresses stay out of history.")
