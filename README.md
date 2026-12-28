@@ -166,7 +166,7 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.1 pins CPS BitTorrent 1.2.0. This engine keeps peer discovery
+Swell 1.2.2 pins CPS BitTorrent 1.2.0. This engine keeps peer discovery
 open for stalled downloads in standby and supplies the live seeding
 measurements in Overview.
 
@@ -1138,7 +1138,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.2.1`) in the
+Swell sends its name and app version (for example, `Swell/1.2.2`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

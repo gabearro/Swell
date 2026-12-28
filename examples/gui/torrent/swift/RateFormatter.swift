@@ -584,7 +584,8 @@ extension Torrent {
 
     var showsProtocolFlags: Bool {
         (state == "downloading" || state == "seeding" || state == "selected") &&
-        (protocolPexEnabled || showsLsdFlag || protocolUtpEnabled || protocolWebTorrentEnabled || protocolHolepunchEnabled)
+        (protocolDhtEnabled || protocolPexEnabled || showsLsdFlag || protocolUtpEnabled ||
+         protocolWebTorrentEnabled || protocolHolepunchEnabled)
     }
 
     var trackerSeedLabel: String {

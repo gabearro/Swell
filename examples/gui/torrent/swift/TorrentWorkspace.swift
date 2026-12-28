@@ -885,6 +885,12 @@ struct TransferNetworkButton: View {
         _snapshot = WorkspaceState(initialValue: Summary(store.state))
     }
 
+    // SwiftUI can use the content builder from before the first click. Let
+    // the presentation binding alone decide whether the popover is visible.
+    var details: some View {
+        TransferNetworkDetails(store: store, isDark: isDark)
+    }
+
     var body: some View {
         let warning = [.cleanupWarning, .partial, .unavailable, .inactive].contains(snapshot.mapping)
         Button { showing.toggle() } label: {
@@ -903,9 +909,7 @@ struct TransferNetworkButton: View {
         .help("Show network status and port mappings")
         .accessibilityLabel("Network status")
         .accessibilityValue("\(snapshot.nodes) DHT nodes, \(snapshot.label)")
-        .popover(isPresented: $showing) {
-            if showing { TransferNetworkDetails(store: store, isDark: isDark) }
-        }
+        .popover(isPresented: $showing) { details }
         .onReceive(store.$state.map(Summary.init).removeDuplicates()) { value in
             if value != snapshot { snapshot = value }
         }

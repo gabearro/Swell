@@ -12,6 +12,7 @@ extension TorrentLibraryTests {
         testNativeCollectionTransitions()
         testCollapsedSidebar()
         testWorkspacePaneReuse()
+        testNetworkPopover()
         testLargeMenuBatch()
         testReviewedTransfers()
         testAddSheetTransitions()
@@ -77,14 +78,31 @@ extension TorrentLibraryTests {
             let fresh = show(.files)
             precondition(fresh !== previous && fresh.rootView.rows.torrent == rows[1])
         }
-        store.state.torrents = rows
+        print("PASS: unchanged pane hosts survive repeated visits and hidden rows refresh only on return")
+    }
+
+    @MainActor private static func testNetworkPopover() {
+        let store = GUIStore()
+        store.state.natProtocol = "Disabled"
+        let button = TransferNetworkButton(store: store, isDark: false)
+        // SwiftUI can ask for content with the button's pre-click state.
+        // Even a new library with no nodes must have a visible network panel.
+        let empty = NSHostingView(rootView: button.details).fittingSize
+        precondition(empty.width > 0 && empty.height > 0)
+
+        store.state.statusDhtNodes = 236
         let summary = TransferNetworkButton.Summary(store.state)
+        store.state.torrents = [Torrent(id: 2, name: "DHT only", state: "seeding", protocolDhtEnabled: true)]
         store.state.selectedTorrentId = 2
         store.state.natExternalIp = "192.0.2.20"
         precondition(summary == TransferNetworkButton.Summary(store.state))
+        let active = NSHostingView(rootView: button.details).fittingSize
+        precondition(active.height > empty.height)
+        store.state.torrents[0].state = "paused"
+        precondition(NSHostingView(rootView: button.details).fittingSize.height == empty.height)
         store.state.statusDhtNodes += 1
         precondition(summary != TransferNetworkButton.Summary(store.state))
-        print("PASS: unchanged pane hosts survive repeated visits and hidden rows refresh only on return")
+        print("PASS: network popover has content on first open and shows active DHT-only transfers")
     }
 
     private static func testCollectionPredicates() {
