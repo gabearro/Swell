@@ -1,5 +1,5 @@
 ## In-memory session and UI checks. Never start discovery or load a real session.
-import std/importutils
+import std/[importutils, tempfiles]
 include ../../examples/gui/torrent/bridge
 include "bridge_actions.nim.inc"
 
@@ -220,13 +220,14 @@ block independentTrackerStats:
   tc.trackerRuntime[a] = TrackerRuntime(url: a, status: "working", seeders: 0,
     leechers: 2, lastAnnounce: 1, nextAnnounce: 121)
   let rows = snapshotTrackers(tc, false)
-  doAssert rows.len == 2 and rows[0].url == a and rows[1].url == b
-  doAssert rows[0].seeders == 0 and rows[0].leechers == 2 and rows[0].completed == -1
-  doAssert rows[1].seeders == -1 and rows[1].leechers == -1
+  # The legacy URL comes second in the list. Its counts must follow its row.
+  doAssert rows.len == 2 and rows[0].url == b and rows[1].url == a
+  doAssert rows[1].seeders == 0 and rows[1].leechers == 2 and rows[1].completed == -1
+  doAssert rows[0].seeders == -1 and rows[0].leechers == -1
   tc.trackerRuntime[a].lastScrape = 2
   tc.trackerRuntime[a].status = "updating"
   let updating = snapshotTrackers(tc, false)
-  doAssert updating[0].completed == 0 and updating[0].nextAnnounce == 0
+  doAssert updating[1].completed == 0 and updating[1].nextAnnounce == 0
   doAssert snapshotTrackers(tc, true)[0].status == "disabled"
   when declared(restoreTrackers):
     doAssert tc.replaceTrackers(@[@[b]])
@@ -234,6 +235,37 @@ block independentTrackerStats:
     doAssert replaced.len == 1 and replaced[0].url == b
     doAssert tc.restoreTrackers()
     doAssert snapshotTrackers(tc, false) == updating
+
+block trackerTierPrecedence:
+  let a = "https://a.invalid/announce"
+  let b = "https://b.invalid/announce"
+  let legacy = "https://legacy.invalid/announce"
+  let root = createTempDir("swell-tiers-", "")
+  defer: removeDir(root)
+  var cmd = BridgeCommand(kind: cmdAddTorrentFile, text: root / "tiered.torrent", intParam: 42)
+  cmd.config.downloadDir = root
+  proc field(s: string): string = $s.len & ":" & s
+  let header = "d8:announce" & field(legacy)
+  let tiers = "13:announce-listll" & field(b) & field(b) & "el" & field(a) & field(b) & "ee"
+  let info = "4:infod6:lengthi4e4:name4:demo12:piece lengthi4e6:pieces20:" & repeat('x', 20) & "ee"
+  writeFile(cmd.text, header & tiers & info)
+  let source = prepareSource(cmd)
+  doAssert source.meta.announce == b and readFile(cmd.text) == header & tiers & info
+  for update in [inspectPaused(cmd), metadataEvent(42, source.meta[], uiClientReady)]:
+    doAssert update.trackerTiers == @[@[b], @[a]]
+    doAssert update.announceUrls == @[b, a] and update.intParam2 == 2
+  let tc = newTorrentClient(source.meta[])
+  let rows = snapshotTrackers(tc, false)
+  doAssert rows.len == 2 and rows[0].url == b and rows[1].url == a
+  doAssert tc.replaceTrackers(@[@[legacy]])
+  doAssert snapshotTrackers(tc, false)[0].url == legacy
+  doAssert tc.restoreTrackers() and snapshotTrackers(tc, false) == rows
+  tc.stop()
+  writeFile(cmd.text, header & info)
+  let fallback = inspectPaused(cmd)
+  doAssert fallback.trackerTiers == @[@[legacy]] and fallback.announceUrls == @[legacy]
+  doAssert prepareSource(cmd).meta.announce == legacy
+  echo "PASS: active and paused tracker lists, counts, legacy fallback and manual restore agree"
 
 block clientSnapshots:
   # Feed real client events through the CPS drain without starting any sockets.
@@ -1431,7 +1463,6 @@ block unchangedLibrary:
 
 echo "PASS: unchanged library, independent detail/status updates and finite rates"
 
-import std/tempfiles
 block rejectedSettings:
   bridgeResetForTest()
   let oldHome = getEnv("HOME")

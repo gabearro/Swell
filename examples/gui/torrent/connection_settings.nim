@@ -3,6 +3,7 @@
 ## so a proxy password can never enter session.json or a UI reply.
 import std/[json, os, strutils, sets]
 import cps/bittorrent/client
+from cps/bittorrent/metainfo import TorrentMetainfo
 import ./transfer_policy
 
 type
@@ -245,11 +246,17 @@ proc applyConnectionRules*(cfg: var ClientConfig, settings: TorrentConnections, 
     if sent > 0 and sent < high(int64).float: cfg.shareModeUploaded = sent.int64
 
 proc originalTiers*(announce: string, tiers: seq[seq[string]]): seq[seq[string]] =
-  ## Preserve exact tier order while collapsing duplicate URLs in metainfo.
+  ## Preserve BEP 12 tier order and use the legacy URL only without a list.
   var seen: HashSet[string]
   for tier in tiers:
     var urls: seq[string]
     for url in tier:
       if url.len > 0 and not seen.containsOrIncl(url): urls.add(url)
     if urls.len > 0: result.add(move urls)
-  if announce.len > 0 and announce notin seen: result.insert(@[announce], 0)
+  if result.len == 0 and announce.len > 0: result.add(@[announce])
+
+proc preferAnnounceList*(meta: var TorrentMetainfo) =
+  ## Apply only to the engine's working copy of a parsed .torrent. Older
+  ## engines prepend announce even when a different list takes precedence.
+  if meta.announceList.len > 0 and meta.announceList[0].len > 0:
+    meta.announce = meta.announceList[0][0]

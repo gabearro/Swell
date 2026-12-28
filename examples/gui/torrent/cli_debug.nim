@@ -910,8 +910,7 @@ proc snapshotTrackers(client: TorrentClient): seq[TrackerState] =
   template addUrl(url: string) =
     if url.len > 0 and not seen.containsOrIncl(url):
       urls.add(url)
-  addUrl(client.metainfo.announce)
-  for tier in client.metainfo.announceList:
+  for tier in client.trackerTiers():
     for url in tier:
       addUrl(url)
   for url in trackers.keys:
@@ -1136,6 +1135,7 @@ proc prepareSource(cmd: BridgeCommand): PreparedSource {.gcsafe.} =
     else:
       # The published bencode parser lacks a gcsafe forward declaration.
       {.cast(gcsafe).}: result.meta[] = parseTorrent(readFile(cmd.text))
+    result.meta[].preferAnnounceList()
   let key = if result.meta != nil: result.meta.info.magnetCacheKey else: result.magnet.cliMagnetKey
   if cmd.expectedHash.len > 0 and cmpIgnoreCase(cmd.expectedHash, key) != 0:
     raise newException(ValueError, "Source no longer matches the saved info hash")

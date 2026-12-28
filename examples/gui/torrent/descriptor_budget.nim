@@ -129,14 +129,20 @@ proc rebalance[T](budget: var PeerBudget[T], now = default(MonoTime)) =
   # Distribute capacity left by small explicit limits among larger swarms.
   # Include the integer remainder. With 100 torrents and 472 slots,
   # rounding every allowance down would leave 72 connections unused.
-  var reclaimable = 0
-  for entry in budget.entries: reclaimable += max(0, share - requestedSlots(entry))
+  var extra = slots mod budget.entries.len
+  var receivers = 0
+  for entry in budget.entries:
+    let requested = requestedSlots(entry)
+    if requested > share: inc receivers
+    else: extra += share - requested
   # Separate the steady-state target from the number we can admit now.
   # Otherwise a small newcomer can briefly halve the incumbent's cap,
   # disconnecting useful peers only to dial replacements a second later.
-  let targetLevel = if reclaimable == 0: share
-                    else: budget.fairLevel(slots,
-                      share + reclaimable + slots mod budget.entries.len, false)
+  # The final pass can give each receiver one extra slot. Raise the
+  # common level first if some swarms can use more than one, even when
+  # the other limits exactly match the equal share.
+  let targetLevel = if receivers == 0 or extra <= receivers: share
+                    else: budget.fairLevel(slots, share + extra, false)
   let available = budget.fairLevel(slots, targetLevel, true)
   budget.draining = available < targetLevel
   var remainder = slots

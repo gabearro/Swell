@@ -1,4 +1,4 @@
-version = "1.2.2"
+version = "1.2.3"
 author = "Gabriel Arrouye"
 description = "Swell is a native macOS app built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"
@@ -8,7 +8,7 @@ skipDirs = @["tests", "benchmarks", ".github", "scripts", "docs"]
 requires "nim >= 2.0.0"
 requires "https://github.com/gabearro/cps-runtime == 2.1.5"
 requires "https://github.com/gabearro/cps-tls == 2.1.5"
-requires "https://github.com/gabearro/cps-bittorrent == 1.2.0"
+requires "https://github.com/gabearro/cps-bittorrent == 1.2.1"
 requires "https://github.com/gabearro/cps-native-gui == 1.1.0"
 
 import std/strutils
@@ -45,6 +45,7 @@ const testCommands = [
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_lsd.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_reconfiguration.nim",
   "nim c -r tests/gui/test_torrent_descriptors.nim",
+  "nim c -r tests/gui/test_torrent_profile_dates.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_port_mapping.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_bridge_shutdown.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_magnet_cache.nim",
@@ -56,6 +57,8 @@ const testCommands = [
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_drive_management.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_profiles.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_lifecycle.nim",
+  "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_queue_handoffs.nim",
+  "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_seed_goals.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_edits.nim",
   "nim c --threads:on --mm:atomicArc -r tests/gui/test_torrent_seeding.nim",
   "bash tests/gui/run_cli_tests.sh"]
@@ -64,3 +67,6 @@ task test, "Run the project test suite":
   let shard = testShard(testCommands.len)
   for i in countup(shard.first, testCommands.high, shard.stride):
     exec testCommands[i]
+
+task testContracts, "Verify Lean transfer policies against the offline Swell bridge":
+  exec "python3 tests/formal/check.py"

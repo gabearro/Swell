@@ -221,7 +221,7 @@ proc serviceDownloadQueue(nowSeconds: float, updates: ptr seq[int] = nil): bool 
   let enabled = gRuntime.automaticQueue and limit > 0
   let budget = min(limit, 2)
   var stalled, oldest, excess, cold = -1
-  var waiting, warm, busy, retiring, transitioning = 0
+  var waiting, warm, busy, retiring, transitioning, pendingYields = 0
   var pendingDrains: seq[int]
   var recheck = false
   template candidate(i: int) =
@@ -257,7 +257,9 @@ proc serviceDownloadQueue(nowSeconds: float, updates: ptr seq[int] = nil): bool 
           cold = i
       continue
     if ts.holdsSlot: inc busy
-    if ts.standby.request != 0: continue
+    if ts.standby.request != 0:
+      if transitioningGate and not parked: inc pendingYields
+      continue
     let fresh = ts.freshObservation(nowSeconds)
     let available = fresh and ts.seed.sampled and ts.seed.readyPeers > 0
     if parked:
@@ -312,7 +314,11 @@ proc serviceDownloadQueue(nowSeconds: float, updates: ptr seq[int] = nil): bool 
   if not enabled: return
   if warm - retiring - transitioning > budget and excess >= 0:
     return retireProbe(if oldest >= 0: oldest else: excess, nowSeconds, updates)
-  if waiting > 0 and stalled >= 0 and busy >= limit:
+  # A proposed yield still occupies its slot, but already covers one waiter.
+  # A delayed reply must not park a second owner or evict a discovery probe
+  # for the same demand. A refusal frees that waiter on the next service tick.
+  if waiting <= pendingYields: return
+  if stalled >= 0 and busy >= limit:
     when declared(setDownloadStandby):
       let draining = gTorrents[stalled].seed.readyPeers > 0
       if warm < budget: return requestStandby(gTorrents[stalled], true, draining)
@@ -402,7 +408,7 @@ proc serviceSeeding(nowSeconds: float, rows: var seq[int]): bool =
     let observed = not expired and ts.seed.sampled and ts.seed.knownPeers > 0
     let protected = ts.policy.protectLastSeed and ts.status == tsSeeding
     let otherCopies = if observed: ts.seed.observedCopies else: 0
-    if copies == 0 or otherCopies < copies:
+    if copies == 0 or otherCopies < copies or ts.seedSampleTime <= ts.seedRejectedThrough:
       ts.healthySince = 0
     elif ts.healthySince <= 0 or elapsed < 0 or elapsed > ObservationLifetime:
       ts.healthySince = ts.seedSampleTime

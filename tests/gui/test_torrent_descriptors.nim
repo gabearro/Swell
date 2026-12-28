@@ -168,6 +168,36 @@ block distributeRemainder:
   doAssert clients[^1].config.maxPeers == budget.peerSlots - 99
   echo "PASS: remainder slots stay usable under equal and unequal demand"
 
+block concentratedRemainder:
+  # Three swarms want exactly the equal share. The last can use both
+  # remainder slots, regardless of its position in the registration order.
+  for receiver in 0 .. 3:
+    var budget = PeerBudget[TestTransfer](descriptorLimit: 256)
+    var clients: array[4, TestTransfer]
+    for i in 0 .. 3:
+      clients[i] = transfer(20)
+      budget.registerTransfer(clients[i], limit = if i == receiver: 0 else: 6)
+    doAssert budget.peerSlots == 26
+    for i, client in clients:
+      doAssert client.config.maxPeers == (if i == receiver: 8 else: 6)
+    let active = clients[receiver]
+    active.connectedPeerCount = 7
+    active.halfOpenCount = 1
+    budget.setRequestedPeers(25)
+    doAssert active.config.maxPeers == 8
+    let next = clients[(receiver + 1) mod clients.len]
+    doAssert budget.setTransferLimit(active, 6)
+    doAssert budget.setTransferLimit(next, 0)
+    doAssert next.config.maxPeers == 6
+    let now = getMonoTime()
+    active.connectedPeerCount = 6
+    budget.refreshPeerLimits(now)
+    doAssert next.config.maxPeers == 7 # The dial still holds the last slot.
+    active.halfOpenCount = 0
+    budget.refreshPeerLimits(now + initDuration(seconds = 1))
+    doAssert next.config.maxPeers == 8
+  echo "PASS: one swarm can use multiple remainder slots at the equal-share boundary"
+
 block narrowSession:
   var budget = PeerBudget[TestTransfer](descriptorLimit: 256)
   doAssert budget.pendingPeerLimit == 8

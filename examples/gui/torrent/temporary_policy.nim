@@ -54,8 +54,11 @@ proc deadlineFor*(duration: string, clock: DateTime): int =
   of "15m": result = clock.toTime.toUnix.int + 15 * 60
   of "1h": result = clock.toTime.toUnix.int + 60 * 60
   of "tomorrow":
-    # Calendar arithmetic, including 23-hour and 25-hour local days.
-    let tomorrow = clock + initTimeInterval(days = 1)
+    # Advance only the civil date. Carrying today's hour into tomorrow
+    # can land in a late DST gap and normalize into the day after that.
+    # Use UTC for date arithmetic, then resolve midnight in the local zone.
+    let tomorrow = dateTime(clock.year, clock.month, clock.monthday, zone = utc()) +
+                   initDuration(days = 1)
     result = dateTime(tomorrow.year, tomorrow.month, tomorrow.monthday,
                       zone = clock.timezone).toTime.toUnix.int
   else: raise newException(ValueError, "Choose 15 minutes, an hour or until tomorrow.")

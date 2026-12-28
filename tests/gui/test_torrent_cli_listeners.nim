@@ -57,8 +57,9 @@ proc checkTrackerSnapshot() =
   const secret = "https://alice:pw@tracker.invalid:444/abcdef/announce?key=private-value"
   let info = TorrentInfo(name: "demo", totalLength: 4, pieceLength: 4, isPrivate: true,
     pieces: repeat('x', 20), files: @[FileEntry(path: "demo", length: 4)])
-  let tc = newTorrentClient(TorrentMetainfo(info: info, announce: secret, announceList:
-    @[@["udp://tracker.invalid:6970?token=private-value", "udp://tracker.invalid:6969"]]))
+  const last = "udp://tracker.invalid:6969"
+  let tc = newTorrentClient(TorrentMetainfo(info: info, announce: last, announceList:
+    @[@[secret], @["udp://tracker.invalid:6970?token=private-value", last]]))
   tc.state = csDownloading
   tc.trackerRuntime[secret] = TrackerRuntime(status: "error", errorText: "Timed out: " & secret &
     "\r\n192.0.2.7")

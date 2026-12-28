@@ -718,7 +718,7 @@ type
     trackerExchangeReport: string
     # Data copied from TorrentClient for main-thread use (uiClientReady)
     fileInfo: seq[tuple[path: string, length: int64]]  # metainfo files
-    announceUrls: seq[string]    # all tracker URLs (announce + announceList)
+    announceUrls: seq[string]    # original tiers flattened in tracker order
     downloadDir: string          # client config download dir
     volumeId: string             # persistent ID of the mounted destination
     # Protocol/runtime telemetry snapshot (uiProgress)
@@ -788,7 +788,7 @@ type
     id: int
     policy: TransferPolicy
     seed: SeedInsights
-    seedSampleTime, healthySince: float
+    seedSampleTime, healthySince, seedRejectedThrough: float
     goalCheck: SeedCheck
     selectionTicket: int  # Until the worker applies the edit and reports fresh progress.
     selectionConfirmed, selectionClaimsSlot: bool
@@ -2660,8 +2660,7 @@ proc snapshotTrackers(client: TorrentClient, stopped: bool): seq[RawTrackerData]
         rows[^1].contributor = client.trackerContributor(url)
         rows[^1].exchangeVerified = client.trackerExchangeVerified(url)
   withSpinLock(client.trackerLock):
-    appendTracker(client.metainfo.announce)
-    for tier in client.metainfo.announceList:
+    for tier in client.trackerTiers():
       for url in tier: appendTracker(url)
     when declared(exchangedTrackers):
       for url in client.exchangedTrackers: appendTracker(url)
@@ -3570,11 +3569,7 @@ proc metadataEvent(id: int, meta: TorrentMetainfo, kind: UiEventKind): UiEvent =
   result.setLayout(meta.info)
   for f in meta.info.files:
     result.fileInfo.add((path: f.path, length: f.length))
-  if meta.announce.len > 0: result.announceUrls.add(meta.announce)
-  for tier in meta.announceList:
-    for url in tier:
-      if url.len > 0 and url notin result.announceUrls:
-        result.announceUrls.add(url)
+  for tier in result.trackerTiers: result.announceUrls.add(tier)
   result.intParam2 = result.announceUrls.len
 
 proc loadMetainfo(path, expectedHash: string, keys: DhtExclusions = nil): TorrentMetainfo =
@@ -3759,6 +3754,7 @@ proc prepareSource(cmd: BridgeCommand): PreparedSource {.gcsafe.} =
   else:
     new(result.meta)
     result.meta[] = loadMetainfo(cmd.text, cmd.expectedHash, cmd.indexExclusions)
+    result.meta[].preferAnnounceList()
 
 proc setVolume(cmd: var BridgeCommand, volumeId: string) =
   when declared(storageVolumeId):
@@ -4671,6 +4667,9 @@ proc finishSeedCheck(ts: var TorrentState, evt: UiEvent): bool =
   if evt.seedCheck == nil or evt.seedCheck != ts.goalCheck: return
   ts.goalCheck = nil
   if not evt.boolParam:
+    # Keep the last peer count visible, but the next healthy interval must
+    # start with a report newer than any seen before this refusal arrived.
+    ts.seedRejectedThrough = ts.seedSampleTime
     ts.healthySince = 0
     return
   if not ts.clientActive or ts.pausePending or ts.removalPending: return
@@ -4693,6 +4692,7 @@ proc clearActivity(ts: var TorrentState) =
   if gDetailTab == 0 and ts.id == gSelectedTorrentId: markDirty(dmSeedingReport)
   ts.seed = default(SeedInsights)
   ts.seedSampleTime = 0
+  ts.seedRejectedThrough = 0
   ts.healthySince = 0
   ts.seedProtected = false
   ts.standby = default(DownloadStandby)
