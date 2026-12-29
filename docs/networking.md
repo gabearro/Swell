@@ -246,8 +246,12 @@ Web seeds work independently of WebTorrent.
   This observation stays in the local inspector and never changes routing.
 - Open the information button on a peer for the advertised client, peer ID
   version code, direction, age, encryption, shared extensions, scheduling
-  score and byte totals. **Requests** shows active downloads and queued
-  uploads. Block response time includes queueing. The socket round trip
+  score and byte totals. **Requests** shows blocks in both directions.
+  Several pieces can be in flight with the same peer. On uncapped TCP
+  and WebRTC connections, up to four ready upload blocks can share one
+  write and show **Writing** together. With an upload limit or uTP, one
+  block shows **Writing** at a time so later blocks can still be cancelled.
+  Block response time includes queueing. The socket round trip
   measures the connection to the proxy when one is used. A dash means no
   sample is available. The client only collects these details while open.
 - **Disconnect** puts the address on a one-minute cooldown. **Ban IP**
@@ -368,7 +372,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.2.5`) in the
+Swell sends its name and app version (for example, `Swell/1.2.6`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

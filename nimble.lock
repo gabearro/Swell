@@ -83,8 +83,8 @@
       }
     },
     "cps_bittorrent": {
-      "version": "1.2.1",
-      "vcsRevision": "40ed8fa6ab3dbee5e559bd592445de6665880c45",
+      "version": "1.2.2",
+      "vcsRevision": "2b40d5e75a67b7a9260d349d21c54c5313a82831",
       "url": "https://github.com/gabearro/cps-bittorrent",
       "downloadMethod": "git",
       "dependencies": [
@@ -93,7 +93,7 @@
         "cps_http"
       ],
       "checksums": {
-        "sha1": "6ee6edd7c195d148bda5c9ca45fc3d00e7234d31"
+        "sha1": "ec1ed209a52d8fd071766910ecdbcea5808e1966"
       }
     }
   },
