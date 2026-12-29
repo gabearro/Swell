@@ -133,7 +133,7 @@ struct TransferScheduleSettings: View {
                 .help(name.isEmpty ? "No schedule active" : name)
             Button("Edit Schedule…") { editing = true }
                 .fixedSize().help("Set bandwidth limits by day and time")
-                .sheet(isPresented: $editing) { ScheduleEditor(store: store) }
+                .sheet(isPresented: $editing) { ScheduleEditor(store: store).neutralInitialFocus() }
         }
     }
 }

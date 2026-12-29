@@ -57,7 +57,7 @@ struct TorrentPeerList: View, Equatable {
                 PeerSummary(peers: peers)
             }
         }
-        .sheet(item: $inspector) { PeerInspector(store: store, peer: $0) }
+        .sheet(item: $inspector) { PeerInspector(store: store, peer: $0).neutralInitialFocus() }
         .onChange(of: torrent) { inspector = nil }
     }
 }

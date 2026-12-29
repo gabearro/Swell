@@ -524,6 +524,7 @@ app Swell {
     }
   }
 
+  escape swiftFile "swift/PresentationFocus.swift"
   escape swiftFile "swift/TorrentLibrary.swift"
   escape swiftFile "swift/TransferHistory.swift"
   escape swiftFile "swift/TransferArtwork.swift"

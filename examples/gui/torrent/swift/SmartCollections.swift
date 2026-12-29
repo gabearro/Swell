@@ -434,6 +434,7 @@ struct SmartCollectionEditor: View {
         .frame(width: 540)
         .background(Color(nsColor: .windowBackgroundColor))
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
+        .neutralInitialFocus()
         .task(id: candidate.normalized) {
             preview = nil
             guard let item = candidate.normalized else { return }

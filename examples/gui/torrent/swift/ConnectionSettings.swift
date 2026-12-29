@@ -236,7 +236,7 @@ struct ConnectionSettingsSection: View {
             Text("Save these options separately to reconnect running transfers.")
         }
         .sheet(item: $editing) { pane in
-            ConnectionEditor(store: store, pane: pane)
+            ConnectionEditor(store: store, pane: pane).neutralInitialFocus()
         }
     }
 }

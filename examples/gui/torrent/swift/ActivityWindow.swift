@@ -506,7 +506,8 @@ private struct ActivityStamp: Decodable {
             window.makeKeyAndOrderFront(nil)
             return
         }
-        let panel = NSWindow(contentViewController: NSHostingController(rootView: ActivityPanel(model: self)))
+        let content = ActivityPanel(model: self).neutralInitialFocus()
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: content))
         panel.title = "Activity"
         panel.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         panel.isReleasedWhenClosed = false

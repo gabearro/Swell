@@ -600,6 +600,7 @@ struct TorrentLibraryScope: ViewModifier {
 
     func body(content: Content) -> some View {
         content.environmentObject(controls)
+            .neutralInitialFocus()
     }
 }
 

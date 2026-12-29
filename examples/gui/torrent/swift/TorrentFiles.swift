@@ -312,7 +312,7 @@ struct TorrentFiles: View, Equatable {
             Alert(title: Text("Quick Look Unavailable"), message: Text(issue.message))
         }
         .sheet(item: $preview) { media in
-            TorrentPlaybackSheet(store: store, media: media)
+            TorrentPlaybackSheet(store: store, media: media).neutralInitialFocus()
         }
     }
 }

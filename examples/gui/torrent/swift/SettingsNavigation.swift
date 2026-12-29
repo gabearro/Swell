@@ -345,6 +345,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
                 Component_SettingsSheet(store: store, isDark: scheme == .dark)
                     .environment(\.settingsQuery, navigation.query)
             }
+            .neutralInitialFocus()
         }
     }
 

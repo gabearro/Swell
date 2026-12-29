@@ -102,7 +102,9 @@ struct ConnectionBar: View, Equatable {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .sheet(item: $sheet) { item in
+                // Add Peer starts in the address field.
                 TransferConnectionEditor(store: store, item: item)
+                    .neutralInitialFocus(item.page != .peer)
             }
             .onChange(of: torrent.id) {
                 channel.cancel()

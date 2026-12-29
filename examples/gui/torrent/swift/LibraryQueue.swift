@@ -185,7 +185,7 @@ struct TransferLimitDraft {
                                           cancel: { [weak self] in self?.panel.close() }) {
             [weak self] payload in self?.apply(payload) ?? false
         }
-        let host = NSHostingController(rootView: editor)
+        let host = NSHostingController(rootView: editor.neutralInitialFocus())
         panel.contentViewController = host
         panel.setContentSize(host.view.fittingSize)
         if let parent {

@@ -1094,6 +1094,7 @@ struct TorrentSourcesButton: View {
         .help("Manage automatic torrent imports")
         .sheet(isPresented: $show) {
             SourceManager(service: TorrentSources.shared, defaultFolder: store.state.downloadDir)
+                .neutralInitialFocus()
         }
     }
 }

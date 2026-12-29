@@ -156,6 +156,7 @@ struct TorrentHelp: View {
         }
         .searchable(text: $query, placement: .toolbar, prompt: "Search Help")
         .frame(minWidth: 580, idealWidth: 732, minHeight: 340, idealHeight: 472)
+        .neutralInitialFocus()
     }
 
     private func article(_ page: Topic) -> some View {

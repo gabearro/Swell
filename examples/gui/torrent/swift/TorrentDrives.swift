@@ -874,9 +874,10 @@ struct TorrentDrivesButton: View {
                 }
             }
             .padding(16).frame(width: 336)
+            .neutralInitialFocus()
         }
         .sheet(isPresented: $managing) {
-            TorrentDriveManager(store: store, monitor: monitor)
+            TorrentDriveManager(store: store, monitor: monitor).neutralInitialFocus()
         }
         .onReceive(NotificationCenter.default.publisher(for: .torrentManageDrives)) { note in
             if let target = note.object as? GUIStore, target !== store { return }

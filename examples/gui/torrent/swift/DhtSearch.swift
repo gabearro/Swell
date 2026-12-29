@@ -524,6 +524,7 @@ struct DhtSearchPane: View {
                         .help("View DHT discovery, growth and the background check budget")
                         .popover(isPresented: $activity) {
                             DhtIndexActivity(status: status, busy: command.busy, updateBudget: budget)
+                                .neutralInitialFocus()
                         }
                 }
                 if status.unavailable.isEmpty {

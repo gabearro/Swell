@@ -253,7 +253,7 @@ struct SwellProfileDraft {
             if issue == nil { editor.panel.close() }
             return issue
         }
-        let host = NSHostingController(rootView: view)
+        let host = NSHostingController(rootView: view.neutralInitialFocus())
         editor.panel.title = "Custom Bandwidth Profile"
         editor.panel.isReleasedWhenClosed = false
         editor.panel.delegate = editor

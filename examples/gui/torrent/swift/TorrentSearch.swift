@@ -541,6 +541,7 @@ private struct TorrentSearchPanel: View {
                         showSaved = false
                         if scope == .library && key == before { queryChanged() }
                     }
+                    .neutralInitialFocus()
                 }
                 Picker("Search in", selection: $scope) {
                     Text("DHT Index").tag(Scope.dht)

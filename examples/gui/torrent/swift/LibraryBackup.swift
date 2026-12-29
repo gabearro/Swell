@@ -584,6 +584,9 @@ enum BackupArchive {
         panel.contentView = content
         panel.center()
         panel.makeKeyAndOrderFront(nil)
+        // AppKit selects the only button when Keyboard Navigation is on.
+        // Let Tab reach Cancel and retain its Escape shortcut.
+        if panel.firstResponder === cancel { panel.makeFirstResponder(nil) }
         defer { withExtendedLifetime(target) { panel.close() } }
         return try await Task.detached(priority: .userInitiated) { try work(progress) }.value
     }

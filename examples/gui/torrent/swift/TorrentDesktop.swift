@@ -663,6 +663,7 @@ struct SwellStatusPopover: View {
             .controlSize(.small)
         }
         .padding(16).frame(width: 364)
+        .neutralInitialFocus()
     }
 }
 

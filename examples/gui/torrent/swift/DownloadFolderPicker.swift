@@ -412,6 +412,7 @@ struct TorrentLocationSheet: View {
         .controlSize(.regular)
         .frame(minWidth: 410, idealWidth: 580, maxWidth: .infinity,
                minHeight: 280, idealHeight: choice.many ? 480 : 376, maxHeight: .infinity)
+        .neutralInitialFocus()
         .background(Color(nsColor: .windowBackgroundColor))
     }
 

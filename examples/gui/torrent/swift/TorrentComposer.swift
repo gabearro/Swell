@@ -976,6 +976,7 @@ struct TorrentComposer: View {
 
     var body: some View {
         let duplicate = DuplicateReview.read(store.state.duplicateInfo)
+        let needsInput = source.isEmpty && duplicate == nil
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: duplicate != nil ? "doc.on.doc" : creating ? "doc.badge.plus" : readOnly ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
@@ -1013,6 +1014,12 @@ struct TorrentComposer: View {
         .frame(minWidth: 560, idealWidth: 640, maxWidth: 800, alignment: .leading)
         .background(TorrentPanelAnchor(panels: panels).frame(width: 0, height: 0))
         .environmentObject(panels)
+        // Only a blank Add sheet is a typing task. AppKit otherwise picks
+        // the Add/Create switch before the magnet field's default focus.
+        .neutralInitialFocus(!needsInput)
+        .onAppear {
+            if needsInput { magnetFocused = true }
+        }
         .onChange(of: source, initial: true) { _, value in
             if !creating && duplicate == nil { review.changeSource(value, in: store) }
         }
@@ -1068,7 +1075,6 @@ struct TorrentComposer: View {
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .focused($magnetFocused)
-                        .defaultFocus($magnetFocused, true)
                     Text("or").foregroundStyle(.secondary)
                     filePicker
                 }

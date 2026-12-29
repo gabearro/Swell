@@ -522,7 +522,7 @@ private struct LibraryNavigation: View, Equatable {
     @ViewBuilder private func editor(_ editor: LibraryEditor) -> some View {
         switch editor {
         case .rules:
-            LibraryRuleEditor(controls: controls)
+            LibraryRuleEditor(controls: controls).neutralInitialFocus()
         case .tag(let ids):
             LibraryTagEditor(count: ids.count) { controls.applyTag($0, to: ids, store: store) }
         }

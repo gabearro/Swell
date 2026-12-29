@@ -1313,6 +1313,78 @@ struct TorrentLibraryTests {
         override var isKeyWindow: Bool { true }
     }
 
+    @MainActor private final class FocusProbe: ObservableObject {
+        @Published var text = "Swell"
+        @Published var editing = false
+        var selected: Int?
+    }
+
+    private struct FocusContent: View {
+        @ObservedObject var probe: FocusProbe
+        @FocusState private var selected: Int?
+
+        var body: some View {
+            VStack(alignment: .leading) {
+                // Both targets participate even with Keyboard Navigation off.
+                Text(probe.text).focusable(true, interactions: .edit).focused($selected, equals: 1)
+                Text("Manage…").focusable(true, interactions: .edit).focused($selected, equals: 2)
+            }
+            .padding().frame(width: 336, height: 150, alignment: .topLeading)
+            .onChange(of: selected) { _, value in probe.selected = value }
+            .neutralInitialFocus(!probe.editing)
+        }
+    }
+
+    @MainActor static func testPresentationFocus() {
+        for (backwards, editing) in [(false, false), (true, false), (false, true)] {
+            let probe = FocusProbe()
+            probe.editing = editing
+            let host = NSHostingView(rootView: FocusContent(probe: probe))
+            let frame = NSRect(x: 0, y: 0, width: 336, height: 150)
+            let window = PaneFocusWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            defer { window.contentView = nil; window.close() }
+
+            // AppKit runs initial key-view selection when a window is ordered.
+            // Keep the fixture invisible and leave the active app alone.
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.recalculateKeyViewLoop()
+            window.orderBack(nil)
+            func render() {
+                host.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                CATransaction.flush()
+            }
+            render()
+            let initial = editing ? 1 : nil
+            precondition(probe.selected == initial, "Only an explicit editor should take initial focus")
+            // A blank editor can gain a source, and a review can lose it.
+            // Neither should restart focus selection while the sheet is open.
+            probe.editing.toggle()
+            probe.text = "Refresh"
+            render()
+            precondition(probe.selected == initial, "A new snapshot must preserve the initial choice")
+            func move() {
+                if backwards { window.selectPreviousKeyView(nil) }
+                else { window.selectNextKeyView(nil) }
+                render()
+            }
+            move()
+            let first = backwards || editing ? 2 : 1
+            precondition(probe.selected == first, "Keyboard navigation must enter the presentation")
+            probe.text = "Updated"
+            render()
+            precondition(probe.selected == first, "Updates must preserve intentional focus")
+            move()
+            precondition(probe.selected == (first == 2 ? 1 : 2))
+            move()
+            precondition(probe.selected == first, "The starting position must not add an empty Tab stop")
+        }
+        print("PASS: presentations start neutral and keep keyboard navigation across updates")
+    }
+
     @MainActor static func testPaneFocus() {
         let store = GUIStore()
         let rows = [Torrent(id: 5, name: "One", state: "downloading", totalSize: 64, pieceCount: 2),
@@ -1831,6 +1903,7 @@ struct TorrentLibraryTests {
         testToolbarTargets()
         testMountedLibrary()
         try! testMountedPeerUpdates()
+        testPresentationFocus()
         testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
         testSettingsBridge()
