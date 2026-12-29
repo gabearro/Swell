@@ -1,6 +1,6 @@
 # Swell transfer policy checks
 
-The [Nimble test suite](../../README.md#development) exercises individual
+The [Nimble test suite](../../docs/development.md#tests-and-ci) exercises individual
 features. These additional checks ask whether Swell makes the expected
 decision over sequences of changes. Lean supplies input histories and
 proves properties of the policy. Nim drives the production code and

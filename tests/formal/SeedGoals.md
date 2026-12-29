@@ -1,6 +1,6 @@
 # Seeding goals
 
-[Swell's seeding policy](../../README.md#limits-sources-and-background-operation)
+[Swell's seeding policy](../../docs/transfers.md#seeding-goals)
 allows the first enabled ratio or time goal to trigger a pause. A healthy
 swarm goal can stand alone or add a requirement for 30 seconds of observed
 complete copies. Last-seed protection applies to full seeds. A tracker count

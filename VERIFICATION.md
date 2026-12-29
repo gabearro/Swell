@@ -154,7 +154,7 @@ The app and engine now pin their dependencies by Git revision. A fresh
 Nimble home reproduced the failures with the older tagged sources. The
 app's completion-folder code needed `sequtils` even with the older API.
 The older runtime also failed to compile the engine's asynchronous code.
-The [build instructions](README.md#install-dependencies) describe how to
+The [build instructions](docs/development.md#install-dependencies) describe how to
 select the tested revisions without local sibling checkouts.
 
 The [GUI job](https://github.com/gabearro/cps-native-gui/actions/runs/51607778405)
@@ -514,7 +514,7 @@ The design follows Apple’s guidance for
 [tables](https://developer.apple.com/design/human-interface-guidelines/lists-and-tables),
 [toolbars](https://developer.apple.com/design/human-interface-guidelines/toolbars) and
 [settings](https://developer.apple.com/design/human-interface-guidelines/settings).
-See [Navigate the Mac app](README.md#navigate-the-mac-app) for shortcuts.
+See the [keyboard shortcuts](docs/library.md#keyboard-shortcuts) in the user guide.
 
 ### Interface checks
 
@@ -630,7 +630,7 @@ scheduler the median of 40 measurements per case was as follows.
 | No pieces | 16 MiB/s | 12,800 → 12,800 | 6.90 → 5.46 ms |
 
 These are stream writes. Actual network packet counts depend on uTP.
-The [pacing suite](../cps-bittorrent/tests/bittorrent/test_pacing.nim)
+The [pacing suite](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/tests/bittorrent/test_pacing.nim)
 also verifies a writer already waiting for work, plus a queue of 128
 requests. It took four writes at 16 MiB/s and 128 at 1 KiB/s. The writer
 limits ordinary batches to 10 ms of the tighter bandwidth allowance.
@@ -666,7 +666,7 @@ and averaged 1.998 MiB/s for each.
 
 ### Controlled swarm comparison
 
-The [engine benchmark](../cps-bittorrent/docs/development.md#measuring-download-scheduling)
+The [engine benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/docs/development.md#measuring-download-scheduling)
 used Nim 2.2.6 release builds with AtomicARC on an Apple M3 Max running
 macOS 27.2.1. Both builds used the same driver and runtime dependencies.
 The baseline was a snapshot of the working tree before the scheduler
@@ -711,7 +711,7 @@ workloads confirmed similar results. The 300 ms case took 3.13 seconds,
 the mixed-rate case reached 10.43 MiB/s and the 100-peer case reached
 22.17 MiB/s. The fast local peer reached 31.95 MiB/s.
 
-The [request benchmark](../cps-bittorrent/benchmarks/request_pipeline.nim)
+The [request benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/request_pipeline.nim)
 isolated CPU work in repeated four-block refills. With 32,768 equally
 available pieces of 256 KiB each, the median time per refill fell from
 330 to 7.3 microseconds across 12 runs of 256 refills each. A cold selection
@@ -816,7 +816,7 @@ is bounded and does not identify which device caused each reset.
 
 ### Holepunch attribution on loopback
 
-The [libtorrent interoperability tests](../cps-bittorrent/tests/bittorrent/interop_holepunch.py)
+The [libtorrent interoperability tests](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/tests/bittorrent/interop_holepunch.py)
 used libtorrent 2.1.3.0 and local IPv4 and IPv6 sockets. Two new cases
 reproduced the stuck **Incoming** label twice each before the fix. In one
 case the relay sent CONNECT and closed before the client processed the
@@ -831,7 +831,7 @@ shared listener, a direct winner and a relay decline. The DHT responder
 and TCP relay ran on loopback. This isolates client behavior from public
 relay availability and router policy.
 
-The [event ordering suite](../cps-bittorrent/tests/bittorrent/test_holepunch_ordering.nim)
+The [event ordering suite](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/tests/bittorrent/test_holepunch_ordering.nim)
 also reproduced missed accounting when a valid uTP handshake and a
 CONNECT both preceded EOF but remained queued behind other work. It
 covers 105 crossed SYN orderings, 16 outgoing handshake orderings,
@@ -842,7 +842,7 @@ and after listener handoff.
 
 One additional failure involved a relay sending CONNECT and immediately
 withdrawing the extension before the consumer caught up. The
-[socket regression](../cps-bittorrent/tests/bittorrent/test_holepunch_client.nim)
+[socket regression](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/tests/bittorrent/test_holepunch_client.nim)
 now exercises both handshake orders with EOF, withdrawal followed by EOF
 and withdrawal on a live relay. A second CONNECT sent after the withdrawal
 is ignored. Separate controls reject a stale local extension ID, a banned
@@ -870,7 +870,7 @@ The same row changed from **Incoming IPv6** to **Holepunch**. The TCP
 peer sent requests for 83 seconds, verified 4,866,048 bytes and returned
 to **Incoming IPv6** when idle. The direct file matched byte for byte.
 
-The [uTP restart test](../cps-bittorrent/tests/bittorrent/test_utp_stream.nim)
+The [uTP restart test](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/tests/bittorrent/test_utp_stream.nim)
 rebound the same UDP port and delivered a delayed STATE, a STATE with
 the wrong acknowledgment and finally the valid reply. Before the fix
 the first DATA frame acknowledged sequence 26 from the previous session.
@@ -895,7 +895,7 @@ failure counted as a successful introduction.
 
 ### Adaptive cache and rate limits
 
-The [TCP benchmark](../cps-bittorrent/benchmarks/loopback_transfer.nim)
+The [TCP benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/loopback_transfer.nim)
 compared the engine at `a105a0b` with the revised engine. Both release
 builds used Nim 2.2.6, AtomicARC, one CPS worker, two blocking workers,
 a 32 MiB shared cache limit and 256 KiB pieces. The seed and downloader
@@ -920,7 +920,7 @@ build was consistently faster. These short runs include the operating
 system's file cache and cannot predict public swarm throughput.
 A 64 MiB control with caching disabled retained zero bytes and had zero hits.
 
-The [cache traces](../cps-bittorrent/benchmarks/cache_reuse.nim) use real
+The [cache traces](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/cache_reuse.nim) use real
 cache lookups with synthetic data on misses. The numbers below count
 requested reads, independent of OS caching or physical disk activity.
 
@@ -1182,7 +1182,7 @@ both reads. The test did not start transfers or open the live listener.
 
 ### Storage measurements
 
-The [fast resume benchmark](../cps-bittorrent/benchmarks/fast_resume.nim)
+The [fast resume benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/fast_resume.nim)
 uses 16 files with 512 pieces totaling 128 MiB. On APFS, the first check
 hashed 128 MiB. Two clean restarts reused all 512 pieces in 2.4 ms and
 1.6 ms. Replacing one file or editing it and restoring its modification
@@ -1306,7 +1306,7 @@ generated developer reference covers all 488 exported callables.
 
 ### Engine measurements
 
-The [TCP benchmark](../cps-bittorrent/benchmarks/loopback_transfer.nim)
+The [TCP benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/loopback_transfer.nim)
 ran a seeder and downloader on one scheduler worker with the disk pipeline
 enabled. Profiling found byte-at-a-time copies of cached uploads. Across
 five alternating pairs of 128 MiB transfers, replacing just those two
@@ -1317,7 +1317,7 @@ to 358.15 MiB/s. All downloads matched byte for byte. These rates vary
 with local system load and include neither source generation nor the
 independent comparison after completion.
 
-The [uTP benchmark](../cps-bittorrent/benchmarks/utp_backpressure.nim)
+The [uTP benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/utp_backpressure.nim)
 sends 8 MiB, pauses the reader for 500 ms and then reads 4 KiB at a time.
 The median of three interleaved runs fell from 10,055 ms at `2c3c9ec` to
 643 ms, including the pause. The new sender was still waiting at 500 ms
@@ -1328,8 +1328,8 @@ With the background write queue, a 1 ms timer had a longest gap of
 1.98 ms while committing 16 MiB to one file and 2.09 ms across 256
 files in a separate run. This measures scheduler responsiveness.
 
-These are medians of five release runs of [candidate selection](../cps-bittorrent/benchmarks/candidate_index.nim)
-and [piece allocation](../cps-bittorrent/benchmarks/piece_allocation.nim).
+These are medians of five release runs of [candidate selection](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/candidate_index.nim)
+and [piece allocation](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/piece_allocation.nim).
 The machine was also compiling tests. Each comparison uses the same
 fixture for both implementations.
 
@@ -1365,7 +1365,7 @@ verified byte counter directly.
 | 24 | 4,045 µs | 14.4 µs | 0.11 µs |
 | 10,000 | 4,117 µs | 1,073 µs | 17.9 µs |
 
-The [peer bitfield benchmark](../cps-bittorrent/benchmarks/verified_bitfield.nim)
+The [peer bitfield benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.1/benchmarks/verified_bitfield.nim)
 measured 512 independent snapshots of 100,003 pieces. Median time fell
 from 131 ms to 0.18 ms. The initial scan took 0.29 ms. The snapshot tests
 checked that later changes leave queued bytes and spare bits intact.
@@ -1682,7 +1682,7 @@ measurements used a shared development machine during compilation.
 
 ## Reproduce locally
 
-Use the [application build and test commands](README.md#development) and
+Use the [application build and test commands](docs/development.md#tests-and-ci) and
 the benchmark sources in `../cps-bittorrent/benchmarks` from matching
 checkouts. For the December 23 TCP results, pass `128 --pipeline` to
 `benchmarks/loopback_transfer.nim`. The earlier baseline used `64`.

@@ -55,7 +55,7 @@ and a refusal gives another stalled download a turn.
 
 ## Contract and scope
 
-The [queue policy](../../README.md#limits-sources-and-background-operation)
+The [queue policy](../../docs/transfers.md#download-queue)
 sets the stall grace, priority and slot rules. One outstanding handoff per
 waiting transfer is a scheduling consequence of using standby only to
 make room for another download. The [queue](../../examples/gui/torrent/queue_bridge.nim)

@@ -7,7 +7,7 @@ in the test process.
 
 ## Contract
 
-The [Swell bandwidth guide](../../README.md) gives the first matching
+The [Swell bandwidth guide](../../docs/transfers.md#bandwidth-limits-and-schedules) gives the first matching
 weekly schedule priority over ordinary settings. Windows begin on the
 selected days, can cross midnight, and last a full day if their endpoints
 coincide. A manual profile can replace that schedule. A timed limit must
