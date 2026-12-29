@@ -1237,6 +1237,7 @@ struct PieceMapView: View, Equatable {
                 }
                 .padding(.top, 14)
                 .frame(width: 364)
+                .neutralInitialFocus()
             }
         }
 
@@ -1597,7 +1598,7 @@ struct PieceMapView: View, Equatable {
                     Spacer(minLength: 0)
                     if selected != nil {
                         Button("Details") { showDetails = true }
-                            .popover(isPresented: $showDetails) { details(piece) }
+                            .popover(isPresented: $showDetails) { details(piece).neutralInitialFocus() }
                         Button { clear() } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)

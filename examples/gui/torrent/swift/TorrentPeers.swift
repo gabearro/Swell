@@ -95,7 +95,7 @@ private struct PeerSummary: View {
             Button("Legend", systemImage: "questionmark.circle") { showLegend.toggle() }
                 .buttonStyle(.borderless)
                 .help("Peer activity, capabilities and connection sources")
-                .popover(isPresented: $showLegend) { legend }
+                .popover(isPresented: $showLegend) { legend.neutralInitialFocus() }
         }
         .padding(.horizontal, 12).padding(.vertical, 5)
     }

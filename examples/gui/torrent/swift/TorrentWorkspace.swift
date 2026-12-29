@@ -888,7 +888,7 @@ struct TransferNetworkButton: View {
     // SwiftUI can use the content builder from before the first click. Let
     // the presentation binding alone decide whether the popover is visible.
     var details: some View {
-        TransferNetworkDetails(store: store, isDark: isDark)
+        TransferNetworkDetails(store: store, isDark: isDark).neutralInitialFocus()
     }
 
     var body: some View {

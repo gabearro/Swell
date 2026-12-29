@@ -1336,15 +1336,12 @@ struct TorrentLibraryTests {
     }
 
     @MainActor static func testPresentationFocus() {
-        for (backwards, editing) in [(false, false), (true, false), (false, true)] {
-            let probe = FocusProbe()
-            probe.editing = editing
-            let host = NSHostingView(rootView: FocusContent(probe: probe))
-            let frame = NSRect(x: 0, y: 0, width: 336, height: 150)
+        func present(_ root: some View) -> PaneFocusWindow {
+            let host = NSHostingView(rootView: root)
+            let frame = NSRect(origin: .zero, size: host.fittingSize)
             let window = PaneFocusWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host
-            defer { window.contentView = nil; window.close() }
 
             // AppKit runs initial key-view selection when a window is ordered.
             // Keep the fixture invisible and leave the active app alone.
@@ -1352,30 +1349,37 @@ struct TorrentLibraryTests {
             window.ignoresMouseEvents = true
             window.recalculateKeyViewLoop()
             window.orderBack(nil)
-            func render() {
-                host.layoutSubtreeIfNeeded()
-                window.displayIfNeeded()
-                CATransaction.flush()
-            }
-            render()
+            return window
+        }
+        func render(_ window: NSWindow) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            CATransaction.flush()
+        }
+        for (backwards, editing) in [(false, false), (true, false), (false, true)] {
+            let probe = FocusProbe()
+            probe.editing = editing
+            let window = present(FocusContent(probe: probe))
+            defer { window.contentView = nil; window.close() }
+            render(window)
             let initial = editing ? 1 : nil
             precondition(probe.selected == initial, "Only an explicit editor should take initial focus")
             // A blank editor can gain a source, and a review can lose it.
             // Neither should restart focus selection while the sheet is open.
             probe.editing.toggle()
             probe.text = "Refresh"
-            render()
+            render(window)
             precondition(probe.selected == initial, "A new snapshot must preserve the initial choice")
             func move() {
                 if backwards { window.selectPreviousKeyView(nil) }
                 else { window.selectNextKeyView(nil) }
-                render()
+                render(window)
             }
             move()
             let first = backwards || editing ? 2 : 1
             precondition(probe.selected == first, "Keyboard navigation must enter the presentation")
             probe.text = "Updated"
-            render()
+            render(window)
             precondition(probe.selected == first, "Updates must preserve intentional focus")
             move()
             precondition(probe.selected == (first == 2 ? 1 : 2))
@@ -1383,6 +1387,24 @@ struct TorrentLibraryTests {
             precondition(probe.selected == first, "The starting position must not add an empty Tab stop")
         }
         print("PASS: presentations start neutral and keep keyboard navigation across updates")
+
+        // A popover without any controls would otherwise share the main
+        // window's first responder. Tab then highlights a tab behind it.
+        let network = TransferNetworkButton(store: GUIStore(), isDark: false)
+        let panel = present(network.details)
+        defer { panel.contentView = nil; panel.close() }
+        func checkLocalFocus() {
+            render(panel)
+            guard let responder = panel.firstResponder as? NSView, responder.window === panel else {
+                preconditionFailure("Network status must own focus even with no buttons")
+            }
+        }
+        checkLocalFocus()
+        panel.selectNextKeyView(nil)
+        checkLocalFocus()
+        panel.selectPreviousKeyView(nil)
+        checkLocalFocus()
+        print("PASS: read-only DHT details keep focus local in both directions")
     }
 
     @MainActor static func testPaneFocus() {

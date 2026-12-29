@@ -397,7 +397,9 @@ private struct DhtIndexOptions: View, Equatable {
                 Text("New entries include up to 4 KiB of file paths each. Older or very large torrents can have incomplete file lists. Review a result for the full list.")
                 Text("DHT availability is an estimate. Downloadability favors recent counts with more seeds relative to demand.")
                 Text("Indexing stays on until paused. Review a result to choose files and a destination before downloading.")
-            }.frame(width: 310).fixedSize(horizontal: false, vertical: true).padding()
+            }
+            .frame(width: 310).fixedSize(horizontal: false, vertical: true).padding()
+            .neutralInitialFocus()
         }
     }
 }

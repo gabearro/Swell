@@ -34,8 +34,9 @@ private struct PresentationFocus: ViewModifier {
 }
 
 extension View {
-    /// Apply once at a presentation boundary. Editors that deliberately
-    /// start typing in a specific field supply their own initial focus.
+    /// Apply once at a presentation boundary, including read-only popovers.
+    /// Without a local target, AppKit can route Tab and Escape to the window
+    /// behind them. Editors which start in a specific field can opt out.
     func neutralInitialFocus(_ enabled: Bool = true) -> some View {
         modifier(PresentationFocus(enabled: enabled))
     }
