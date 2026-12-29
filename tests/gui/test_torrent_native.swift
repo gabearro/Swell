@@ -275,7 +275,9 @@ extension TorrentLibraryTests {
         state.statusDownRate = 16_384
         state.statusUpRate = 512
         let summary = SwellMenuSummary(state)
-        precondition(summary.canPause && summary.canResume && summary.active == [0, 2])
+        precondition(summary.canPause && summary.canResume && summary.offsets(for: .all) == [0, 2, 1])
+        precondition(summary.offsets(for: .downloading) == [0] && summary.offsets(for: .seeding) == [2])
+        precondition(summary.offsets(for: .paused) == [1])
         precondition(summary.downloading == 1 && summary.seeding == 1 && !summary.description.contains(row.name))
         let store = GUIStore(initial: state)
         let host = NSHostingView(rootView: SwellStatusPopover(store: store))
@@ -285,6 +287,123 @@ extension TorrentLibraryTests {
         testDesktopTransitions(row: row, url: document)
         testNativeUpdates(row: row, file: file)
         testDesktopRowChanges()
+        testMenuBar()
+    }
+
+    @MainActor private static func testMenuBar() {
+        let icon = SwellMenuIcon.image
+        precondition(icon.isTemplate && icon.accessibilityDescription == "Swell")
+        for scale in [1, 2] {
+            let width = Int(icon.size.width) * scale, height = Int(icon.size.height) * scale
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            bitmap.size = icon.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)!
+            icon.draw(in: NSRect(origin: .zero, size: icon.size))
+            NSGraphicsContext.restoreGraphicsState()
+            // A resized app tile looks like a filled square when tinted.
+            // Even at 1x the two wave strokes should be separate.
+            var strokes = 0, inside = false
+            for y in 0..<height {
+                let opaque = bitmap.colorAt(x: width / 2, y: y)!.alphaComponent > 0.5
+                if opaque && !inside { strokes += 1 }
+                inside = opaque
+            }
+            precondition(strokes == 2 && !inside)
+        }
+        print("PASS: Swell menu bar template preserves two distinct waves at 1x and 2x")
+
+        let rates = SwellMenuRates()
+        for n in 0..<900 {
+            rates.record(down: Double(n) * 2, up: Double(n), now: Double(n) * 0.1)
+        }
+        precondition(rates.samples.count == 60 && rates.samples.first?.second == 30)
+        precondition(rates.samples.last == .init(second: 89, down: 1798, up: 899))
+        rates.record(down: .nan, up: 1, now: 90)
+        rates.record(down: 1, up: -1, now: 91)
+        rates.record(down: 1, up: 1, now: .infinity)
+        precondition(rates.samples.last?.second == 89)
+        rates.record(down: 0, up: 42, now: 104)
+        precondition(rates.samples.count == 46 && rates.samples.dropLast().last?.second == 89,
+                     "A sampling gap must not be filled with invented rates")
+        rates.record(down: 0, up: 0, now: 200)
+        precondition(rates.samples.count == 1)
+        rates.record(down: 8, up: 9, now: 12)
+        precondition(rates.samples == [.init(second: 12, down: 8, up: 9)])
+        rates.clear()
+        precondition(rates.samples.isEmpty)
+        print("PASS: bounded menu rate samples handle bursts, missing ticks, sleep and clock changes")
+
+        var state = GUIState()
+        state.torrents = [
+            Torrent(id: 1, name: "Idle seed", state: "seeding", progress: 1),
+            Torrent(id: 2, name: "Quiet", state: "downloading"),
+            Torrent(id: 3, name: "Paused", state: "paused"),
+            Torrent(id: 4, name: "Serving", state: "seeding", progress: 1, uploadRate: 42),
+            Torrent(id: 5, name: "Receiving", state: "downloading", downloadRate: 81),
+            Torrent(id: 6, name: "Popular", state: "seeding", progress: 1, uploadRate: 510),
+            Torrent(id: 7, name: "Offline", state: "waiting")
+        ]
+        let first = SwellMenuModel.Snapshot(state)
+        precondition(first.summary.subtitle == "2 downloading · 3 seeding")
+        precondition(SwellStatusPopover.listHeight(1) < SwellStatusPopover.listHeight(2))
+        precondition(SwellStatusPopover.listHeight(0) < SwellStatusPopover.listHeight(2))
+        precondition(SwellStatusPopover.listHeight(5) == SwellStatusPopover.listHeight(2_000))
+        precondition(first.summary.offsets(for: .all) == [4, 5, 3, 1, 6, 0, 2])
+        precondition(first.summary.offsets(for: .downloading) == [4, 1])
+        precondition(first.summary.offsets(for: .seeding) == [5, 3, 0])
+        precondition(first.summary.offsets(for: .paused) == [2])
+        var partial = state
+        partial.torrents[1].uploadRate = 64
+        partial.torrents.append(Torrent(id: 8, name: "Partial", state: "selected", uploadRate: 150))
+        let serving = SwellMenuSummary(partial)
+        precondition(serving.offsets(for: .all) == [4, 5, 7, 1, 3, 6, 0, 2])
+        precondition(serving.offsets(for: .seeding) == [5, 3, 0] && serving.offsets(for: .downloading) == [4, 1])
+        state.torrents[0].uploadRate = 999
+        let updated = SwellMenuModel.Snapshot(state, replacing: first)
+        precondition(updated.summary.offsets(for: .all) == first.summary.offsets(for: .all),
+                     "Do not move a pause button on a rate tick, even if the bridge coalesced several patches")
+        precondition(SwellMenuModel.Snapshot(state).summary.offsets(for: .seeding) == [0, 5, 3])
+        state.torrents[5].state = "paused"
+        let paused = SwellMenuModel.Snapshot(state, replacing: updated)
+        precondition(paused.summary.offsets(for: .paused) == [2, 5])
+        var resting = state
+        resting.torrents = [state.torrents[2], state.torrents[5]]
+        precondition(SwellMenuSummary(resting).subtitle == "2 paused")
+        state.torrents.swapAt(0, 3)
+        let changed = SwellMenuModel.Snapshot(state, replacing: paused)
+        precondition(changed.summary.offsets(for: .seeding) == [3, 0])
+        var target = state.torrents[0]
+        target.downloadDir = "/Volumes/Data/Files"
+        guard case .copyMagnetLink(target.id) = SwellMenuSummary.command(target, in: [target], for: .copyMagnet),
+              case .openInFinder(target.id) = SwellMenuSummary.command(target, in: [target], for: .reveal) else {
+            preconditionFailure("The row menu must act on the displayed transfer")
+        }
+        var moved = target
+        moved.downloadDir = "/Volumes/Other/Files"
+        precondition(SwellMenuSummary.command(target, in: [moved], for: .reveal) == nil)
+        var reused = target
+        reused.addedDate += " replaced"
+        var removing = target
+        removing.pendingAction = "removing"
+        for action in [SwellMenuSummary.Command.toggle, .copyMagnet, .reveal] {
+            precondition(SwellMenuSummary.command(target, in: [reused], for: action) == nil)
+            precondition(SwellMenuSummary.command(target, in: [removing], for: action) == nil)
+            precondition(SwellMenuSummary.command(target, in: [], for: action) == nil)
+        }
+        print("PASS: live transfers lead on opening, rates preserve order and row actions reject stale transfers")
+
+        state.torrents[0].name = String(repeating: "A very long transfer name", count: 15)
+        state.activeSchedule = String(repeating: "Limited during working hours", count: 12)
+        let store = GUIStore(initial: state)
+        let model = SwellMenuModel(store)
+        defer { model.stop() }
+        let host = NSHostingView(rootView: SwellStatusPopover(store: store, model: model))
+        let size = host.fittingSize
+        precondition(size.width >= 360 && size.width < 400 && size.height <= 550)
+        print("PASS: a full menu stays compact with long transfer and schedule names")
     }
 
     @MainActor private static func testDesktopRowChanges() {
@@ -303,12 +422,18 @@ extension TorrentLibraryTests {
             let actual = alerts.update(state.torrents)
             let next = SwellMenuModel.Snapshot(state, replacing: snapshot)
             if reuse {
-                precondition(LibraryIndex.sharesStorage(snapshot.summary.active, next.summary.active))
+                for filter in SwellMenuFilter.allCases {
+                    precondition(LibraryIndex.sharesStorage(snapshot.summary.offsets(for: filter),
+                                                           next.summary.offsets(for: filter)))
+                }
             }
             LibraryRowTransition.clear()
             precondition(actual.map(\.type) == notices && reference.update(state.torrents) == actual)
             let expected = SwellMenuSummary(state)
-            precondition(next.summary.active == expected.active && next.summary.description == expected.description)
+            for filter in SwellMenuFilter.allCases {
+                precondition(next.summary.offsets(for: filter) == expected.offsets(for: filter))
+            }
+            precondition(next.summary.description == expected.description)
             precondition(next.summary.canResume == expected.canResume && next.summary.canPause == expected.canPause)
             precondition(LibraryIndex.sharesStorage(state.torrents, next.torrents))
             snapshot = next
@@ -394,7 +519,8 @@ extension TorrentLibraryTests {
         precondition(refreshes == 0 && menu.snapshot.summary.downloading == 1)
         for tick in 0..<100 { store.state.torrents = tick.isMultiple(of: 2) ? initial : newer }
         settle { refreshes == 1 }
-        let visible = SwellMenuModel.Items(torrents: menu.snapshot.torrents, active: menu.snapshot.summary.active)
+        let visible = SwellMenuModel.Items(torrents: menu.snapshot.torrents,
+                                           offsets: menu.snapshot.summary.offsets(for: .seeding))
         precondition(visible.count == 1 && visible[0].id.matches(row) && visible[0].offset == 2048)
         precondition(menu.snapshot.summary.seeding == 1 && menu.snapshot.summary.canResume)
         store.state.torrents = []
@@ -664,16 +790,26 @@ extension TorrentLibraryTests {
         settle { blocked }
         current.state.showSettings = false
         precondition(actions.libraryControls(for: current) === controls && actions.libraryControls(for: old) == nil)
-        actions.continueFromSettings(.search, store: old)
+        actions.openInLibrary(.search, store: old)
         precondition(!controls.showSearch)
-        actions.continueFromSettings(.search, store: current)
+        actions.openInLibrary(.search, store: current)
         settle { controls.showSearch }
         controls.showSearch = false
+        actions.openInLibrary(.add, store: old)
+        precondition(!old.state.showAddTorrent && !current.state.showAddTorrent)
+        actions.openInLibrary(.add, store: current)
+        settle { current.state.showAddTorrent }
+        actions.openInLibrary(.search, store: current)
+        settle { actions.issue != nil }
+        precondition(!controls.showSearch && current.state.showAddTorrent)
+        actions.issue = nil
+        current.send(.hideAddTorrent)
+        print("PASS: menu bar Add reopens the owning library and won't overlap another review")
         var driveRequests = 0
         let listener = NotificationCenter.default.publisher(for: .torrentManageDrives).sink { event in
             if event.object as? GUIStore === current { driveRequests += 1 }
         }
-        actions.continueFromSettings(.drives, store: current)
+        actions.openInLibrary(.drives, store: current)
         settle { driveRequests == 1 }
         listener.cancel()
         print("PASS: Search and Manage Drives open from Settings only in the owning library")

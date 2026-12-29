@@ -460,7 +460,7 @@ struct DhtSearchPane: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 TorrentQueryField(prompt: includeFiles ? "Name, info hash or file" : "Indexed name or info hash", text: $query,
-                                  submit: { refresh(force: true) }) {
+                                  takesFocus: true, submit: { refresh(force: true) }) {
                     guard lastQuery == searchKey, !hits.isEmpty else { return false }
                     resultsFocused = true
                     return true

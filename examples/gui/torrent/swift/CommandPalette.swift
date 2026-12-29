@@ -430,7 +430,7 @@ struct CommandPalette: View {
             cursor = 0
         })
         return TorrentQueryField(prompt: "Find a torrent, command or setting", text: text,
-                                 submit: submit, focusResults: { move(1) },
+                                 takesFocus: true, submit: submit, focusResults: { move(1) },
                                  moveUp: { move(-1) }, cancelQuery: cancel)
             .frame(height: 26).padding(14)
     }

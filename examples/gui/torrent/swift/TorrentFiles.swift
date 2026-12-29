@@ -255,8 +255,7 @@ struct TorrentFiles: View, Equatable {
             HStack(spacing: 12) {
                 if files.count > 1 {
                     TorrentQueryField(prompt: "Filter Files", text: $search.query,
-                                      submit: { search.focusFirst() }, focusResults: search.focusFirst,
-                                      takesFocus: false)
+                                      takesFocus: false, submit: { search.focusFirst() }, focusResults: search.focusFirst)
                     .frame(minWidth: 100, maxWidth: 310)
                 }
                 if quickLook.busy {

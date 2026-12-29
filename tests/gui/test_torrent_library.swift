@@ -1356,6 +1356,14 @@ struct TorrentLibraryTests {
             window.displayIfNeeded()
             CATransaction.flush()
         }
+        func firstTab(_ window: NSWindow, backwards: Bool) {
+            let chars = backwards ? "\u{19}" : "\t"
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: backwards ? .shift : [],
+                                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                         characters: chars, charactersIgnoringModifiers: chars,
+                                         isARepeat: false, keyCode: 48)!
+            window.firstResponder?.keyDown(with: event)
+        }
         for (backwards, editing) in [(false, false), (true, false), (false, true)] {
             let probe = FocusProbe()
             probe.editing = editing
@@ -1371,7 +1379,8 @@ struct TorrentLibraryTests {
             render(window)
             precondition(probe.selected == initial, "A new snapshot must preserve the initial choice")
             func move() {
-                if backwards { window.selectPreviousKeyView(nil) }
+                if probe.selected == nil { firstTab(window, backwards: backwards) }
+                else if backwards { window.selectPreviousKeyView(nil) }
                 else { window.selectNextKeyView(nil) }
                 render(window)
             }
@@ -1400,11 +1409,63 @@ struct TorrentLibraryTests {
             }
         }
         checkLocalFocus()
-        panel.selectNextKeyView(nil)
+        firstTab(panel, backwards: false)
         checkLocalFocus()
-        panel.selectPreviousKeyView(nil)
+        firstTab(panel, backwards: true)
         checkLocalFocus()
         print("PASS: read-only DHT details keep focus local in both directions")
+    }
+
+    @MainActor static func testLibraryLaunchFocus() {
+        // A flat stack of controls doesn't exercise NavigationSplitView's
+        // separate key loops or the toolbar installed by NSHostingController.
+        let rows = [Torrent(id: 1, name: "One", state: "downloading", progress: 0.4,
+                            totalSize: 64, pieceCount: 2),
+                    Torrent(id: 2, name: "Two", state: "seeding", progress: 1, totalSize: 80, pieceCount: 3)]
+        for restored in [false, true] {
+            var state = GUIState()
+            state.sidebarVisible = !restored
+            if restored {
+                state.selectedTorrentId = 1
+                state.torrents = rows
+            }
+            let store = GUIStore(initial: state)
+            let host = NSHostingController(rootView: Component_TorrentBrowser(store: store, isDark: false)
+                .environmentObject(TorrentLocationFlow()).modifier(TorrentLibraryScope()))
+            let frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
+            let window = PaneFocusWindow(contentRect: frame, styleMask: [.titled, .resizable, .fullSizeContentView],
+                                         backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.contentViewController = host
+            defer { window.contentViewController = nil; window.close() }
+            window.setContentSize(frame.size)
+            window.recalculateKeyViewLoop()
+            window.orderBack(nil)
+            func render() {
+                host.view.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                CATransaction.flush()
+            }
+            render()
+            guard let start = window.firstResponder as? NSView, start === window.initialFirstResponder,
+                  start.window === window, !start.canBecomeKeyView, start.focusRingType == .none else {
+                preconditionFailure("A library launch must not select an action, tab or search field")
+            }
+            store.state.torrents = rows
+            store.state.selectedTorrentId = 1
+            store.state.files = [TorrentFile(index: 0, path: "A", size: 3), TorrentFile(index: 1, path: "B", size: 61)]
+            for tab in TransferTab.allCases {
+                store.state.detailTab = tab.rawValue
+                render()
+                precondition(window.firstResponder === start, "A loaded pane took focus without input")
+            }
+            store.state.sidebarVisible.toggle()
+            render()
+            precondition(window.firstResponder === start, "A restored sidebar took focus")
+        }
+        print("PASS: empty and restored libraries launch without a focused control across all five panes")
     }
 
     @MainActor static func testPaneFocus() {
@@ -1926,6 +1987,7 @@ struct TorrentLibraryTests {
         testMountedLibrary()
         try! testMountedPeerUpdates()
         testPresentationFocus()
+        testLibraryLaunchFocus()
         testPaneFocus()
         precondition(setenv("GUI_BRIDGE_DYLIB", CommandLine.arguments[1], 1) == 0)
         testSettingsBridge()

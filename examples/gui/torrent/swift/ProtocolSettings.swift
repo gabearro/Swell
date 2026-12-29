@@ -52,7 +52,7 @@ extension GUIState {
 struct TorrentSettings: View {
     let store: GUIStore
     @StateObject private var draft: SettingsDraft
-    @SwiftUI.State private var continuation: SettingsDestination?
+    @SwiftUI.State private var continuation: LibraryWindowDestination?
 
     init(store: GUIStore) {
         self.store = store
@@ -63,7 +63,7 @@ struct TorrentSettings: View {
         Binding(get: { store.state[keyPath: key] }, set: { store.state[keyPath: key] = $0 })
     }
 
-    private func open(_ destination: SettingsDestination) {
+    private func open(_ destination: LibraryWindowDestination) {
         if draft.changed(store.state) { continuation = destination }
         else { TorrentSettingsWindow.finish(store, then: destination) }
     }

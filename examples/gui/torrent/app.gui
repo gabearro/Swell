@@ -573,6 +573,7 @@ app Swell {
   escape swiftFile "swift/TorrentSearch.swift"
   escape swiftFile "swift/DhtSearch.swift"
   escape swiftFile "swift/TorrentDesktop.swift"
+  escape swiftFile "swift/SwellStatusPopover.swift"
   escape swiftFile "swift/SwellUpdates.swift"
   escape swiftFile "swift/RemoteControl.swift"
   escape swiftFile "swift/RemoteHTTP.swift"

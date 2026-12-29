@@ -163,6 +163,12 @@ enum SwellFinder {
     }
 }
 
+enum LibraryWindowDestination: String, Identifiable {
+    case backup = "Back Up Library", restore = "Restore Library"
+    case drives = "Manage Drives", search = "Search Torrents", add = "Add Torrent"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class SwellNativeActions: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = SwellNativeActions()
@@ -221,14 +227,15 @@ final class SwellNativeActions: NSObject, ObservableObject, UNUserNotificationCe
         live(owner) ? controls : nil
     }
 
-    /// Settings uses the library's existing presentation paths. Reopen a
-    /// hidden main window and revalidate the owner before presenting a sheet.
-    func continueFromSettings(_ destination: SettingsDestination, store owner: GUIStore) {
+    /// Settings and the menu bar can outlive the main window. Reopen it
+    /// and revalidate the owner before presenting a sheet.
+    func openInLibrary(_ destination: LibraryWindowDestination, store owner: GUIStore) {
         guard live(owner) else { return }
         run { [weak self] store in
             guard let self, store === owner else { return }
             try requireFreeWindow(store)
             switch destination {
+            case .add: store.send(.showAddTorrent)
             case .drives: NotificationCenter.default.post(name: .torrentManageDrives, object: store)
             case .backup: LibraryBackup.export(store: store)
             case .restore: LibraryBackup.restore(store: store)

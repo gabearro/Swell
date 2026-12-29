@@ -177,14 +177,14 @@ private struct SettingsSidebar: View {
             if let first = rows.first, !rows.contains(navigation.pane) { choose(first) }
         })
         VStack(spacing: 0) {
-            TorrentQueryField(prompt: "Search Settings", text: query, submit: {
+            TorrentQueryField(prompt: "Search Settings", text: query, takesFocus: false, submit: {
                 let rows = SettingsPane.matches(navigation.query)
                 if let target = rows.first {
                     if !rows.contains(navigation.pane) { choose(target) }
                     navigation.query = ""
                     searching = false
                 }
-            }, focusResults: { step(1) }, takesFocus: false, moveUp: { step(-1) }, cancelQuery: {
+            }, focusResults: { step(1) }, moveUp: { step(-1) }, cancelQuery: {
                 guard !navigation.query.isEmpty else { return false }
                 navigation.query = ""
                 return true
@@ -230,12 +230,6 @@ private struct SettingsSidebar: View {
     }
 }
 
-enum SettingsDestination: String, Identifiable {
-    case backup = "Back Up Library", restore = "Restore Library"
-    case drives = "Manage Drives", search = "Search Torrents"
-    var id: String { rawValue }
-}
-
 @MainActor
 final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
     private final class SettingsPanel: NSWindow {
@@ -264,7 +258,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
     private let navigation: SettingsNavigation
     private var visibility: AnyCancellable?
     private var shutdown: AnyCancellable?
-    private var destination: SettingsDestination?
+    private var destination: LibraryWindowDestination?
     private var pendingSave: SettingsDraft?
     private weak var draft: SettingsDraft?
 
@@ -315,7 +309,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
     }
 
     static func finish(_ store: GUIStore, saving draft: SettingsDraft? = nil,
-                       then destination: SettingsDestination? = nil) {
+                       then destination: LibraryWindowDestination? = nil) {
         guard let current, current.store === store, store.state.showSettings,
               SwellStoreLifetime.active(store) else { return }
         if draft != nil && store.state.checkingFolders { return }
@@ -444,7 +438,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
             store.send(.hideSettings)
         } else {
             pendingSave?.commitSearch()
-            if let destination { SwellNativeActions.shared.continueFromSettings(destination, store: store) }
+            if let destination { SwellNativeActions.shared.openInLibrary(destination, store: store) }
         }
     }
 }

@@ -149,6 +149,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
     private var item: NSStatusItem?
     private var popover: NSPopover?
     private var menuModel: SwellMenuModel?
+    private let menuRates = SwellMenuRates()
     private var alerts = TransferAlerts()
     private let activity = TransferActivityLease()
     private let defaults: UserDefaults
@@ -174,6 +175,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
             DiscoverySearches.shared.stop(prior)
             TorrentSources.shared.stop(store: prior)
             closePopover()
+            menuRates.clear()
         }
         self.store = store
         closing = false
@@ -208,6 +210,10 @@ final class TorrentDesktop: NSObject, ObservableObject {
             .store(in: &subscriptions)
         store.$state
             .map { ($0.statusDownRate, $0.statusUpRate) }
+            .handleEvents(receiveOutput: { [weak self] rates in
+                guard let self, item != nil else { return }
+                menuRates.record(down: rates.0, up: rates.1)
+            })
             .removeDuplicates(by: ==)
             .sink { [weak self] rates in self?.refreshRates(rates.0, rates.1) }
             .store(in: &subscriptions)
@@ -236,6 +242,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
         cancelAuthorization()
         activity.end()
         closePopover()
+        menuRates.clear()
         if let item { NSStatusBar.system.removeStatusItem(item) }
         item = nil
     }
@@ -315,21 +322,24 @@ final class TorrentDesktop: NSObject, ObservableObject {
     private func updateMenuBar() {
         guard menuEnabled else {
             closePopover()
+            menuRates.clear()
             if let item { NSStatusBar.system.removeStatusItem(item) }
             item = nil
             return
         }
         guard item == nil else { return }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let icon = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: "Swell")
-        icon?.isTemplate = true
-        status.button?.image = icon
+        status.button?.image = SwellMenuIcon.image
+        status.button?.setAccessibilityLabel("Swell")
         status.button?.imagePosition = .imageLeading
         status.button?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         status.button?.target = self
         status.button?.action = #selector(togglePopover)
         item = status
-        if let store { refreshRates(store.state.statusDownRate, store.state.statusUpRate) }
+        if let store {
+            menuRates.record(down: store.state.statusDownRate, up: store.state.statusUpRate)
+            refreshRates(store.state.statusDownRate, store.state.statusUpRate)
+        }
     }
 
     private func closePopover() {
@@ -344,9 +354,11 @@ final class TorrentDesktop: NSObject, ObservableObject {
         let panel = NSPopover()
         panel.behavior = .transient
         panel.delegate = self
+        menuRates.record(down: store.state.statusDownRate, up: store.state.statusUpRate)
         let model = SwellMenuModel(store)
         menuModel = model
-        panel.contentViewController = NSHostingController(rootView: SwellStatusPopover(store: store, model: model))
+        let view = SwellStatusPopover(store: store, model: model, rates: menuRates)
+        panel.contentViewController = NSHostingController(rootView: view)
         popover = panel
         panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         if !panel.isShown {
@@ -364,6 +376,20 @@ final class TorrentDesktop: NSObject, ObservableObject {
         closePopover()
         showWindow?()
         NSApp?.activate()
+    }
+
+    func showActivity(_ store: GUIStore) {
+        guard owns(store) else { return }
+        closePopover()
+        NSApp.activate()
+        ActivityWindow.show(store)
+    }
+
+    func showSettings(_ store: GUIStore) {
+        guard owns(store) else { return }
+        closePopover()
+        NSApp.activate()
+        TorrentSettingsWindow.open(store)
     }
 }
 
@@ -384,286 +410,6 @@ extension TorrentDesktop: NSPopoverDelegate {
             menuModel = nil
             popover = nil
         }
-    }
-}
-
-struct SwellMenuSummary {
-    let down, up: String
-    private(set) var downloading = 0, seeding = 0
-    private(set) var canPause = false, canResume = false
-    private(set) var active = [Int]()
-
-    init(_ state: GUIState, reusing membership: Self? = nil) {
-        down = formatRate(state.statusDownRate)
-        up = formatRate(state.statusUpRate)
-        if let membership {
-            downloading = membership.downloading
-            seeding = membership.seeding
-            canPause = membership.canPause
-            canResume = membership.canResume
-            active = membership.active
-            return
-        }
-        // Retain offsets only. A torrent row can contain a large piece map.
-        for index in state.torrents.indices {
-            if !canPause && state.torrents[index].canPause { canPause = true }
-            switch state.torrents[index].state {
-            case "downloading": downloading += 1
-            case "seeding": seeding += 1
-            case "checking", "moving", "selected": break
-            case "paused":
-                if !state.torrents[index].transitionPending { canResume = true }
-                continue
-            default: continue
-            }
-            active.append(index)
-        }
-    }
-
-    var description: String {
-        "\(downloading) downloading at \(down), \(seeding) seeding, uploading at \(up)."
-    }
-
-    static func command(_ item: Torrent, in rows: [Torrent]) -> GUIAction? {
-        guard let current = rows.first(where: { $0.id == item.id }),
-              LibraryTransferIdentity(current) == LibraryTransferIdentity(item), !item.transitionPending,
-              current.state == item.state else { return nil }
-        if current.canResumeFromMenu { return .library([current.id], "resume") }
-        if current.canPause { return .library([current.id], "pause") }
-        return nil
-    }
-}
-
-/// Owned only while the menu is visible. Coalesce successive row patches
-/// in a single main-actor turn, reading the final store after @Published's
-/// willSet. Rate, schedule and peer changes do not walk the library.
-@MainActor final class SwellMenuModel: ObservableObject {
-    /// Present only visible entries. A rate or limit update must not
-    /// materialize thousands of identity pairs for SwiftUI.
-    struct Items: RandomAccessCollection {
-        struct Entry: Identifiable {
-            let offset: Int
-            let id: LibraryTransferIdentity
-        }
-
-        let torrents: [Torrent]
-        let active: [Int]?
-        var startIndex: Int { 0 }
-        var endIndex: Int { active?.count ?? torrents.count }
-        subscript(position: Int) -> Entry {
-            let offset = active?[position] ?? position
-            return Entry(offset: offset, id: LibraryTransferIdentity(torrents[offset]))
-        }
-    }
-
-    struct Snapshot {
-        let torrents: [Torrent]
-        let summary: SwellMenuSummary
-
-        init(_ state: GUIState, replacing previous: Snapshot? = nil) {
-            torrents = state.torrents
-            // Progress and rate patches refresh the visible rows but do
-            // not change membership. A skipped patch, new order, state
-            // change or pending action requires a fresh summary.
-            if let previous,
-               let indices = LibraryRowTransition.changedOffsets(from: previous.torrents, to: state.torrents),
-               indices.allSatisfy({ i in
-                   previous.torrents[i].state == state.torrents[i].state &&
-                       previous.torrents[i].transitionPending == state.torrents[i].transitionPending
-               }) {
-                summary = SwellMenuSummary(state, reusing: previous.summary)
-            } else {
-                summary = SwellMenuSummary(state)
-            }
-        }
-    }
-
-    @Published private(set) var snapshot: Snapshot
-    private weak var store: GUIStore?
-    private var updates, closing: AnyCancellable?
-    private var pending: Task<Void, Never>?
-
-    init(_ store: GUIStore) {
-        snapshot = Snapshot(store.state)
-        guard SwellStoreLifetime.active(store) else { return }
-        self.store = store
-        updates = store.$state.map(\.torrents).removeDuplicates(by: LibraryIndex.sharesStorage)
-            .dropFirst().sink { [weak self] _ in self?.refresh() }
-        closing = NotificationCenter.default.publisher(for: .swellStoreClosing).sink { [weak self, weak store] note in
-            guard let store, note.object as? GUIStore === store else { return }
-            self?.stop()
-        }
-    }
-
-    private func refresh() {
-        guard pending == nil else { return }
-        pending = Task { [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            pending = nil
-            guard let store, SwellStoreLifetime.active(store),
-                  !LibraryIndex.sharesStorage(snapshot.torrents, store.state.torrents) else { return }
-            snapshot = Snapshot(store.state, replacing: snapshot)
-        }
-    }
-
-    func stop() {
-        updates = nil
-        closing = nil
-        pending?.cancel()
-        pending = nil
-        store = nil
-    }
-}
-
-private struct SwellMenuRates: View {
-    let store: GUIStore
-
-    private func speed(_ value: String, label: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(label, systemImage: symbol).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title3.monospacedDigit().weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    var body: some View {
-        let _ = (store.fieldChanges.changed_statusDownRate, store.fieldChanges.changed_statusUpRate)
-        HStack(spacing: 12) {
-            speed(formatRate(store.state.statusDownRate), label: "Download", symbol: "arrow.down.circle")
-            speed(formatRate(store.state.statusUpRate), label: "Upload", symbol: "arrow.up.circle")
-        }
-    }
-}
-
-private struct SwellMenuLimits: View {
-    let store: GUIStore
-    @SwiftUI.State private var schedule = ""
-    var body: some View {
-        let _ = store.fieldChanges.changed_bandwidthState
-        HStack {
-            SwellProfiles.menu(store: store)
-                .controlSize(.small).fixedSize()
-            Spacer()
-            Text(store.state.effectiveBandwidth.currentName)
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-        }
-        .onReceive(store.$state.map(\.activeSchedule).removeDuplicates()) { value in
-            if schedule != value { schedule = value }
-        }
-        if !schedule.isEmpty {
-            Label(schedule, systemImage: "calendar").font(.caption).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).help(schedule)
-        }
-    }
-}
-
-struct SwellStatusPopover: View {
-    let store: GUIStore
-    @ObservedObject private var model: SwellMenuModel
-    @SwiftUI.State private var showAll = false
-
-    init(store: GUIStore, model: SwellMenuModel? = nil) {
-        self.store = store
-        self.model = model ?? SwellMenuModel(store)
-    }
-
-    private func transfer(_ item: Torrent) -> some View {
-        HStack(spacing: 10) {
-            Button {
-                SwellNativeActions.shared.inspect(item, in: store)
-            } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.name).lineLimit(1).truncationMode(.middle).font(.callout.weight(.medium))
-                    HStack(spacing: 5) {
-                        Text(item.activityLabel).lineLimit(1)
-                        if item.downloadRate > 0 { Text("↓ \(formatRate(item.downloadRate))") }
-                        if item.uploadRate > 0 { Text("↑ \(formatRate(item.uploadRate))") }
-                        Spacer(minLength: 0)
-                        Text(item.displayProgressLabel)
-                    }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    ProgressView(value: min(1, max(0, item.displayProgress)))
-                        .controlSize(.small).accessibilityHidden(true)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Show \(item.name) in Swell")
-            let resume = item.canResumeFromMenu
-            let title = resume ? (item.state == "paused" ? "Resume" : "Retry") : "Pause"
-            Button {
-                if TorrentDesktop.shared.owns(store),
-                   let action = SwellMenuSummary.command(item, in: store.state.torrents) {
-                    store.send(action)
-                }
-            } label: {
-                Image(systemName: resume ? "play.circle" : "pause.circle")
-                    .font(.title2).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).disabled(!resume && !item.canPause)
-            .help("\(title) \(item.name)").accessibilityLabel("\(title) \(item.name)")
-        }
-        .frame(height: 52)
-    }
-
-    var body: some View {
-        let torrents = model.snapshot.torrents
-        let summary = model.snapshot.summary
-        let all = showAll || summary.active.isEmpty
-        let indices = SwellMenuModel.Items(torrents: torrents, active: all ? nil : summary.active)
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Button("Swell") { TorrentDesktop.shared.openMain() }
-                    .font(.headline).buttonStyle(.plain).help("Show Swell")
-                Spacer()
-                Text("\(summary.downloading) downloading · \(summary.seeding) seeding")
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
-            SwellMenuRates(store: store)
-            SwellMenuLimits(store: store)
-            Divider()
-            if indices.isEmpty {
-                Text("No transfers").foregroundStyle(.secondary).frame(maxWidth: .infinity)
-            } else {
-                HStack {
-                    Text(all ? "All Transfers" : "Active Transfers").font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if !summary.active.isEmpty && summary.active.count < torrents.count {
-                        Button(all ? "Show Active" : "Show All") { showAll.toggle() }
-                            .buttonStyle(.link).font(.caption)
-                    }
-                }
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(indices, id: \.id) { entry in
-                            transfer(torrents[entry.offset])
-                        }
-                    }
-                    .padding(.trailing, 4)
-                }
-                .frame(height: CGFloat(min(indices.count, 5) * 60 - 8))
-            }
-            HStack(spacing: 8) {
-                Button("Pause All") {
-                    if TorrentDesktop.shared.owns(store), store.state.torrents.contains(where: \.canPause) {
-                        store.send(.pauseAll)
-                    }
-                }.disabled(!summary.canPause)
-                Button("Resume All") {
-                    if TorrentDesktop.shared.owns(store),
-                       store.state.torrents.contains(where: { $0.state == "paused" && !$0.transitionPending }) {
-                        store.send(.resumeAll)
-                    }
-                }.disabled(!summary.canResume)
-                Spacer()
-                Button("Show Swell") { TorrentDesktop.shared.openMain() }
-                Button("Quit") { if TorrentDesktop.shared.owns(store) { NSApp.terminate(nil) } }
-            }
-            .controlSize(.small)
-        }
-        .padding(16).frame(width: 364)
-        .neutralInitialFocus()
     }
 }
 

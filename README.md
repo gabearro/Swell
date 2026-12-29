@@ -27,7 +27,8 @@ and sending 2.5 MiB/s. The status bar totals all eight transfers.*
 [Add a torrent](#first-transfer) · [Commands](#find-a-command) ·
 [Smart collections](#save-a-smart-collection) ·
 [Drives](#prepare-a-drive-or-check-the-library) · [Pieces](#monitor-organize-and-play) ·
-[Seeding](#check-seeding-demand) · [Activity](#activity-history) · [Peers](#peer-and-tracker-controls)
+[Seeding](#check-seeding-demand) · [Activity](#activity-history) · [Menu bar](#use-the-menu-bar) ·
+[Peers](#peer-and-tracker-controls)
 
 ## Install the Mac app
 
@@ -166,7 +167,7 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.4 pins CPS BitTorrent 1.2.1. This engine keeps peer discovery
+Swell 1.2.5 pins CPS BitTorrent 1.2.1. This engine keeps peer discovery
 open for stalled downloads in standby and supplies the live seeding
 measurements in Overview.
 
@@ -757,10 +758,32 @@ for future restarts. On launch it can move unused copies over 30 days old
 to the Trash after verifying their contents. It skips this cleanup when
 library recovery copies are present.
 
-**Settings → General → Background and notifications** preferences take effect immediately.
-With **Show Swell in the menu bar** on, closing the window leaves the client running. The menu bar
-shows live rates and active transfers. You can change limits, control an
-individual transfer, pause or resume all, reopen the window or quit.
+### Use the menu bar
+
+Turn on **Show Swell in the menu bar** in **Settings → General → Background and notifications**
+to keep transfers running when you close the window.
+Click the Swell icon to see the last minute of download and upload rates.
+These graphs use in-memory samples and work with Activity recording off.
+Click a graph to open Activity, or use **Bandwidth** to change profiles,
+set a temporary limit or pause all transfers for a while.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/menu-bar-dark.png">
+  <img src="docs/screenshots/menu-bar-light.png" width="420" alt="Swell’s wave icon and menu bar panel with live rate charts, bandwidth controls and the first five of eight transfers.">
+</picture>
+
+*The example library is downloading at 27.0 MiB/s and uploading at 8.0 MiB/s.
+Two more seeds below the visible rows each contribute 1.0 MiB/s. One transfer is paused.*
+
+The busiest downloads and uploads appear first when you open the panel.
+Filter by **Downloading**, **Seeding** or **Paused**. Click a transfer to
+inspect it in Swell, use its pause or resume button, or right-click for
+Finder, magnet links and temporary controls. Use **+** to add a torrent
+or magnet link. The **More Actions** menu includes search, settings and quit.
+
+### Notifications and background operation
+
+Preferences in **Settings → General → Background and notifications** take effect immediately.
 Notifications are opt-in and require macOS permission. They cover
 completion, transfer errors, unavailable drives and low free space.
 
@@ -1138,7 +1161,7 @@ when available. The app
 prefers the name and version the peer supplies in the extension handshake.
 If the peer omits it, the app tries to identify the client from its peer ID.
 
-Swell sends its name and app version (for example, `Swell/1.2.4`) in the
+Swell sends its name and app version (for example, `Swell/1.2.5`) in the
 extension handshake and as the HTTP and WebSocket tracker User-Agent.
 The peer ID keeps the shared `NC` family, the release digits and a random
 suffix. Clients that only inspect the ID may show NimCPS or Unknown.

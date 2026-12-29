@@ -32,7 +32,7 @@ struct RecordingSettings: View {
 
 struct LibrarySettings: View {
     let store: GUIStore
-    let open: (SettingsDestination) -> Void
+    let open: (LibraryWindowDestination) -> Void
     @ObservedObject private var actions = SwellNativeActions.shared
 
     var body: some View {
@@ -123,7 +123,7 @@ private struct LibraryDisplaySettings: View {
 struct DiscoverySettings: View {
     let store: GUIStore
     @ObservedObject var draft: SettingsDraft
-    let open: (SettingsDestination) -> Void
+    let open: (LibraryWindowDestination) -> Void
     @ObservedObject private var searches = DiscoverySearches.shared
     @ObservedObject private var desktop = TorrentDesktop.shared
     @SwiftUI.State private var expanded = false

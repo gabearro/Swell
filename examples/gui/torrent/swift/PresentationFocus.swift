@@ -1,35 +1,76 @@
+import AppKit
 import SwiftUI
 
-/// Start a newly presented surface without selecting an arbitrary action.
-/// AppKit otherwise picks the first enabled control, which can even change
-/// as the first snapshot arrives. Keep the starting point in the SwiftUI
-/// focus order so Tab enters this presentation instead of the window behind it.
+/// A split view and its toolbar can select a key view independently of
+/// SwiftUI's defaultFocus. Give AppKit a stable, non-actionable responder
+/// before it orders the window, including while the library is still empty.
+private struct PresentationStart: NSViewRepresentable {
+    final class Target: NSView {
+        private weak var preparedWindow: NSWindow?
+
+        override var acceptsFirstResponder: Bool { true }
+        // Once the user navigates, Tab must never visit an invisible stop.
+        override var canBecomeKeyView: Bool { false }
+
+        override func keyDown(with event: NSEvent) {
+            // A plain NSView doesn't interpret Tab like a control. Enter
+            // this window's key loop, leaving shortcuts and Escape to AppKit.
+            guard let window, event.specialKey == .tab || event.specialKey == .backTab,
+                  event.modifierFlags.isDisjoint(with: [.command, .control, .option]) else {
+                super.keyDown(with: event)
+                return
+            }
+            // SwiftUI can install its controls after AppKit has built the
+            // loop. Refresh it only when leaving the starting position.
+            window.recalculateKeyViewLoop()
+            let backwards = event.specialKey == .backTab || event.modifierFlags.contains(.shift)
+            let destination = backwards ? previousValidKeyView : nextValidKeyView
+            guard destination?.window === window else { return }
+            if backwards {
+                window.selectPreviousKeyView(self)
+            } else {
+                window.selectNextKeyView(self)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, window !== preparedWindow else { return }
+            preparedWindow = window
+            window.initialFirstResponder = self
+            // A SwiftUI window may already have run initial selection by
+            // the time its content attaches. Don't defer into a user event.
+            window.makeFirstResponder(self)
+        }
+    }
+
+    func makeNSView(context: Context) -> Target {
+        let target = Target()
+        target.focusRingType = .none
+        return target
+    }
+
+    func updateNSView(_ target: Target, context: Context) {}
+}
+
 private struct PresentationFocus: ViewModifier {
-    @FocusState private var atStart: Bool
-    @SwiftUI.State private var available: Bool
+    @SwiftUI.State private var enabled: Bool
 
     init(enabled: Bool) {
         // Decide only on presentation. Changing an editor's contents
         // must never re-arm initial focus or rebuild the editor.
-        _available = SwiftUI.State(initialValue: enabled)
+        _enabled = SwiftUI.State(initialValue: enabled)
     }
 
     func body(content: Content) -> some View {
-        content
-            .background(alignment: .topLeading) {
-                Color.clear
+        content.background(alignment: .topLeading) {
+            if enabled {
+                PresentationStart()
                     .frame(width: 1, height: 1)
-                    .focusable(available)
-                    .focusEffectDisabled()
-                    .focused($atStart)
                     .accessibilityHidden(true)
                     .allowsHitTesting(false)
-                    .onChange(of: atStart) { wasAtStart, isAtStart in
-                        // Never add a blank stop to subsequent Tab cycles.
-                        if wasAtStart && !isAtStart { available = false }
-                    }
             }
-            .defaultFocus($atStart, available)
+        }
     }
 }
 

@@ -335,9 +335,11 @@ struct TorrentSearchPresentation: ViewModifier {
 struct TorrentQueryField: NSViewRepresentable {
     let prompt: String
     @Binding var text: String
+    // Only dedicated search and command sheets should start editing.
+    // A filter can appear as soon as the first library snapshot arrives.
+    let takesFocus: Bool
     let submit: () -> Void
     let focusResults: () -> Bool
-    var takesFocus = true
     var moveUp: (() -> Bool)? = nil
     var cancelQuery: (() -> Bool)? = nil
 
@@ -619,7 +621,7 @@ private struct TorrentSearchPanel: View {
             }
             HStack(spacing: 8) {
                 TorrentQueryField(prompt: scope == .library ? "Name, tag, hash or tracker" : "Search by title",
-                                  text: $query, submit: search) {
+                                  text: $query, takesFocus: true, submit: search) {
                     guard !results.isEmpty else { return false }
                     resultsFocused = true
                     return true
