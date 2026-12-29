@@ -43,10 +43,11 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.6 pins [CPS BitTorrent 1.2.2](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.2).
-The engine batches ready uploads, overlaps disk reads with cached replies
-and adjusts download queues to each peer’s delivery rate and latency.
-The [engine benchmarks](https://github.com/gabearro/cps-bittorrent/blob/v1.2.2/docs/development.md)
+Swell 1.2.7 pins [CPS BitTorrent 1.2.3](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.3).
+The engine reads ahead during full file checks and can use spare verification
+workers to hash neighboring pieces. The [file verification benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.3/benchmarks/verification_scan.nim)
+measures a fresh open and a recheck on a volume you choose. The
+[transfer benchmarks](https://github.com/gabearro/cps-bittorrent/blob/v1.2.3/docs/development.md)
 cover simultaneous uploads and downloads, seeding and delayed connections.
 
 ## Build and run

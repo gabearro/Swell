@@ -89,16 +89,19 @@ in each file.
 The Overview also shows progress for the entire torrent. Each required
 piece counts once. Seeding requires the whole torrent.
 
-A paused piece map shows the last verified state. After
-a clean stop, a one-use checkpoint in `Resume` allows unchanged files to
-skip hashing. Missing, changed or uncertain files get checked again.
-During a disk check the ring shows the proportion examined.
-Pausing before the scan finishes keeps the previous verified snapshot.
+A paused piece map shows the last verified state. After a clean stop,
+Swell can use a one-time checkpoint in `Resume` to skip unchanged files on
+drives with reliable file IDs and timestamps. Missing, changed or uncertain
+files get checked again. During a disk check the ring shows the proportion
+examined. Pausing mid-check keeps the previous verified snapshot.
 
-On some external drives, including exFAT volumes that report coarse file
-timestamps, a same-size edit can leave those timestamps unchanged. The
-client verifies affected files on each start. Open **Overview → Transfer
-diagnostics** to see how many pieces were reused and why a scan was needed.
+On **exFAT**, an edit can leave a file’s size and timestamp unchanged.
+Swell verifies every byte before seeding, including when you reopen the app
+or resume a paused torrent. It reads ahead and checks neighboring pieces
+in parallel when workers are available. Large libraries can still take time.
+Open **Overview → Transfer diagnostics** to see how many pieces were reused
+and why a scan was needed.
+
 On external drives that report no sparse file support, new files grow as
 pieces arrive. A piece near the end can still allocate most of the file.
 On case-insensitive volumes the client checks for conflicting file and folder
