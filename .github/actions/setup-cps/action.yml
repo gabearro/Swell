@@ -63,13 +63,19 @@ runs:
       if: inputs.objects != ''
       id: compiler
       shell: bash
-      run: bash "$GITHUB_ACTION_PATH/ccache.sh"
+      run: |
+        # Freeze the key before compilation. The cache action reevaluates
+        # its inputs on save, when tests/ also contains compiled binaries.
+        sources=$(git ls-files --stage -z -- nimble.lock '*.nimble' config.nims nim.cfg \
+          src examples tests benchmarks scripts | shasum -a 256 | cut -d' ' -f1)
+        echo "sources=$sources" >> "$GITHUB_OUTPUT"
+        bash "$GITHUB_ACTION_PATH/ccache.sh"
     - name: Reuse matching C compiler results
       if: steps.compiler.outputs.id != ''
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/cps-ccache
-        key: obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.id }}-${{ steps.compiler.outputs.id }}-${{ inputs.objects }}-${{ hashFiles('nimble.lock', '*.nimble', 'config.nims', 'nim.cfg', 'src/**', 'examples/**', 'tests/**', 'benchmarks/**', 'scripts/**') }}
+        key: obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.id }}-${{ steps.compiler.outputs.id }}-${{ inputs.objects }}-${{ steps.compiler.outputs.sources }}
         restore-keys: |
           obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.id }}-${{ steps.compiler.outputs.id }}-${{ inputs.objects }}-
     - name: Reset per-job compilation statistics
