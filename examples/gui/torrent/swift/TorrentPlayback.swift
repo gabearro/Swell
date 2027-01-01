@@ -18,7 +18,8 @@ struct VerifiedMedia: Identifiable {
 
     private static let formats: [String: UTType] = {
         var result: [String: UTType] = ["mp4": .mpeg4Movie, "mpg4": .mpeg4Movie]
-        for type in nativeTypes {
+        let types = nativeTypes
+        for type in types {
             guard !type.isDynamic,
                   type.conforms(to: .movie) || type.conforms(to: .audio),
                   !type.conforms(to: .playlist), !type.identifier.contains("protected") else { continue }
@@ -29,6 +30,16 @@ struct VerifiedMedia: Identifiable {
                 if result[ext] == nil || (result[ext] != .mpeg4Movie && type == UTType(filenameExtension: ext)) {
                     result[ext] = type
                 }
+            }
+        }
+        // AVFoundation can advertise only the MPEG-2 transport stream
+        // parent. Its filename tags omit AVCHD's 192-byte packet variants.
+        // Use the more specific type when available and let the normal
+        // track inspection check the codecs before starting playback.
+        if types.contains(.mpeg2TransportStream) {
+            for ext in ["mts", "m2ts"] {
+                result[ext] = UTType(filenameExtension: ext, conformingTo: .mpeg2TransportStream)
+                    ?? .mpeg2TransportStream
             }
         }
         return result

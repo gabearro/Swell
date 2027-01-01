@@ -20,7 +20,9 @@ def video(path, codec):
     if codec == "hev1":
         encoding = ["-c:v", "libx265", "-pix_fmt", "yuv420p", "-tag:v", "hev1",
                     "-x265-params", "pools=1:frame-threads=1:log-level=error"]
-    if codec != "tail":
+    if codec == "avchd":
+        encoding += ["-f", "mpegts", "-mpegts_m2ts_mode", "1"]
+    elif codec != "tail":
         encoding += ["-movflags", "+faststart"]
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                     "testsrc2=size=640x360:rate=24", "-f", "lavfi", "-i",
@@ -58,8 +60,10 @@ def serve(port, info_hash, raw, count):
 def run(executable, codec):
     with tempfile.TemporaryDirectory(prefix="swell-playback-") as home:
         root = Path(home).resolve()
-        name = codec + ".mp4"
+        name = codec + (".m2ts" if codec == "avchd" else ".mp4")
         raw = video(root / name, codec)
+        if codec == "avchd":
+            assert len(raw) % 192 == 0 and all(byte == 0x47 for byte in raw[4::192])
         assert len(raw) > 4 * PIECE
         folder = root / "transfers"
         folder.mkdir()
@@ -105,5 +109,5 @@ def run(executable, codec):
 
 
 if __name__ == "__main__":
-    for kind in ("fast", "tail", "hev1"):
+    for kind in ("fast", "tail", "hev1", "avchd"):
         run(Path(sys.argv[1]).resolve(), kind)

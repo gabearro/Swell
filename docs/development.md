@@ -199,7 +199,8 @@ main-queue callback. It checks the restored limit and payloads on relaunch.
 
 With FFmpeg, libx264 and libx265 installed, run
 `bash tests/gui/run_swift_tests.sh --playback-store "$PWD/out/Swell.app"`.
-This creates three silent MP4 movies and streams them over loopback.
+This creates three silent MP4 movies and an AVCHD transport stream, then
+serves them over loopback.
 It checks for decoded video frames before and after a seek during download,
 seeding and pause. It also checks the saved file byte for byte and confirms
 the transfer stays paused. The test needs a Mac with HEVC decoding support.

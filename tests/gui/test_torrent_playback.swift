@@ -114,7 +114,8 @@ extension TorrentLibraryTests {
         file.priority = "skip"
         precondition(!VerifiedMedia.canPlay(row, file))
         file.priority = "normal"
-        for ext in ["mp4", "mov", "m4v", "mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac"] {
+        for ext in ["mp4", "mov", "m4v", "mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac",
+                    "ts", "mts", "m2ts", "M2TS"] {
             file.path = "clip." + ext
             precondition(VerifiedMedia.canPlay(row, file), ext)
         }
