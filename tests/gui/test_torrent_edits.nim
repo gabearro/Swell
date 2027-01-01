@@ -327,6 +327,45 @@ proc removeFixture(id: int, delete = false) =
   beginRemoval(id, delete)
   acknowledgeRemoval(id)
 
+proc unavailableSourceRemoval() =
+  # A missing original may be reported by the opener, a paused metadata
+  # read, or drive discovery. No stop can be required for a dormant file.
+  for status in [tsError, tsPaused, tsWaiting]:
+    reset()
+    addFixture()
+    let id = addFixture()
+    let missing = gTorrents[^1].torrentFilePath
+    doAssert not fileExists(missing)
+    gTorrents[^1].clearActivity()
+    gTorrents[^1].status = status
+    gTorrents[^1].paused = status == tsPaused
+    gTorrents[^1].fileInfo.setLen(0)
+    gTorrents[^1].errorText = "Cannot open the original torrent"
+    if status == tsPaused: gRuntime.workerError = "Transfer service stopped"
+    issue(tagShowRemoveConfirm, [input(fldActionTorrentId, id)])
+    issue(tagConfirmRemove, [input(fldActionTorrentId, id)])
+    doAssert not gShowRemoveConfirm and findTorrentIdx(id) < 0
+    doAssert gTorrents.len == 1 and gSelectedTorrentId == -1
+    doAssert missing notin gPathOwners and undoToken().len > 0
+    for cmd in gCommandQueue.drainAll(): doAssert cmd.kind != cmdRemoveTorrent
+    doAssert injectEvent(gRuntime, UiEvent(kind: uiPausedMetadata, torrentId: id,
+      text: "Late metadata error"))
+    discard processUiEvents()
+    doAssert gTorrents.len == 1 and gTorrents[0].errorText == ""
+    gRuntime.workerError = ""
+    undo()
+    doAssert gTorrents.len == 2 and gTorrents[^1].id != id and gTorrents[^1].paused
+    doAssert gTorrents[^1].torrentFilePath == missing and not fileExists(missing)
+  for kind in ["active", "magnet", "delete", "pending stop"]:
+    reset()
+    addFixture(magnet = kind == "magnet")
+    gTorrents[0].clearActivity()
+    gTorrents[0].status = tsError
+    gTorrents[0].clientActive = kind == "active"
+    gTorrents[0].pausePending = kind == "pending stop"
+    beginRemoval(0, delete = kind == "delete")
+  echo "PASS: missing source is forgotten immediately without a worker, with undo and stale reply isolation"
+
 proc lateDuplicateTests() =
   const alias = "de".repeat(32)
   let session = sessionFile.expandTilde.normalizedPath
@@ -690,6 +729,7 @@ block:
   privateAndPending()
   lateReview()
   liveReview()
+  unavailableSourceRemoval()
   lateDuplicateTests()
   editTests()
   incrementalFileEdits()

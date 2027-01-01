@@ -68,12 +68,21 @@ Quick Look. Complete files open directly. For supported text and media
 still downloading, Swell can preview a temporary excerpt from the
 verified beginning. Some formats need the whole file.
 
-**Files** offers playback for supported media on active transfers. The native
-player requests verified ranges of up to 64 KiB. For partial files, the
-client first fetches the header and tail that macOS uses to identify the
-media. Seeking updates the scheduler's playback window. Missing pieces
-cause buffering. Closing the player clears the temporary priority.
-Codec support depends on macOS.
+Choose **Play** in **Files** to watch or listen while downloading or seeding.
+Swell asks macOS which audio and video formats it can open. It buffers
+the header and, for indexed movies, the end of the file. Seeking moves
+the download priority to the new position. Closing the player clears that
+priority. Playback waits for missing pieces and only uses verified data.
+
+You can also play a completed file while the transfer is paused. Swell
+rechecks the pieces it reads without resuming the transfer or contacting
+peers. Keep the original torrent or cached metadata and the download drive
+available. Resume the transfer first if the file is incomplete.
+
+Codec support depends on your Mac. For some HEVC MP4 files, Swell can
+adapt the video format tag for the player without changing the saved file.
+If macOS cannot decode the video, try opening the finished file in another
+player.
 
 ## Progress and verification
 

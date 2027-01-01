@@ -43,7 +43,7 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.7 pins [CPS BitTorrent 1.2.3](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.3).
+Swell 1.2.8 pins [CPS BitTorrent 1.2.3](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.3).
 The engine reads ahead during full file checks and can use spare verification
 workers to hash neighboring pieces. The [file verification benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.3/benchmarks/verification_scan.nim)
 measures a fresh open and a recheck on a volume you choose. The
@@ -196,6 +196,13 @@ tests/gui/run_swift_tests.sh --quit-store "$PWD/out/Swell.app"
 The quit test uses disposable empty and 15-seed libraries. It opens the
 limits panel, switches selection, applies a change and quits inside a
 main-queue callback. It checks the restored limit and payloads on relaunch.
+
+With FFmpeg, libx264 and libx265 installed, run
+`bash tests/gui/run_swift_tests.sh --playback-store "$PWD/out/Swell.app"`.
+This creates three silent MP4 movies and streams them over loopback.
+It checks for decoded video frames before and after a seek during download,
+seeding and pause. It also checks the saved file byte for byte and confirms
+the transfer stays paused. The test needs a Mac with HEVC decoding support.
 
 ## Benchmarks
 

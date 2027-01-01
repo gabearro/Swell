@@ -131,6 +131,12 @@ extension TorrentLibraryTests {
         torrent.state = "paused"
         update()
         precondition(cell(.progress).accessibilityLabel() == "Unverified" && !button(.file).isEnabled)
+        files[1].progress = 1
+        update()
+        precondition(button(.file).isEnabled && button(.file).accessibilityPerformPress() && played == [0, 1, 1])
+        files[1].progress = 0.99
+        update()
+        precondition(!button(.file).isEnabled)
         torrent.state = "moving"
         update()
         precondition(!button(.priority).isEnabled && coordinator.menu(row: 0) == nil)

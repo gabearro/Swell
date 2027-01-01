@@ -527,6 +527,43 @@ struct TransferRemovalReview: Identifiable {
     }
 }
 
+/// An interrupted SwiftUI alert can disappear without invoking either
+/// button. An AppKit sheet reports dismissal even on abort, so the library
+/// cannot stay locked behind a confirmation that is no longer visible.
+@MainActor final class TransferRemovalPresentation: ObservableObject {
+    private(set) var review: TransferRemovalReview?
+    private var alert: NSAlert?
+
+    func dismiss() {
+        let sheet = alert?.window
+        review = nil
+        alert = nil
+        if let sheet { sheet.sheetParent?.endSheet(sheet, returnCode: .abort) }
+    }
+
+    func present(_ store: GUIStore, on window: NSWindow?) {
+        dismiss()
+        guard SwellStoreLifetime.active(store), store.state.showRemoveConfirm else { return }
+        guard let pending = TransferRemovalReview(store.state), pending.available(in: store.state),
+              let window, window.attachedSheet == nil else {
+            store.send(.hideRemoveConfirm)
+            return
+        }
+        let panel = NSAlert()
+        panel.messageText = pending.prompt
+        panel.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        panel.addButton(withTitle: "Remove").hasDestructiveAction = true
+        alert = panel
+        review = pending
+        panel.beginSheetModal(for: window) { [weak self, weak store] response in
+            guard let self, self.review?.id == pending.id else { return }
+            self.review = nil
+            self.alert = nil
+            if let store { pending.finish(store, confirmed: response == .alertSecondButtonReturn) }
+        }
+    }
+}
+
 /// Retain the identity of an Add sheet across edits. AppKit can deliver a
 /// dismissal after the next Finder open has already started another review.
 @MainActor final class TorrentAddPresentation: ObservableObject {
@@ -560,7 +597,8 @@ struct TorrentDialogs: ViewModifier {
     let isDark, adding, removing: Bool
     let removalID: Int
     @StateObject private var addPresentation = TorrentAddPresentation()
-    @SwiftUI.State private var review: TransferRemovalReview?
+    @EnvironmentObject private var location: TorrentLocationFlow
+    @StateObject private var removal = TransferRemovalPresentation()
 
     func body(content: Content) -> some View {
         let add = addPresentation.binding(for: store, adding: adding)
@@ -570,26 +608,31 @@ struct TorrentDialogs: ViewModifier {
             }
             .sheet(isPresented: add) { Component_AddTorrentSheet(store: store, isDark: isDark) }
             .onChange(of: removing ? removalID : nil, initial: true) { _, target in
-                guard let target else { review = nil; return }
-                guard SwellStoreLifetime.active(store), store.state.showRemoveConfirm,
-                      store.state.removalTargetId == target else { return }
-                review = TransferRemovalReview(store.state)
-                if review == nil { store.send(.hideRemoveConfirm) }
+                removal.dismiss()
+                guard let target else { return }
+                // Allow menu tracking to end and the library's anchor to attach.
+                DispatchQueue.main.async {
+                    guard store.state.removalTargetId == target, removal.review == nil else { return }
+                    removal.present(store, on: location.anchor?.window)
+                }
             }
-            .onReceive(store.$state.map { [review] state in
-                review.map { !$0.available(in: state) } ?? false
+            .onReceive(store.$state.map { [removal] state -> UUID? in
+                guard let pending = removal.review, !pending.available(in: state) else { return nil }
+                return pending.id
             }.removeDuplicates()) { unavailable in
-                guard unavailable, let pending = review else { return }
+                guard let unavailable else { return }
                 // @Published delivers before GUIStore installs the new rows.
                 DispatchQueue.main.async {
-                    guard review?.id == pending.id, !pending.available(in: store.state) else { return }
+                    guard let pending = removal.review, pending.id == unavailable,
+                          !pending.available(in: store.state) else { return }
+                    removal.dismiss()
                     pending.finish(store, confirmed: false)
                 }
             }
-            .alert(item: $review) { pending in
-                Alert(title: Text(pending.prompt),
-                      primaryButton: .destructive(Text("Remove")) { pending.finish(store, confirmed: true) },
-                      secondaryButton: .cancel { pending.finish(store, confirmed: false) })
+            .onDisappear {
+                guard let pending = removal.review else { return }
+                removal.dismiss()
+                pending.finish(store, confirmed: false)
             }
     }
 }

@@ -431,6 +431,34 @@ proc previewChecks() =
     discard media(7, 0, 0, 0)
     echo "PASS: verified range streaming, waiting for missing bytes, skip, close, pause, recheck and seek"
 
+    issue(tagPauseTorrent, [input(fldActionTorrentId, id)])
+    eventually(gTorrents[0].paused and not gTorrents[0].pausePending)
+    let path = folder / "media" / "tone.wav"
+    doAssert gSelectedTorrentId == id
+    doAssert b64.decode(media(8, 0, 16380, 8)["data"].getStr) == "playback"
+    doAssert gTorrents[0].paused and not gTorrents[0].clientActive
+    doAssert media(9, 1, 0, 4).hasKey("error")
+    discard media(10, 0, 0, 0)
+    var alteredPayload = content
+    alteredPayload[0] = char(ord(alteredPayload[0]) xor 1)
+    writeFile(path, alteredPayload)
+    # The requested four bytes are intact. The containing piece is not.
+    let corrupt = media(11, 0, 8, 4)
+    doAssert corrupt.hasKey("error") and not corrupt.hasKey("data")
+    discard media(12, 0, 0, 0)
+    removeFile(path)
+    let gone = media(13, 0, 0, 4)
+    doAssert gone.hasKey("error") and not gone.hasKey("data") and not fileExists(path)
+    discard media(14, 0, 0, 0)
+    writeFile(path, content)
+    doAssert b64.decode(media(15, 0, 0, 4)["data"].getStr) == content[0..<4]
+    discard media(16, 0, 0, 0)
+    doAssert gTorrents[0].paused and not gTorrents[0].clientActive
+    doAssert not fileExists(folder / "media" / "ext.txt")
+    issue(tagResumeTorrent, [input(fldActionTorrentId, id)])
+    eventually(gTorrents[0].status == tsSelected and gTorrents[0].verifiedPieces == 2)
+    echo "PASS: completed paused files play across a piece boundary, rehash on reopen and never create missing files"
+
   when declared(resolvePrivateReview):
     # The bridge worker owns the process default reactor. Keep this
     # fixture's seeder on its own reactor with exactly one consumer.

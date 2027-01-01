@@ -20,6 +20,53 @@ private final class PreviewFixture: PreviewSink {
 }
 
 extension TorrentLibraryTests {
+    @MainActor private static func testMovieHeaders() async throws {
+        func box(_ type: String, _ bytes: Data) -> Data {
+            var size = UInt32(bytes.count + 8).bigEndian
+            return withUnsafeBytes(of: &size) { Data($0) } + Data(type.utf8) + bytes
+        }
+        var header = Data([1]) + Data(repeating: 0, count: 21) + Data([3])
+        for type: UInt8 in [32, 33, 34] {
+            header += Data([type, 0, 1, 0, 3, type << 1, 1, 42])
+        }
+        precondition(MP4VideoCompatibility.hasParameterSets(header))
+        for length in 0..<header.count {
+            precondition(!MP4VideoCompatibility.hasParameterSets(header.prefix(length)))
+        }
+        var missingPPS = header
+        missingPPS[22] = 2
+        missingPPS.removeLast(8)
+        precondition(!MP4VideoCompatibility.hasParameterSets(missingPPS))
+        func movie(_ config: Data) -> Data {
+            let entry = box("hev1", Data(repeating: 0, count: 78) + box("hvcC", config))
+            let table = box("stsd", Data([0, 0, 0, 0, 0, 0, 0, 1]) + entry)
+            return ["stbl", "minf", "mdia", "trak", "moov"].reduce(table) { box($1, $0) }
+        }
+        // A byte search would corrupt this identical sample description in mdat.
+        let payload = box("mdat", movie(header))
+        let movieData = payload + movie(header)
+        let scanner = MP4VideoCompatibility { range in
+            precondition(range.lowerBound >= payload.count || range.upperBound <= 8)
+            return movieData[range]
+        }
+        let entries = try await scanner.videoEntryOffsets(size: movieData.count)
+        precondition(entries == [payload.count + 5 * 8 + 16 + 4])
+        for split in entries[0]...entries[0]+4 {
+            let first = try MP4VideoCompatibility.adapt(movieData.prefix(split), at: 0, offsets: entries)
+            let last = try MP4VideoCompatibility.adapt(movieData.dropFirst(split), at: split, offsets: entries)
+            var expected = movieData
+            expected.replaceSubrange(entries[0]..<entries[0]+4, with: "hvc1".utf8)
+            precondition(first + last == expected)
+        }
+        for data in [movie(missingPPS), Data(movieData.dropLast()), box("free", movie(header)),
+                     Data([0,0,0,1]) + Data("moov".utf8) + Data(repeating: 255, count: 8)] {
+            let invalid = MP4VideoCompatibility { data[$0] }
+            let offsets = try await invalid.videoEntryOffsets(size: data.count)
+            precondition(offsets.isEmpty)
+        }
+        print("PASS: HEVC fallback reads the sample table only and changes one verified tag even across split reads")
+    }
+
     /// Simulate concurrent AVKit ranges and the generated bridge's single
     /// result slot. No player, app window, file reads or real clocks needed.
     @MainActor static func testPlayback() throws {
@@ -59,11 +106,35 @@ extension TorrentLibraryTests {
         file.priority = "normal"
         row.state = "paused"
         precondition(!VerifiedMedia.canPlay(row, file))
-        for path in ["playlist.m3u8", "data.torrent", "movie.mpd", "no-extension"] {
+        file.progress = 1
+        precondition(VerifiedMedia.canPlay(row, file))
+        row.pendingAction = "removing"
+        precondition(!VerifiedMedia.canPlay(row, file))
+        row.pendingAction = ""
+        file.priority = "skip"
+        precondition(!VerifiedMedia.canPlay(row, file))
+        file.priority = "normal"
+        for ext in ["mp4", "mov", "m4v", "mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac"] {
+            file.path = "clip." + ext
+            precondition(VerifiedMedia.canPlay(row, file), ext)
+        }
+        precondition(media.movie && media.contentType == "public.mpeg-4")
+        for path in ["playlist.m3u8", "file.m3u", "data.torrent", "movie.mpd", "no-extension", "private.m4p"] {
             file.path = path
             precondition(VerifiedMedia(id: row.id, file: file) == nil)
         }
         file.path = "track.mp3"
+        precondition(!VerifiedMedia(id: row.id, file: file)!.movie)
+        var checked = false
+        Task { @MainActor in
+            try! await testMovieHeaders()
+            checked = true
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while !checked && Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
+        precondition(checked)
         file.size = .infinity
         precondition(VerifiedMedia(id: row.id, file: file) == nil)
 

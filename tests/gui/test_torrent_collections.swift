@@ -15,6 +15,7 @@ extension TorrentLibraryTests {
         testNetworkPopover()
         testLargeMenuBatch()
         testReviewedTransfers()
+        testRemovalSheetInterruption()
         testAddSheetTransitions()
         testNavigationTransitions()
         testClosedLibraryCommands()
@@ -996,6 +997,41 @@ extension TorrentLibraryTests {
             precondition(store.state.actionTorrentId == -1, "Removal confirmation must be consumed once")
         }
         print("PASS: stale editors, limit panels, history and removal confirmations never target replacement transfers")
+    }
+
+    @MainActor private static func testRemovalSheetInterruption() {
+        let store = GUIStore()
+        store.state.torrents = [Torrent(id: 8, name: "Missing", state: "error")]
+        let presentation = TransferRemovalPresentation()
+        store.send(.showRemoveConfirm(torrentId: 8))
+        store.state.actionTorrentId = -1
+        presentation.present(store, on: nil)
+        precondition(!store.state.showRemoveConfirm && store.state.actionTorrentId == -1)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0
+        window.animationBehavior = .none
+        window.orderBack(nil)
+        defer { window.orderOut(nil) }
+        for response in [NSApplication.ModalResponse.abort, .alertFirstButtonReturn, .alertSecondButtonReturn] {
+            store.send(.showRemoveConfirm(torrentId: 8))
+            store.state.actionTorrentId = -1
+            presentation.present(store, on: window)
+            let sheet = window.attachedSheet!
+            sheet.alphaValue = 0
+            sheet.ignoresMouseEvents = true
+            sheet.animationBehavior = .none
+            window.endSheet(sheet, returnCode: response)
+            let deadline = Date().addingTimeInterval(5)
+            while presentation.review != nil && Date() < deadline {
+                _ = RunLoop.main.run(mode: .default, before: deadline)
+            }
+            precondition(!store.state.showRemoveConfirm && presentation.review == nil)
+            precondition(store.state.actionTorrentId == (response == .alertSecondButtonReturn ? 8 : -1))
+        }
+        print("PASS: missing hosts, system sheet aborts and cancellation release the library without removing files")
     }
 
     @MainActor private static func testAddSheetTransitions() {

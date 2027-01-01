@@ -6,25 +6,50 @@ import UniformTypeIdentifiers
 /// The asset URL names one opaque in-memory resource. Never pass the local
 /// path, a tracker URL or a media playlist to AVFoundation.
 struct VerifiedMedia: Identifiable {
-    private static let extensions: Set<String> = [
-        "mp4", "mov", "m4v", "mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac"
-    ]
+    // Let this Mac's media framework advertise supported containers. Only
+    // self-contained audio and movies can be served by our byte-range loader.
+    // In particular, never treat a playlist as a local media file.
+    private static var nativeTypes: [UTType] {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) { return AVURLAsset.audiovisualContentTypes }
+        #endif
+        return AVURLAsset.audiovisualTypes().compactMap { UTType($0.rawValue) }
+    }
+
+    private static let formats: [String: UTType] = {
+        var result: [String: UTType] = ["mp4": .mpeg4Movie, "mpg4": .mpeg4Movie]
+        for type in nativeTypes {
+            guard !type.isDynamic,
+                  type.conforms(to: .movie) || type.conforms(to: .audio),
+                  !type.conforms(to: .playlist), !type.identifier.contains("protected") else { continue }
+            for name in type.tags[.filenameExtension] ?? [] {
+                let ext = name.lowercased()
+                guard !["m3u8", "m3u", "pls", "mpd", "asx", "webloc"].contains(ext) else { continue }
+                // Both public.mpeg-4 and public.mpeg-4-audio list "mp4".
+                if result[ext] == nil || (result[ext] != .mpeg4Movie && type == UTType(filenameExtension: ext)) {
+                    result[ext] = type
+                }
+            }
+        }
+        return result
+    }()
     let id: Int
     let file: Int
     let path: String
     let title: String
     let size: Int
     let contentType: String
+    let movie: Bool
     let url: URL
 
     static func supported(_ file: TorrentFile) -> Bool {
         guard file.index >= 0, let bytes = Int(exactly: file.size), bytes > 0 else { return false }
-        return extensions.contains((file.path as NSString).pathExtension.lowercased())
+        return formats[(file.path as NSString).pathExtension.lowercased()] != nil
     }
 
     init?(id: Int, file: TorrentFile) {
         let ext = (file.path as NSString).pathExtension.lowercased()
-        guard id >= 0, Self.supported(file), let type = UTType(filenameExtension: ext),
+        guard id >= 0, Self.supported(file), let type = Self.formats[ext],
               let url = URL(string: "cps-verified://preview/\(UUID().uuidString).\(ext)") else { return nil }
         self.id = id
         self.file = file.index
@@ -32,6 +57,7 @@ struct VerifiedMedia: Identifiable {
         self.title = (file.path as NSString).lastPathComponent
         size = Int(file.size)
         contentType = type.identifier
+        movie = type.conforms(to: .movie)
         self.url = url
     }
 
@@ -41,14 +67,15 @@ struct VerifiedMedia: Identifiable {
 
     static func unavailableReason(_ torrent: Torrent?, _ file: TorrentFile) -> String? {
         guard let torrent else { return "Select this transfer to preview its files." }
+        if torrent.transitionPending { return "Wait for the transfer to finish changing." }
         switch torrent.state {
-        case "paused": return "Resume this transfer to preview the file."
+        case "paused" where file.progress != 1: return "Resume this transfer to finish downloading the file."
         case "queued": return "Preview will be available when this transfer starts."
         case "waiting": return "Reconnect the download drive before playing this file."
         case "checking": return "Wait for verification to finish before playing this file."
         case "moving": return "Wait for the folder change to finish before playing this file."
         case "error": return "Retry this transfer before playing this file."
-        case "downloading", "seeding", "selected":
+        case "downloading", "seeding", "selected", "paused":
             if !torrent.hasMetadata || torrent.openingSource { return "Wait for this transfer to open." }
             if file.priority == "skip" { return "Select a download priority for this skipped file to preview it." }
             return nil
@@ -84,8 +111,13 @@ struct VerifiedMedia: Identifiable {
     /// pieces priority before starting its short asset-loading timeout.
     var startupRanges: [Range<Int>] {
         let prefix = min(size, 3 * 65_536)
-        if prefix == size { return [0..<size] }
+        if prefix == size || !needsMovieIndex { return [0..<prefix] }
         return [0..<prefix, max(prefix, size - 65_536)..<size]
+    }
+
+    var needsMovieIndex: Bool {
+        ["mp4", "mpg4", "mov", "qt", "m4v", "m4a", "m4b", "3gp", "3gpp", "3g2", "3gp2", "sdv"]
+            .contains(url.pathExtension)
     }
 }
 
@@ -139,6 +171,23 @@ private final class StartupProbe: PreviewSink {
     func finish(_ error: Error?) { if error == nil { completion() } }
 }
 
+/// Bridge one bounded metadata read into the same cancellable, verified
+/// queue used for normal playback. A close must resume the waiter as well.
+@MainActor
+private final class VideoHeaderRead: PreviewSink {
+    let isCancelled = false
+    private var data = Data()
+    private var continuation: CheckedContinuation<Data, Error>?
+
+    init(_ continuation: CheckedContinuation<Data, Error>) { self.continuation = continuation }
+    func deliver(_ bytes: Data) { data.append(bytes) }
+    func finish(_ error: Error?) {
+        if let error { continuation?.resume(throwing: error) }
+        else { continuation?.resume(returning: data) }
+        continuation = nil
+    }
+}
+
 /// AVFoundation can request the end of a movie while an earlier range waits
 /// for pieces. Rotate pending ranges without overwriting the single reply slot.
 @MainActor
@@ -159,10 +208,14 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
     private var jobs: [Job] = []
     private var flight: (request: PreviewRead, job: Job)?
     private var wakeup: Task<Void, Never>?
+    private var inspection: Task<Void, Never>?
+    private var loadingAsset: AVURLAsset?
+    private var videoEntries: [Int] = []
     private var observation: NSKeyValueObservation?
     private var timeObservation: NSKeyValueObservation?
     private var replies: AnyCancellable?
     private var buffers: AnyCancellable?
+    private var playbackFailure: AnyCancellable?
     private var closed = false
     private var requested = false
     private var rate = 0
@@ -181,7 +234,7 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
 
     var statusText: String {
         if buffering { return "Waiting for verified pieces…" }
-        if preparing { return "Checking the start and end of the file…" }
+        if preparing { return "Preparing verified media…" }
         if timeControl == .playing { return "Playing verified pieces only" }
         return "Verified pieces only"
     }
@@ -232,7 +285,6 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
     private func prepare(_ ranges: ArraySlice<Range<Int>>) {
         guard !closed else { return }
         guard let range = ranges.first else {
-            preparing = false
             startPlayer()
             return
         }
@@ -240,15 +292,87 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         enqueue(probe, range: range)
     }
 
-    private func startPlayer() {
+    private func makeAsset() -> AVURLAsset {
         let asset = AVURLAsset(url: media.url, options: [
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
         ])
         asset.resourceLoader.setDelegate(self, queue: .main)
+        loadingAsset = asset
+        return asset
+    }
+
+    private func startPlayer() {
+        guard !closed, loadingAsset == nil else { return }
+        let asset = makeAsset()
+        guard media.movie else { play(asset); return }
+        if !preparing { preparing = true }
+        inspection = Task { [weak self] in await self?.prepareMovie(asset) }
+    }
+
+    private func hasPlayableVideo(_ asset: AVURLAsset, allowAudioOnly: Bool) async throws -> Bool {
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        // Audio-only MP4s exist. A video track that cannot be decoded is
+        // different: AVPlayerItem can report readyToPlay for its audio alone.
+        if tracks.isEmpty { return allowAudioOnly }
+        for track in tracks {
+            let (playable, decodable) = try await track.load(.isPlayable, .isDecodable)
+            if playable || decodable { return true }
+        }
+        return false
+    }
+
+    private func prepareMovie(_ asset: AVURLAsset) async {
+        defer { inspection = nil }
+        do {
+            if try await hasPlayableVideo(asset, allowAudioOnly: true) {
+                play(asset)
+                return
+            }
+            guard !closed else { return }
+            if media.needsMovieIndex {
+                let scanner = MP4VideoCompatibility { [weak self] range in
+                    guard let self, !self.closed else { throw CancellationError() }
+                    return try await withCheckedThrowingContinuation { continuation in
+                        self.enqueue(VideoHeaderRead(continuation), range: range)
+                    }
+                }
+                let entries = try await scanner.videoEntryOffsets(size: media.size)
+                guard !closed else { return }
+                if !entries.isEmpty {
+                    asset.resourceLoader.setDelegate(nil, queue: nil)
+                    asset.cancelLoading()
+                    videoEntries = entries
+                    let compatible = makeAsset()
+                    if try await hasPlayableVideo(compatible, allowAudioOnly: false) {
+                        play(compatible)
+                        return
+                    }
+                }
+            }
+            if !closed {
+                fail("This Mac can’t decode the video track. Once the file finishes downloading, try a player that supports its codec.")
+            }
+        } catch {
+            if !closed { fail(error.localizedDescription) }
+        }
+    }
+
+    private func play(_ asset: AVURLAsset) {
+        guard !closed, loadingAsset === asset else { return }
+        preparing = false
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 12
         observation = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.updateStatus() }
+        }
+        playbackFailure = NotificationCenter.default.publisher(
+            for: AVPlayerItem.failedToPlayToEndTimeNotification, object: item
+        ).sink { [weak self] note in
+            let reason = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, !self.closed else { return }
+                self.fail(reason ?? "The player could not continue. Reopen the preview to try again.")
+            }
         }
         let player = AVPlayer(playerItem: item)
         player.allowsExternalPlayback = false
@@ -276,7 +400,7 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
 
     func resourceLoader(_ loader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
-        guard !closed, request.request.url == media.url else { return false }
+        guard !closed, loader === loadingAsset?.resourceLoader, request.request.url == media.url else { return false }
         if let info = request.contentInformationRequest {
             if let allowed = info.allowedContentTypes, !allowed.contains(media.contentType) { return false }
             info.contentLength = Int64(media.size)
@@ -369,7 +493,15 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
             fail("The transfer returned an invalid preview range.")
             return
         }
-        job.sink.deliver(bytes)
+        do {
+            let output = videoEntries.isEmpty ? bytes :
+                try MP4VideoCompatibility.adapt(bytes, at: job.offset, offsets: videoEntries)
+            job.sink.deliver(output)
+        } catch {
+            job.sink.finish(error)
+            fail("The video format changed. Reopen the preview to try again.")
+            return
+        }
         job.offset += bytes.count
         job.waitingSince = nil
         if job.offset == job.end { job.sink.finish(nil) }
@@ -422,13 +554,17 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         if Self.current === self { Self.current = nil }
         if waiting { waiting = false }
         wakeup?.cancel()
+        inspection?.cancel()
+        inspection = nil
         replies = nil
         buffers = nil
+        playbackFailure = nil
         observation = nil
         timeObservation = nil
         timeControl = .paused
         player?.pause()
-        let asset = player?.currentItem?.asset as? AVURLAsset
+        let asset = loadingAsset
+        loadingAsset = nil
         asset?.resourceLoader.setDelegate(nil, queue: nil)
         player?.replaceCurrentItem(with: nil)
         player = nil

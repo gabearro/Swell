@@ -581,7 +581,15 @@ type
     cmdChangeLocation, cmdCommitLocation, cmdTransferPolicy, cmdStandby, cmdUndoCache, cmdPreview, cmdReadPlayback,
     cmdValidateImports, cmdConnection, cmdApplyNetwork, cmdShutdown
 
+  # Main-thread authorization for one fully downloaded file. The worker
+  # must independently verify its metadata and each piece it serves.
+  PausedMediaFile = object
+    id, file, generation: int
+    length: int64
+    hash, torrent, magnet, folder, volume, seedSource, path: string
+
   BridgeCommand = object
+    pausedMedia: ref PausedMediaFile
     undoCache: ref RemovedMagnet
     startInStandby: bool
     drainRetries: bool
@@ -4546,7 +4554,7 @@ proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
         previewSource = cmd.text
         preview.schedulePreview(cmd)
       of cmdReadPlayback:
-        playback.schedulePlayback(cmd.text, cmd.boolParam)
+        playback.schedulePlayback(cmd.text, cmd.boolParam, cmd.pausedMedia)
       of cmdReadMetadata, cmdReadVolume, cmdValidateImports:
         transfers.trackPreparation(readPausedMetadata(cmd, transfers.slots))
 
@@ -5139,6 +5147,21 @@ proc completeUndoRemoval(i: int, evt: var UiEvent) =
       showNotice("Transfer removed. Its metadata was too large to keep for undo.")
     markDirty(dmLibraryState)
     return
+
+proc canForgetUnavailableFile(ts: TorrentState): bool =
+  # A failed open or missing drive can leave a library entry with no
+  # client to stop. Never stat the missing path on the main thread.
+  # Magnets still have worker-owned cache writes to serialize.
+  if ts.torrentFilePath.len == 0 or ts.magnetUri.len > 0 or
+      ts.clientActive or ts.pausePending or ts.removalPending or
+      ts.openingSource or ts.recheckPending or ts.volumePending or ts.location != nil: return false
+  if ts.status notin {tsWaiting, tsError} and
+      not (ts.status == tsPaused and ts.errorText.len > 0): return false
+  # A duplicate awaiting a previous owner's stop can look like a paused
+  # source. Leave both sides on the normal serialized handoff path.
+  for owner, candidate in gRuntime.pendingDuplicates:
+    if ts.id == owner or ts.id == candidate: return false
+  true
 
 proc locationCandidate(ts: TorrentState, evt: var UiEvent): ref TorrentState =
   # Never copy verification from another volume, even for a successful
@@ -7811,8 +7834,9 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
       if gCommandQueue.count.load(moRelaxed) >= MailboxMaxCapacity:
         try: closing = playbackRead(input.previewRequest).length == 0
         except ValueError: discard
+      let paused = pausedMediaForRead(input.previewRequest)
       if not enqueueCommand(BridgeCommand(kind: cmdReadPlayback, text: input.previewRequest,
-          boolParam: request.binaryMessages), critical = closing):
+          pausedMedia: paused, boolParam: request.binaryMessages), critical = closing):
         try:
           let token = playbackRead(input.previewRequest).token
           gRuntime.previewBinary = false
@@ -7823,14 +7847,25 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
   of tagRemoveTorrent, tagConfirmRemove:
     let idx = findTorrentIdx(gActionTorrentId)
     if idx >= 0 and not gTorrents[idx].removalPending and gTorrents[idx].location == nil:
-      ensureEventLoop()
-      if enqueueCommand(BridgeCommand(kind: cmdRemoveTorrent,
-          intParam: gActionTorrentId, boolParam: gRemoveDeleteFiles,
-          expectedHash: (if gTorrents[idx].magnetUri.len > 0: gTorrents[idx].infoHash else: ""))):
-        if not gRemoveDeleteFiles: rememberRemoval(gTorrents[idx])
-        gTorrents[idx].removalPending = true
-        markDirty(dmTorrents)
+      if not gRemoveDeleteFiles and gTorrents[idx].canForgetUnavailableFile():
+        rememberRemoval(gTorrents[idx])
+        var removed = UiEvent(kind: uiTorrentRemoved, torrentId: gActionTorrentId)
+        completeUndoRemoval(idx, removed)
+        if gRuntime.addingId == gActionTorrentId or gRuntime.noticeTorrentId == gActionTorrentId:
+          showNotice("")
+        forgetTorrent(idx)
+        if gSelectedTorrentId < 0: clearDetailState()
+        reconcileQueue()
         saveSession()
+      else:
+        ensureEventLoop()
+        if enqueueCommand(BridgeCommand(kind: cmdRemoveTorrent,
+            intParam: gActionTorrentId, boolParam: gRemoveDeleteFiles,
+            expectedHash: (if gTorrents[idx].magnetUri.len > 0: gTorrents[idx].infoHash else: ""))):
+          if not gRemoveDeleteFiles: rememberRemoval(gTorrents[idx])
+          gTorrents[idx].removalPending = true
+          markDirty(dmTorrents)
+          saveSession()
     gShowRemoveConfirm = false
 
   of tagPauseTorrent, tagPauseAll, tagResumeTorrent, tagResumeAll:
