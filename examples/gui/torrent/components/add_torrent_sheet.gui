@@ -1,3 +1,0 @@
-component AddTorrentSheet(isDark: Bool) {
-  TorrentComposer(store: store)
-}

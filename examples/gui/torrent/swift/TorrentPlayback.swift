@@ -42,6 +42,15 @@ struct VerifiedMedia: Identifiable {
                     ?? .mpeg2TransportStream
             }
         }
+        // A registered player can support self-contained movie formats that
+        // AVFoundation doesn't advertise. Never infer support for a playlist,
+        // document, shortcut or executable from the default app alone.
+        for ext in ["mkv", "webm", "avi", "flv", "wmv", "ogv", "mpg", "mpeg", "m2v", "vob", "divx"] {
+            if result[ext] == nil, let type = UTType(filenameExtension: ext),
+               type.conforms(to: .movie), !type.conforms(to: .playlist) {
+                result[ext] = type
+            }
+        }
         return result
     }()
     let id: Int
@@ -170,7 +179,7 @@ extension AVAssetResourceLoadingRequest: PreviewSink {
 }
 
 @MainActor
-private final class StartupProbe: PreviewSink {
+final class StartupProbe: PreviewSink {
     let isCancelled = false
     private let completion: () -> Void
 
@@ -227,6 +236,8 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
     private var replies: AnyCancellable?
     private var buffers: AnyCancellable?
     private var playbackFailure: AnyCancellable?
+    private var onPrepared: (() -> Void)?
+    var onClose: (() -> Void)?
     private var closed = false
     private var requested = false
     private var rate = 0
@@ -257,7 +268,7 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         self.now = now
     }
 
-    func open(in store: GUIStore) {
+    func open(in store: GUIStore, onPrepared: (() -> Void)? = nil) {
         guard player == nil && !closed && replies == nil else { return }
         var row = -1
         if let message = media.unavailableReason(in: store.state, row: &row) {
@@ -268,6 +279,8 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         // before its delayed disappearance can cancel the new file's window.
         Self.current?.close()
         Self.current = self
+        let owner = LibraryTransferIdentity(store.state.torrents[row])
+        self.onPrepared = onPrepared
         buffers = store.previewResultEvents.sink { [weak self] packet in
             // Let the bridge finish its current dispatch before issuing
             // the next read. A seek or close may have retired this token.
@@ -276,7 +289,11 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         // @Published delivers in willSet. Delay the next request until the
         // generated store finishes committing the patch for this read.
         replies = store.$state.map { [media] state in
-            PreviewUpdate(issue: media.unavailableReason(in: state, row: &row), result: state.previewResult)
+            var issue = media.unavailableReason(in: state, row: &row)
+            if issue == nil && !owner.matches(state.torrents[row]) {
+                issue = "The selected transfer changed. Open the video again."
+            }
+            return PreviewUpdate(issue: issue, result: state.previewResult)
         }.removeDuplicates().sink { [weak self] update in
             guard update.issue != nil || !update.result.isEmpty else { return }
             DispatchQueue.main.async {
@@ -289,14 +306,14 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
             preparing = true
             prepare(media.startupRanges[...])
         } else {
-            startPlayer()
+            prepared()
         }
     }
 
     private func prepare(_ ranges: ArraySlice<Range<Int>>) {
         guard !closed else { return }
         guard let range = ranges.first else {
-            startPlayer()
+            prepared()
             return
         }
         let probe = StartupProbe { [weak self] in self?.prepare(ranges.dropFirst()) }
@@ -312,7 +329,17 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         return asset
     }
 
-    private func startPlayer() {
+    private func prepared() {
+        guard let action = onPrepared else { playInSwell(); return }
+        onPrepared = nil
+        preparing = false
+        action()
+    }
+
+    func playInSwell() {
+        // A switch during the initial probes still needs their verified
+        // ranges. Let the last probe start AVFoundation exactly once.
+        if onPrepared != nil { onPrepared = nil; return }
         guard !closed, loadingAsset == nil else { return }
         let asset = makeAsset()
         guard media.movie else { play(asset); return }
@@ -332,6 +359,38 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         return false
     }
 
+    private func movieEntries() async throws -> [Int] {
+        // MP4 atom headers tend to be adjacent. Serve them from one small
+        // verified read, without reading ahead into an unbuffered range.
+        let startup = media.startupRanges
+        var buffer = Data()
+        var start = 0
+        let scanner = MP4VideoCompatibility { [weak self] range in
+            guard let self, !self.closed else { throw CancellationError() }
+            if range.lowerBound < start || range.upperBound - start > buffer.count {
+                start = range.lowerBound
+                let ready = startup.first { $0.contains(start) }?.upperBound ?? start
+                let end = max(range.upperBound, start + min(16_384, ready - start))
+                buffer = try await withCheckedThrowingContinuation { continuation in
+                    self.enqueue(VideoHeaderRead(continuation), range: start..<end)
+                }
+            }
+            return buffer.subdata(in: (range.lowerBound - start)..<(range.upperBound - start))
+        }
+        return try await scanner.videoEntryOffsets(size: media.size)
+    }
+
+    // QuickTime can accept a movie and play only the audio. A confirmed
+    // hev1 entry with a complete decoder configuration can use the same
+    // in-memory tag adaptation as Swell. Never modify the torrent file.
+    func prepareQuickTime() async -> Bool {
+        guard media.movie, media.needsMovieIndex, !closed,
+              let entries = try? await movieEntries(), !entries.isEmpty,
+              !closed, !Task.isCancelled else { return false }
+        videoEntries = entries
+        return true
+    }
+
     private func prepareMovie(_ asset: AVURLAsset) async {
         defer { inspection = nil }
         do {
@@ -340,14 +399,8 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
                 return
             }
             guard !closed else { return }
-            if media.needsMovieIndex {
-                let scanner = MP4VideoCompatibility { [weak self] range in
-                    guard let self, !self.closed else { throw CancellationError() }
-                    return try await withCheckedThrowingContinuation { continuation in
-                        self.enqueue(VideoHeaderRead(continuation), range: range)
-                    }
-                }
-                let entries = try await scanner.videoEntryOffsets(size: media.size)
+            if media.needsMovieIndex && videoEntries.isEmpty {
+                let entries = try await movieEntries()
                 guard !closed else { return }
                 if !entries.isEmpty {
                     asset.resourceLoader.setDelegate(nil, queue: nil)
@@ -553,7 +606,7 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
         pump()
     }
 
-    private func fail(_ message: String) {
+    func fail(_ message: String) {
         problem = message
         close()
     }
@@ -561,6 +614,10 @@ final class TorrentPlayback: NSObject, ObservableObject, @preconcurrency AVAsset
     func close() {
         guard !closed else { return }
         closed = true
+        onPrepared = nil
+        let cleanup = onClose
+        onClose = nil
+        cleanup?()
         preparing = false
         if Self.current === self { Self.current = nil }
         if waiting { waiting = false }
@@ -612,17 +669,93 @@ struct TorrentPlayerView: NSViewRepresentable {
     }
 }
 
-struct TorrentPlaybackSheet: View {
-    private let store: GUIStore
-    private let media: VerifiedMedia
-    @StateObject private var playback: TorrentPlayback
+/// A completed movie usually opens before the next layout. Don't flash an
+/// empty video sheet on the way to the system player. Keep one owner for
+/// the reader from the first click through any handoff or fallback.
+@MainActor
+final class TorrentMediaPresenter: ObservableObject {
+    struct Presentation: Identifiable {
+        let id = UUID()
+        let media: VerifiedMedia
+        let playback: TorrentPlayback
+        let session: SystemVideoSession
+    }
 
-    init(store: GUIStore, media: VerifiedMedia) {
-        self.store = store
-        self.media = media
-        _playback = StateObject(wrappedValue: TorrentPlayback(media: media) { [weak store] in
-            store?.send($0.action)
-        })
+    @Published var preview: Presentation?
+    private var opening: Presentation?
+    private var delay: Task<Void, Never>?
+
+    func play(_ media: VerifiedMedia, in store: GUIStore,
+              preference: SwellVideoPlayer = .selected(), application: VideoApplication = .workspace) {
+        close()
+        let reader = TorrentPlayback(media: media) { [weak store] in store?.send($0.action) }
+        let request = Presentation(media: media, playback: reader, session: SystemVideoSession(application: application))
+        let id = request.id
+        opening = request
+        request.session.open(media, in: store, reader: reader, preference: preference) { [weak self] in
+            guard let self, self.opening?.id == id || self.preview?.id == id else { return }
+            self.close()
+        }
+        if media.movie, preference == .system, store.state.files.indices.contains(media.file),
+           store.state.files[media.file].progress == 1, request.session.stage != nil {
+            delay = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                self?.present(id)
+            }
+        } else {
+            present(id)
+        }
+    }
+
+    private func present(_ id: UUID) {
+        guard let opening, opening.id == id else { return }
+        preview = opening
+        self.opening = nil
+        delay = nil
+    }
+
+    func close() {
+        delay?.cancel()
+        delay = nil
+        opening?.session.close()
+        opening = nil
+        preview?.session.close()
+        if preview != nil { preview = nil }
+    }
+}
+
+struct TorrentPlaybackSheet: View {
+    private let media: VerifiedMedia
+    @ObservedObject private var playback: TorrentPlayback
+    @ObservedObject private var session: SystemVideoSession
+
+    init(_ request: TorrentMediaPresenter.Presentation) {
+        media = request.media
+        playback = request.playback
+        session = request.session
+    }
+
+    @ViewBuilder private func external(_ stage: SystemVideoSession.Stage) -> some View {
+        VStack(spacing: 12) {
+            switch stage {
+            case .preparing:
+                ProgressView(playback.waiting ? "Waiting for verified pieces…" : "Preparing video…")
+            case .checking(let percent):
+                ProgressView(value: Double(percent), total: 100) {
+                    Text("Checking paused video…")
+                } currentValueLabel: { Text("\(percent)%").monospacedDigit() }
+                .frame(width: 290)
+            case .opening(let name):
+                ProgressView("Opening in \(name)…")
+            case .streaming(let name):
+                Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.secondary)
+                Text(playback.waiting ? "Waiting for verified pieces…" : "Streaming to \(name)")
+                Text("Keep this window open while watching. Closing it stops the local stream.")
+                    .foregroundStyle(.secondary).font(.callout).multilineTextAlignment(.center)
+            }
+            Button("Play in Swell") { session.playHere() }
+        }
+        .frame(maxWidth: .infinity, minHeight: 150)
     }
 
     var body: some View {
@@ -631,13 +764,15 @@ struct TorrentPlaybackSheet: View {
                 Text(media.title).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Button("Close") {
-                    playback.close()
+                    session.close()
                     dismiss()
                 }.keyboardShortcut(.cancelAction)
             }
             if let message = playback.problem {
                 ContentUnavailableView("Preview Unavailable", systemImage: "play.slash",
                                        description: Text(message)).frame(height: 240)
+            } else if let stage = session.stage {
+                external(stage)
             } else {
                 Group {
                     if playback.preparing {
@@ -661,8 +796,7 @@ struct TorrentPlaybackSheet: View {
         }
         .padding(18)
         .frame(width: 616)
-        .onAppear { playback.open(in: store) }
-        .onDisappear { playback.close() }
+        .onDisappear { session.close() }
     }
 
     @Environment(\.dismiss) private var dismiss

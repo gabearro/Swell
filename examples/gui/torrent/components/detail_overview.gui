@@ -42,11 +42,8 @@ component SelectionProgress(torrent: Torrent, isDark: Bool) {
   .background(RoundedRectangle(cornerRadius: 8).fill(cardBg))
 }
 
-component DetailOverview(isDark: Bool) {
-  let selectedID = selectedTorrentId
-  let torrent = torrents.first(where: { $0.id == selectedID })
-
-  SelectedOverview(isDark: isDark, selected: torrent, history: transferActivity, report: seedingReport)
+component DetailOverview(isDark: Bool, rows: PaneRows) {
+  SelectedOverview(isDark: isDark, selected: rows.torrent, history: rows.details.history, report: rows.details.report)
     .equatable()
 }
 
@@ -55,7 +52,7 @@ component SelectedOverview(isDark: Bool, selected: Torrent?, history: String, re
 
   if let torrent = selected {
     ScrollView {
-      VStack(alignment: HorizontalAlignment.leading, spacing: 16) {
+      LazyVStack(alignment: HorizontalAlignment.leading, spacing: 16) {
 
         // Hero section — progress ring + name + state
         HStack(spacing: 24) {

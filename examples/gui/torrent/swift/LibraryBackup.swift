@@ -16,11 +16,14 @@ struct BackupViewSettings: Codable {
     // Older backups contain neither choice. Do not copy saved queries,
     // notification permissions or the index itself.
     let search: SearchDefaults?
+    // Never archive another Mac’s player path or file associations.
+    let videoPlayer: SwellVideoPlayer?
 
     @MainActor init(defaults: UserDefaults) throws {
         table = defaults.bool(forKey: "library.tableLayout")
         compact = defaults.bool(forKey: "library.compactRows")
         search = SearchDefaults(defaults)
+        videoPlayer = SwellVideoPlayer.selected(in: defaults)
         let sort = defaults.dictionary(forKey: "library.sort")
         reversed = sort?["reversed"] as? Bool ?? false
         order = sort?["order"] as? String ?? LibraryOrder.queue.rawValue
@@ -55,6 +58,7 @@ struct BackupViewSettings: Codable {
         controls.setRules(groups)
         controls.setSmartCollections(filters)
         search?.apply(changesFrom: SearchDefaults(defaults), to: defaults)
+        if let videoPlayer { defaults.set(videoPlayer.rawValue, forKey: SwellVideoPlayer.key) }
     }
 }
 

@@ -1,7 +1,26 @@
 import SwiftUI
 
+/// Router replies and incoming-connection evidence can change independently
+/// of the two editable switches. Keep them out of the unsaved-changes check.
+struct RouterSettingsSnapshot: Equatable {
+    let active: Int
+    let forwarded, doubleNAT: Bool
+    let gateway, status: [String]
+
+    init(_ state: GUIState) {
+        active = state.natActiveMappings
+        forwarded = state.natPortsForwarded
+        doubleNAT = state.natDoubleNat
+        gateway = [state.natProtocol, state.natGatewayIp, state.natLocalIp, state.natExternalIp,
+                   state.natOuterProtocol, state.natOuterGatewayIp]
+        status = [state.natDetail, state.natTcpMapping, state.natUdpMapping, state.natIpv6Firewall,
+                  state.natInbound4, state.natInbound6, state.routerCheck, state.routerMappings]
+    }
+}
+
 struct PortMappingSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    @ObservedObject var draft: SettingsDraft
 
     // A grouped form can expose only the second Text as the switch's name.
     // Keep the name stable when the mapping status changes the explanation.
@@ -20,9 +39,9 @@ struct PortMappingSettings: View {
         let mapping = state.mappingStatus
         Form {
             Section {
-                preference("Accept incoming connections", isOn: $store.state.incomingPeersEnabled,
+                preference("Accept incoming connections", isOn: store.setting(\.incomingPeersEnabled),
                            hint: "Turning this off closes the TCP listener and declines WebRTC offers. Existing peers stay connected. Incoming uTP requires a confirmed hole punch.")
-                preference("Automatic port mapping", isOn: $store.state.portMappingEnabled,
+                preference("Automatic port mapping", isOn: store.setting(\.portMappingEnabled),
                            hint: state.mappingPreferenceHint)
             }
             .toggleStyle(.switch)
@@ -77,7 +96,7 @@ struct PortMappingSettings: View {
             }
 
             if !state.routerCheck.isEmpty && !state.routerMappings.isEmpty {
-                RouterMappings(payload: state.routerMappings)
+                RouterMappings(payload: state.routerMappings).equatable()
             }
             if detected || ((mapping == .discovering || mapping == .unavailable) && !state.natGatewayIp.isEmpty) {
                 Section("Gateway") {

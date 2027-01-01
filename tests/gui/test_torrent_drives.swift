@@ -228,7 +228,8 @@ extension TorrentLibraryTests {
 
         let store = GUIStore()
         let monitor = TorrentDriveMonitor { _, _, _ in [] }
-        check(TorrentDriveManager(store: store, monitor: monitor))
+        check(TorrentDriveManager(store: store, monitor: monitor, display: .constant(
+            TorrentDriveDisplay(drives: monitor.drives, report: monitor.report))))
         let name = String(repeating: "Field recordings ", count: 8)
         store.state.torrents = (1...24).map { id in
             Torrent(id: id, name: "\(name)\(id).mov", infoHash: String(format: "%040x", id),

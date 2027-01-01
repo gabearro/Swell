@@ -309,6 +309,27 @@ extension TorrentLibraryTests {
                      progress: 0.75, flags: "P", source: "PEX", transport: "TCP", connectionID: "two")
         ]
         let target = CurrentValueSubject<PeerTarget?, Never>(nil)
+        let original = peers[0]
+        var updated = original
+        updated.uploadRate = 256
+        func changes(_ mode: PeerTable.Layout) -> [PeerTable.Column] {
+            PeerTable.Column.allCases.filter { $0.needsUpdate(from: original, to: updated, in: mode) }
+        }
+        precondition(changes(.standard) == [.up])
+        precondition(changes(.compact).contains(.down) && changes(.medium).contains(.down))
+        updated = original
+        updated.progress = 0.75
+        precondition(changes(.wide) == [.progress] && changes(.compact).contains(.down))
+        precondition(changes(.medium) == [.progress])
+        updated = original
+        updated.flagsTooltip = "New capability details"
+        precondition(changes(.compact) == [.signals])
+        updated = original
+        updated.address = "192.0.2.87:6881"
+        precondition(changes(.standard) == [.address, .source, .signals])
+        updated = original
+        updated.connectionID = "new-generation"
+        precondition(changes(.standard) == [.signals])
         let binding = Binding<PeerTarget?>(get: { target.value }, set: { target.send($0) })
         func view(_ torrent: Int = 6) -> PeerTable {
             PeerTable(peers: peers, torrent: torrent, inspector: binding, defaults: defaults)
@@ -356,6 +377,11 @@ extension TorrentLibraryTests {
         precondition(origin === cell(.source) && speed === cell(.down))
         precondition(origin.lines.first?.text == "Holepunch")
         precondition(speed.lines.first?.text == formatRate(8192))
+        speed.needsDisplay = false
+        peers[0].downloadRate += 1
+        coordinator.update(view(), table: table)
+        precondition(!speed.needsDisplay && speed.accessibilityValue() as? String == formatRate(8192),
+                     "A rate tick inside the displayed rounding interval redrew the cell")
 
         table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.down.rawValue, ascending: false)]
         peers[1].downloadRate = 16384
@@ -437,6 +463,25 @@ extension TorrentLibraryTests {
             PeerInfo(address: "192.0.2.2:6881", uploadRate: 8192, flags: "H", source: "DHT", connectionID: "b"),
             PeerInfo(address: "192.0.2.3:6881", uploadRate: 16384, flags: "P", source: "DHT", connectionID: "c")
         ]
+        coordinator.update(view(7), table: table)
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.address.rawValue, ascending: false)]
+        peers[0].downloadRate += 1
+        coordinator.update(view(7), table: table)
+        precondition(coordinator.rows.last?.downloadRate == peers[0].downloadRate)
+        peers.swapAt(0, 2)
+        coordinator.update(view(7), table: table)
+        precondition(coordinator.rows.map(\.connectionID) == ["c", "b", "a"])
+        peers.swapAt(0, 2)
+        peers[0].client = "Same"
+        peers[1].client = "Other"
+        peers[2].client = "Same"
+        coordinator.update(view(7), table: table)
+        table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.client.rawValue, ascending: true)]
+        precondition(coordinator.rows.map(\.connectionID) == ["b", "a", "c"])
+        peers.swapAt(0, 2)
+        coordinator.update(view(7), table: table)
+        precondition(coordinator.rows.map(\.connectionID) == ["b", "c", "a"])
+        peers.swapAt(0, 2)
         coordinator.update(view(7), table: table)
         table.sortDescriptors = [NSSortDescriptor(key: PeerTable.Column.signals.rawValue, ascending: true)]
         precondition(coordinator.rows.map(\.flags) == ["H", "P", "X"])

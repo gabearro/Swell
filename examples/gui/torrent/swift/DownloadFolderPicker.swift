@@ -17,7 +17,7 @@ private func downloadFolderPanel(at path: String) -> NSOpenPanel {
 
 /// The Add sheet and Settings have separate drafts.
 struct DownloadFolderPicker: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     var perTransfer = false
     @StateObject private var panels = TorrentPanels()
 
@@ -74,13 +74,14 @@ struct CompletionFolders: Equatable {
 }
 
 struct CompletionFolderSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    @ObservedObject var draft: SettingsDraft
     @StateObject private var panels = TorrentPanels()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            folder("Incomplete", value: $store.state.incompleteDir)
-            folder("Completed", value: $store.state.completedDir)
+            folder("Incomplete", value: store.setting(\.incompleteDir))
+            folder("Completed", value: store.setting(\.completedDir))
             Text(store.state.incompleteDir.isEmpty && store.state.completedDir.isEmpty
                  ? "New torrents use the default folder above. Choose a separate folder for downloads in progress or for finished files."
                  : "New torrents using the default folder move after the selected files are verified. Existing transfers, custom destinations and read-only seeds keep their folders.")
@@ -225,19 +226,109 @@ struct TorrentLocationPlan: Identifiable {
     }
 }
 
+extension GUIStore {
+    @MainActor static func libraryScene() -> GUIStore {
+        let store = GUIStore()
+        store.libraryWindow.setCovered(true, in: store)
+        return store
+    }
+}
+
+/// The single library scene can close while menu items, playback or
+/// independent panels keep the same store. Only the current attachment
+/// may suspend it. Reconcile the bridge before waking any view observers.
+@MainActor @Observable
+final class SwellLibraryWindow {
+    private(set) var covered = false
+    @ObservationIgnored var attachment: UUID?
+    @ObservationIgnored private var suspended = false
+
+    // At login the window can be hidden before the bridge starts. Either
+    // order must suspend it exactly once, without starting it ourselves.
+    func suspendIfNeeded(in store: GUIStore) {
+        guard covered, !suspended, store.libraryWindow === self, store.state.pollActive,
+              SwellStoreLifetime.active(store) else { return }
+        suspended = true
+        store.send(.suspendLibraryDisplay)
+    }
+
+    func setCovered(_ hidden: Bool, in store: GUIStore) {
+        guard store.libraryWindow === self, covered != hidden, SwellStoreLifetime.active(store) else { return }
+        if hidden {
+            covered = true
+            suspendIfNeeded(in: store)
+        } else {
+            if suspended && store.state.pollActive {
+                // Drain the pending background batch before revealing a
+                // full baseline. Keep every observer asleep for both.
+                store.send(.poll)
+                store.send(.resumeLibraryDisplay)
+            }
+            suspended = false
+            covered = false
+        }
+    }
+}
+
 /// Query the actual host at presentation time. Neither the focused window
 /// nor the key window is necessarily the library after dismissing a sheet.
 struct TorrentLocationAnchor: NSViewRepresentable {
+    let store: GUIStore
     let location: TorrentLocationFlow
 
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        location.anchor = view
+    final class Anchor: NSView {
+        weak var store: GUIStore?
+        let token = UUID()
+        private var scheduled = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            let center = NotificationCenter.default
+            center.removeObserver(self)
+            if let window {
+                for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification,
+                             NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
+                    center.addObserver(self, selector: #selector(refresh(_:)), name: name, object: window)
+                }
+                for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+                    center.addObserver(self, selector: #selector(refresh(_:)), name: name, object: NSApp)
+                }
+            }
+            refresh()
+        }
+
+        @objc private func refresh(_ note: Notification? = nil) {
+            guard !scheduled else { return }
+            scheduled = true
+            // Attachment and removal can happen inside a view update. Sample
+            // the final state once, even if AppKit emitted several notices.
+            DispatchQueue.main.async { [weak self, weak store, token] in
+                self?.scheduled = false
+                guard let store, store.libraryWindow.attachment == token else { return }
+                let window = self?.window
+                let visible = window?.isVisible == true && window?.isMiniaturized == false &&
+                    window?.occlusionState.contains(.visible) == true && !NSApp.isHidden
+                store.libraryWindow.setCovered(!visible, in: store)
+            }
+        }
+
+        func attach(_ store: GUIStore, to location: TorrentLocationFlow) {
+            location.anchor = self
+            guard self.store !== store || store.libraryWindow.attachment != token else { return }
+            self.store = store
+            store.libraryWindow.attachment = token
+            refresh()
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor {
+        let view = Anchor(frame: .zero)
+        view.attach(store, to: location)
         return view
     }
 
-    func updateNSView(_ view: NSView, context: Context) {
-        location.anchor = view
+    func updateNSView(_ view: Anchor, context: Context) {
+        view.attach(store, to: location)
     }
 }
 
@@ -355,12 +446,13 @@ struct TorrentLocationButton: View {
 }
 
 struct TorrentLocationSheet: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     let location: TorrentLocationFlow
     let choice: TorrentLocationPlan
     @SwiftUI.State private var verifiedOnly = true
 
     var body: some View {
+        let _ = !store.libraryWindow.covered && store.fieldChanges.changed_torrents
         let first = choice.choices[0]
         let matches = choice.matches(store.state.torrents)
         let checked = choice.relinkOnly || (choice.canCheckBatch && verifiedOnly)

@@ -44,6 +44,8 @@ struct TransferTable: NSViewRepresentable {
     let isDark: Bool
 
     var sidebar = false
+    var obscured = false
+    private var defersRows: Bool { obscured || (sidebar && !library.sidebarVisible) }
 
     private func item(at index: Int) -> Torrent? {
         guard library.rows.indices.contains(index) else { return nil }
@@ -112,22 +114,69 @@ struct TransferTable: NSViewRepresentable {
             default: true
             }
         }
+
+        // The same transfer still occupies this position and has the same
+        // group labels. Rates can also appear under the name in narrow lists.
+        func needsUpdate(from old: Torrent, to item: Torrent, inlineRates: Bool) -> Bool {
+            switch self {
+            case .name:
+                old.name != item.name || old.infoHash != item.infoHash || old.seedSource != item.seedSource ||
+                    old.queuePriority != item.queuePriority || old.protocolPrivate != item.protocolPrivate ||
+                    old.totalSize != item.totalSize || old.peerCount != item.peerCount ||
+                    old.awaitingMetadata != item.awaitingMetadata ||
+                    (inlineRates && (old.downloadRate != item.downloadRate || old.uploadRate != item.uploadRate))
+            case .progress: true // The host checks its rendered strip and label.
+            case .status:
+                old.state != item.state || old.pendingAction != item.pendingAction ||
+                    old.openingSource != item.openingSource || old.errorText != item.errorText ||
+                    old.activityLabel != item.activityLabel
+            case .size: old.totalSize != item.totalSize
+            case .down: old.downloadRate != item.downloadRate
+            case .up: old.uploadRate != item.uploadRate
+            case .eta: old.eta != item.eta
+            case .peers: old.peerCount != item.peerCount
+            case .ratio: old.ratio != item.ratio
+            case .tags: false
+            }
+        }
         var identifier: NSUserInterfaceItemIdentifier { .init(rawValue) }
     }
 
     struct Progress: View, Equatable {
-        let bar: TorrentProgressBar
+        private(set) var bar: TorrentProgressBar
         let label: String
         let fraction: Double?
         let indeterminate: Bool
         let description: String
 
-        init(_ record: Torrent, dark: Bool) {
+        init(_ record: Torrent, dark: Bool, sidebar: Bool = false) {
             bar = TorrentProgressBar(torrent: record, isDark: dark, height: 5)
-            label = record.sidebarShowsSelection ? formatPercent(record.sidebarProgress) : record.sidebarLabel
+            label = !sidebar && record.sidebarShowsSelection ? formatPercent(record.sidebarProgress) : record.sidebarLabel
             fraction = record.state == "checking" || record.measuringLocation ? record.displayProgress : nil
             indeterminate = record.changingLocation && !record.measuringLocation
             description = record.sidebarShowsSelection ? "Selected files" : record.progressDescription
+        }
+
+        // A decoded strip uses the fallback byte fractions only to decide
+        // whether to round its ends. Retain the displayed bar while blocks
+        // arrive without changing any visible piece. Each cell validates a
+        // matching strip once so malformed data still updates the fallback.
+        mutating func reuseStrip(from old: Progress, valid: inout Bool?) {
+            let prior = old.bar
+            guard prior != bar else { return }
+            guard !bar.pieceStrip.isEmpty, prior.pieceStrip == bar.pieceStrip,
+                  prior.pieceCount == bar.pieceCount else {
+                valid = nil
+                return
+            }
+            guard prior.recentChecks == bar.recentChecks, prior.selection == bar.selection,
+                  prior.isDark == bar.isDark, prior.metadata == bar.metadata, prior.height == bar.height,
+                  (prior.pctVerified >= 1) == (bar.pctVerified >= 1) else { return }
+            if valid == nil {
+                valid = !PieceStrip.columns(bar.pieceStrip, pieceCount: bar.pieceCount,
+                                            pixelWidth: PieceStrip.bucketCount).isEmpty
+            }
+            if valid == true { bar = prior }
         }
 
         var body: some View {
@@ -153,37 +202,79 @@ struct TransferTable: NSViewRepresentable {
         }
     }
 
+    // Rate and peer counts often change without affecting the row's layout.
+    // The cell owns its label. Keep the hosting view, artwork and progress
+    // strip intact when only the live line changes.
+    @MainActor final class SidebarStatus: Equatable {
+        weak var field: StatusField?
+        var text = "" {
+            didSet { if text != oldValue { field?.text = text } }
+        }
+        nonisolated static func == (lhs: SidebarStatus, rhs: SidebarStatus) -> Bool { lhs === rhs }
+    }
+
+    final class StatusField: NSView {
+        private static let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        private static let style: NSParagraphStyle = {
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byTruncatingTail
+            return style
+        }()
+        var text = "" { didSet { if text != oldValue { needsDisplay = true } } }
+        var color = NSColor.secondaryLabelColor { didSet { if color != oldValue { needsDisplay = true } } }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            (text as NSString).draw(in: bounds, withAttributes: [.font: Self.font, .foregroundColor: color,
+                                                               .paragraphStyle: Self.style])
+        }
+    }
+
+    private struct LiveSidebarStatus: NSViewRepresentable {
+        let value: SidebarStatus
+        let color: Color
+        func makeNSView(context: Context) -> StatusField { StatusField() }
+        func updateNSView(_ field: StatusField, context: Context) {
+            value.field = field
+            field.text = value.text
+            field.color = NSColor(color)
+        }
+    }
+
     // Each reused cell owns one strip. Its other labels only redraw when
     // displayed values change, even if the transfer snapshot is replaced.
     struct SidebarRow: View, Equatable {
-        let title, tags, status, percent, priority, symbol, activity: String
-        let color, secondary: Color
+        let title, tags, priority, phase, activity: String
+        let live: SidebarStatus
+        var status: String { live.text }
+        var secondary: Color { transferSecondaryColor(progress.bar.isDark) }
         let artwork: TransferArtwork
-        let progress: Progress
+        var progress: Progress
+        var percent: String { progress.label }
         let compact: Bool
         var selected = false
 
-        init(_ record: Torrent, tags: String, dark: Bool, compact: Bool) {
+        init(_ record: Torrent, tags: String, dark: Bool, compact: Bool, live: SidebarStatus) {
+            self.live = live
             title = record.name.isEmpty ? record.infoHash : record.name
             self.tags = tags
             self.compact = compact
             priority = record.queuePriority
             activity = record.activityLabel
-            symbol = stateIcon(record.state)
-            color = transferLabelColor(record.state, dark)
-            secondary = transferSecondaryColor(dark)
+            phase = record.state
             artwork = TransferArtwork(record)
-            progress = Progress(record, dark: dark)
-            percent = record.sidebarLabel
-            if record.transitionPending { status = activity }
+            progress = Progress(record, dark: dark, sidebar: true)
+        }
+
+        func status(for record: Torrent) -> String {
+            if record.transitionPending { return activity }
             else if record.state == "downloading" && !record.showsMetadataStage && !record.openingFiles && !record.changingLocation {
                 let rate = record.downloadRate > 0 ? formatRate(record.downloadRate) : activity
-                status = rate + (record.eta.isEmpty ? "" : " · " + record.eta)
+                return rate + (record.eta.isEmpty ? "" : " · " + record.eta)
             } else if record.state == "seeding" && !record.changingLocation {
                 let rate = record.uploadRate > 0 ? formatRate(record.uploadRate) : activity
                 let peers = record.peerCount == 1 ? "1 peer" : "\(record.peerCount) peers"
-                status = record.peerCount > 0 ? rate + " · " + peers : rate
-            } else { status = activity }
+                return record.peerCount > 0 ? rate + " · " + peers : rate
+            } else { return activity }
         }
 
         var description: String {
@@ -193,8 +284,8 @@ struct TransferTable: NSViewRepresentable {
         }
 
         private var state: some View {
-            Image(systemName: symbol)
-                .foregroundStyle(selected ? .white : color)
+            Image(systemName: stateIcon(phase))
+                .foregroundStyle(selected ? .white : transferLabelColor(phase, progress.bar.isDark))
                 .frame(width: 13)
         }
 
@@ -230,8 +321,8 @@ struct TransferTable: NSViewRepresentable {
                     if !compact {
                         HStack(spacing: 4) {
                             state
-                            Text(status)
-                            Spacer(minLength: 2)
+                            LiveSidebarStatus(value: live, color: selected ? .white : secondary)
+                                .frame(maxWidth: .infinity).frame(height: 14)
                             Text(percent).fontWeight(.medium).fixedSize()
                         }
                         .font(.system(size: 11, weight: .regular).monospacedDigit())
@@ -247,6 +338,8 @@ struct TransferTable: NSViewRepresentable {
 
     final class SidebarCell: NSTableCellView {
         private var host: NSHostingView<SidebarRow>?
+        private let live = SidebarStatus()
+        private var validStrip: Bool?
         override var backgroundStyle: NSView.BackgroundStyle {
             didSet {
                 guard let host, host.rootView.selected != (backgroundStyle == .emphasized) else { return }
@@ -254,12 +347,17 @@ struct TransferTable: NSViewRepresentable {
             }
         }
 
-        func update(_ row: SidebarRow) {
-            var next = row
+        func update(_ record: Torrent, tags: String, dark: Bool, compact: Bool) {
+            var next = SidebarRow(record, tags: tags, dark: dark, compact: compact, live: live)
             next.selected = backgroundStyle == .emphasized
+            let status = next.status(for: record)
+            let changed = status != live.text
+            if changed { live.text = status }
             if let host {
-                if host.rootView == next { return }
-                host.rootView = next
+                let previous = host.rootView
+                next.progress.reuseStrip(from: previous.progress, valid: &validStrip)
+                if previous != next { host.rootView = next }
+                else if !changed { return }
             } else {
                 let content = NSHostingView(rootView: next)
                 content.sizingOptions = []
@@ -268,11 +366,11 @@ struct TransferTable: NSViewRepresentable {
                 content.setAccessibilityElement(false)
                 addSubview(content)
                 host = content
+                setAccessibilityElement(true)
+                setAccessibilityRole(.staticText)
             }
-            let description = row.description
+            let description = next.description
             toolTip = description
-            setAccessibilityElement(true)
-            setAccessibilityRole(.staticText)
             setAccessibilityLabel(description)
         }
     }
@@ -280,10 +378,14 @@ struct TransferTable: NSViewRepresentable {
 
     final class ProgressCell: NSTableCellView {
         private var host: NSHostingView<Progress>?
+        private var validStrip: Bool?
 
         func update(_ progress: Progress) {
             if let host {
-                if host.rootView != progress { host.rootView = progress }
+                let previous = host.rootView
+                var next = progress
+                next.reuseStrip(from: previous, valid: &validStrip)
+                if previous != next { host.rootView = next }
             } else {
                 let view = NSHostingView(rootView: progress)
                 view.sizingOptions = []
@@ -495,6 +597,7 @@ struct TransferTable: NSViewRepresentable {
         private var snapshot: TransferTable
         private var updating = false
         private var sidebarNeedsRefresh = false
+        private var needsReloadOnReveal = false
         private let menuOwner = LibraryActionsMenu.PullDown(frame: .zero, pullsDown: true)
         private var drag: QueueDrag?
         private var inlineRates = false
@@ -504,12 +607,12 @@ struct TransferTable: NSViewRepresentable {
         func setInlineRates(_ value: Bool, table: NSTableView) {
             guard inlineRates != value else { return }
             inlineRates = value
+            guard !sidebarNeedsRefresh, !snapshot.defersRows else { return }
             let index = table.column(withIdentifier: Column.name.identifier)
             guard index >= 0 else { return }
-            let column = table.tableColumns[index]
             table.enumerateAvailableRowViews { view, row in
-                if let cell = view.view(atColumn: index) as? ValueCell {
-                    configure(cell, column: column, row: row)
+                if let cell = view.view(atColumn: index) as? ValueCell, let item = snapshot.item(at: row) {
+                    configure(cell, field: .name, record: item, row: row)
                 }
             }
         }
@@ -553,7 +656,7 @@ struct TransferTable: NSViewRepresentable {
                 scroll.drawsBackground = false
                 scroll.hasHorizontalScroller = false
             }
-            table.reloadData()
+            if !snapshot.defersRows { table.reloadData() }
             update(snapshot, table: table, initial: true)
             return scroll
         }
@@ -566,9 +669,9 @@ struct TransferTable: NSViewRepresentable {
                let window = table.window, window.firstResponder === table {
                 window.makeFirstResponder(nil)
             }
-            if next.sidebar && !after.sidebarVisible {
-                // The split view can keep an invisible NSScrollView alive.
-                // Catch up once on expansion, including any selection changes.
+            if next.defersRows {
+                // A collapsed sidebar and a covered window both keep the
+                // NSScrollView alive. Refresh once when it becomes visible.
                 sidebarNeedsRefresh = true
                 return
             }
@@ -588,13 +691,23 @@ struct TransferTable: NSViewRepresentable {
             let sort = Column.allCases.first { $0.sort == controls.order }
             let descriptors = sort.map { [NSSortDescriptor(key: $0.rawValue, ascending: $0.sort.ascending != controls.reversed)] } ?? []
             if table.sortDescriptors != descriptors { table.sortDescriptors = descriptors }
-            if refresh || before.rows.count != after.rows.count { table.noteNumberOfRowsChanged() }
+            if needsReloadOnReveal {
+                needsReloadOnReveal = false
+                table.reloadData()
+            } else if refresh || before.rows.count != after.rows.count {
+                table.noteNumberOfRowsChanged()
+            }
             if refresh || dataChanged || reordered || densityChanged {
                 let changed = LibraryRowTransition.changedOffsets(from: old.torrents, to: next.torrents)
+                let fields = table.tableColumns.enumerated().compactMap { i, column -> (Int, Column)? in
+                    guard !column.isHidden, let field = Column(rawValue: column.identifier.rawValue) else { return nil }
+                    return (i, field)
+                }
                 // AppKit may keep views just outside visibleRect. Update those
                 // too, keeping the progress hosts and any open menu intact.
                 table.enumerateAvailableRowViews { view, row in
                     guard after.rows.indices.contains(row) else { return }
+                    var previous: Torrent?
                     if !refresh && !densityChanged && old.isDark == next.isDark && before.rows.indices.contains(row) {
                         // A speed sort can move a few rows without changing
                         // the rest. Compare the same visible position using
@@ -603,12 +716,15 @@ struct TransferTable: NSViewRepresentable {
                         if prior.id == current.id && prior.groups == current.groups {
                             if let changed, changed.count <= 64, prior.offset == current.offset,
                                !changed.contains(current.offset) { return }
-                            if old.item(at: row) == next.item(at: row) { return }
+                            previous = old.item(at: row)
                         }
                     }
-                    for (i, column) in table.tableColumns.enumerated() where !column.isHidden {
+                    guard let item = next.item(at: row), previous != item else { return }
+                    for (i, field) in fields {
+                        if !next.sidebar, let previous,
+                           !field.needsUpdate(from: previous, to: item, inlineRates: inlineRates) { continue }
                         guard let cell = view.view(atColumn: i) as? NSView else { continue }
-                        configure(cell, column: column, row: row)
+                        configure(cell, field: field, record: item, row: row)
                     }
                 }
             }
@@ -631,27 +747,34 @@ struct TransferTable: NSViewRepresentable {
             }
         }
 
-        func numberOfRows(in tableView: NSTableView) -> Int { snapshot.library.rows.count }
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            snapshot.defersRows ? 0 : snapshot.library.rows.count
+        }
 
         func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
-            guard let column, let kind = Column(rawValue: column.identifier.rawValue) else { return nil }
+            // AppKit can ask for cells during a hidden resize. Rebuild any
+            // missing cells once on reveal, retaining mounted cells otherwise.
+            if snapshot.defersRows {
+                needsReloadOnReveal = true
+                return nil
+            }
+            guard let column, let kind = Column(rawValue: column.identifier.rawValue),
+                  let item = snapshot.item(at: row) else { return nil }
             let cell: NSView
             if let reused = tableView.makeView(withIdentifier: column.identifier, owner: self) { cell = reused }
             else if snapshot.sidebar { cell = SidebarCell() }
             else if kind == .progress { cell = ProgressCell() }
             else { cell = ValueCell(column: kind) }
             cell.identifier = column.identifier
-            configure(cell, column: column, row: row)
+            configure(cell, field: kind, record: item, row: row)
             return cell
         }
 
-        private func configure(_ view: NSView, column: NSTableColumn, row: Int) {
-            guard let field = Column(rawValue: column.identifier.rawValue),
-                  let record = snapshot.item(at: row) else { return }
+        private func configure(_ view: NSView, field: Column, record: Torrent, row: Int) {
             let entry = snapshot.library.rows[row]
             if let cell = view as? SidebarCell {
-                cell.update(SidebarRow(record, tags: entry.groups, dark: snapshot.isDark,
-                                       compact: snapshot.library.compactRows))
+                cell.update(record, tags: entry.groups, dark: snapshot.isDark,
+                            compact: snapshot.library.compactRows)
                 return
             }
             if let progress = view as? ProgressCell {

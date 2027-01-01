@@ -73,9 +73,11 @@ proc activityArchiveJSON(): string =
 
 proc captureMetrics(tc: TorrentClient, sampledAt: float, interim: bool): ActivityMetrics =
   result.available = true
-  # Interim updates retain only a per-connection activity marker. Do not
-  # allocate a full archive or take new disk baselines between heartbeats.
-  if not interim: result.archive = captureBreakdown(sampledAt)
+  # recordActivity still needs interim tracker events. Only a heartbeat
+  # consumes request, disk and resume statistics. readPeerCounters tracks
+  # short payload bursts independently between those samples.
+  if interim: return
+  result.archive = captureBreakdown(sampledAt)
   when declared(requestStats):
     let stats = tc.requestStats()
     result.requests = stats.pendingRequests
@@ -123,7 +125,7 @@ proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
         let stats = tc.pieceRequests(index)
         snapshot.add(RequestRecord(index: index, count: stats.requestCount,
           received: stats.receivedBlocks, total: stats.totalBlocks, peers: stats.peers))
-    for peer in tc.activePeers:
+    for peer in tc.activePeersLocked:
       for active in peer.activeRequests:
         if positions.len >= 1024: break
         includePiece(active.pieceIdx)
@@ -133,7 +135,8 @@ proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
         if positions.len >= 1024: break
         if state in {'1', '2', '5'}: includePiece(i)
     when declared(recentVerifications):
-      for check in tc.recentVerifications(128):
+      var recent = tc.recentVerifications(128)
+      for check in recent.mitems:
         let index = check.pieceIndex
         if index notin 0 ..< states.len: continue
         if index notin positions:
@@ -143,7 +146,7 @@ proc captureRequests(tc: TorrentClient, states: string): RequestSnapshot =
         if not item.checked:
           item.checked = true
           item.verifyMs = check.hashMs + check.writeMs
-          item.contributors = check.contributors
+          item.contributors = move check.contributors
     result.entries = move snapshot
 
 proc encodeRequests(snapshot: RequestSnapshot): string =
@@ -172,8 +175,11 @@ proc captureTrackers(tc: TorrentClient, last: var Table[string, string]): seq[tu
   # the diagnostic history. Record transitions, not every heartbeat.
   var changed: seq[(string, string)]
   withSpinLock(tc.trackerLock):
-    for url, tr in tc.trackerRuntime:
-      let status = if tr.errorText.len > 0: "error" else: tr.status
+    # Borrow the URL and runtime under the lock. Only changed statuses
+    # need their own strings after this scan.
+    for url in tc.trackerRuntime.keys:
+      let tr {.cursor.} = tc.trackerRuntime[url]
+      let status {.cursor.} = if tr.errorText.len > 0: "error" else: tr.status
       if last.getOrDefault(url) != status:
         last[url] = status
         if status in ["working", "error", "disabled"] and changed.len < 12:

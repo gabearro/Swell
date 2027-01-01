@@ -2,8 +2,8 @@ import Foundation
 
 /// Some HEVC files carry the decoder configuration in the sample description
 /// but declare it as hev1. On affected systems AVFoundation plays only sound.
-/// Inspect the box hierarchy only after native decoding failed. Skip media
-/// data by length, even when the movie atom is at the end of a large file.
+/// Inspect the box hierarchy for QuickTime or after native decoding failed.
+/// Skip media data by length even when the movie atom is at the end.
 @MainActor
 final class MP4VideoCompatibility {
     typealias Reader = (Range<Int>) async throws -> Data

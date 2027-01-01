@@ -44,7 +44,7 @@ def payload(peer, piece):
     return bytes([65 + peer]) * (PIECE - 4) + struct.pack(">I", piece)
 
 
-def prepare(directory, port, upload, workload):
+def prepare(directory, port, upload, workload, *, count=None):
     settings = dict(downloadDir=str(directory), listenPort=str(port), maxPeers="12",
                     uploadBandwidth="2", uploadBandwidthUnit="MiB", maxConcurrent="0",
                     downloadBandwidth=str(workload.rate), downloadBandwidthUnit="MiB",
@@ -52,7 +52,7 @@ def prepare(directory, port, upload, workload):
                     webSeedEnabled=False, dhtEnabled=False, portMappingEnabled=False, lsdEnabled=False,
                     pexEnabled=False, trackerScrapeEnabled=False, utpEnabled=False, holepunchEnabled=False)
     rows = []
-    for peer, priority in enumerate(list(WEIGHTS) * workload.groups):
+    for peer, priority in enumerate((list(WEIGHTS) * workload.groups)[:count]):
         stem = f"{priority}-{peer}"
         name = stem + ".bin"
         path = directory / (stem + ".torrent")

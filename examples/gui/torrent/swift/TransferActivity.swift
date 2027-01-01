@@ -17,38 +17,26 @@ struct TransferInformation: View {
     fileprivate static let labelWidth: CGFloat = 110
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                if torrent.hasTransferTotals {
-                    totals
-                    Divider()
-                }
-                if torrent.hasTransferTotals || torrent.hasMetadata || !report.isEmpty {
-                    SeedInsightsView(torrent: torrent, encoded: report)
-                        .id(LibraryTransferIdentity(torrent))
-                    Divider()
-                }
-                location
+        VStack(alignment: .leading, spacing: 12) {
+            if torrent.hasTransferTotals {
+                totals
+                Divider()
             }
-            .padding(16)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-            details
-            Divider()
-            network
+            if torrent.hasTransferTotals || torrent.hasMetadata || !report.isEmpty {
+                SeedInsightsView(torrent: torrent, encoded: report)
+                    .id(LibraryTransferIdentity(torrent))
+                Divider()
+            }
+            OverviewLocation(store: store, torrent: torrent).equatable()
         }
-    }
+        .padding(16)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
 
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-    }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(label).foregroundStyle(.secondary).frame(width: TransferInformation.labelWidth, alignment: .leading)
-            Text(value).monospacedDigit().textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.callout)
+        // The enclosing LazyVStack can defer these sections independently
+        // while the transfer totals above are already on screen.
+        TransferDetails(torrent: torrent)
+        Divider()
+        TransferProtocols(torrent: torrent)
     }
 
     private func total(_ label: String, _ value: String) -> some View {
@@ -70,8 +58,22 @@ struct TransferInformation: View {
             }
         }
     }
+}
 
-    private var location: some View {
+// Keep the Finder and location controls intact across rate and progress
+// updates. A replacement transfer or a change to the action must refresh them.
+struct OverviewLocation: View, Equatable {
+    let store: GUIStore
+    let torrent: Torrent
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        let a = lhs.torrent, b = rhs.torrent
+        return lhs.store === rhs.store && LibraryTransferIdentity(a).matches(b)
+            && a.downloadDir == b.downloadDir && a.seedSource == b.seedSource
+            && a.changingLocation == b.changingLocation && a.canRevise == b.canRevise
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !torrent.seedSource.isEmpty {
                 Text(torrent.seedSource == "file" ? "Original file · Read-only" : "Original folder · Read-only")
@@ -96,66 +98,87 @@ struct TransferInformation: View {
             .controlSize(.small)
         }
     }
+}
 
-    private var details: some View {
+@MainActor private func overviewHeading(_ title: String) -> some View {
+    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+}
+
+@MainActor private func overviewField(_ label: String, _ value: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 10) {
+        Text(label).foregroundStyle(.secondary).frame(width: TransferInformation.labelWidth, alignment: .leading)
+        Text(value).monospacedDigit().textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+    .font(.callout)
+}
+
+private struct TransferDetails: View {
+    let torrent: Torrent
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            heading("Details")
+            overviewHeading("Details")
             if torrent.seedRatio > 0 || torrent.seedMinutes > 0 || torrent.seedHealthyCopies > 0 {
-                row("Seeding goal", torrent.seedingSummary)
+                overviewField("Seeding goal", torrent.seedingSummary)
             }
-            if torrent.totalSize > 0 { row("Total size", formatBytes(torrent.totalSize)) }
-            if !torrent.torrentFormat.isEmpty { row("Format", torrent.torrentFormat) }
+            if torrent.totalSize > 0 { overviewField("Total size", formatBytes(torrent.totalSize)) }
+            if !torrent.torrentFormat.isEmpty { overviewField("Format", torrent.torrentFormat) }
             if torrent.state == "checking" && torrent.piecesToCheck > 0 {
-                row("Pieces checked", "\(torrent.checkedPieces) / \(torrent.piecesToCheck)")
+                overviewField("Pieces checked", "\(torrent.checkedPieces) / \(torrent.piecesToCheck)")
             } else if torrent.pieceCount > 0 && torrent.state != "checking" {
-                row("Verified pieces", "\(torrent.verifiedPieces) / \(torrent.pieceCount)")
+                overviewField("Verified pieces", "\(torrent.verifiedPieces) / \(torrent.pieceCount)")
             }
             if torrent.trackerCount > 0 || torrent.hasProtocolDetails {
-                row("Trackers", torrent.trackerCount.formatted())
+                overviewField("Trackers", torrent.trackerCount.formatted())
             }
             if torrent.hasProtocolDetails {
-                row("Tracker estimate", torrent.seedCount < 0 ? "—" :
-                        "\(torrent.trackerSeedLabel) \(torrent.seedCount == 1 ? "seed" : "seeds")")
+                overviewField("Tracker estimate", torrent.seedCount < 0 ? "—" :
+                              "\(torrent.trackerSeedLabel) \(torrent.seedCount == 1 ? "seed" : "seeds")")
                     .help("Trackers estimate seed counts across the swarm. Seeding shows full copies advertised by connected peers.")
             }
-            if !torrent.addedDate.isEmpty { row("Added", String(torrent.addedDate.prefix(16))) }
-            if !torrent.lastActivity.isEmpty { row("Last activity", torrent.lastActivity) }
-            if !torrent.completedDate.isEmpty { row("Completed", torrent.completedDate) }
+            if !torrent.addedDate.isEmpty { overviewField("Added", String(torrent.addedDate.prefix(16))) }
+            if !torrent.lastActivity.isEmpty { overviewField("Last activity", torrent.lastActivity) }
+            if !torrent.completedDate.isEmpty { overviewField("Completed", torrent.completedDate) }
             if !torrent.infoHash.isEmpty { OverviewHash(hash: torrent.infoHash) }
         }
     }
+}
 
-    private var network: some View {
+private struct TransferProtocols: View {
+    let torrent: Torrent
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            heading("Protocols")
+            overviewHeading("Protocols")
             if torrent.hasProtocolDetails {
-                if !torrent.hasTransferTotals { row("Connected peers", torrent.peerCount.formatted()) }
-                row("Enabled", torrent.enabledProtocolsLabel)
-                row("Transport", torrent.transportLabel)
+                if !torrent.hasTransferTotals { overviewField("Connected peers", torrent.peerCount.formatted()) }
+                overviewField("Enabled", torrent.enabledProtocolsLabel)
+                overviewField("Transport", torrent.transportLabel)
                 if torrent.protocolWebTorrentEnabled || torrent.protocolWebTorrentPeers > 0 {
-                    row("Encryption", "MSE · \(torrent.encryptionLabel) / WebRTC · DTLS")
+                    overviewField("Encryption", "MSE · \(torrent.encryptionLabel) / WebRTC · DTLS")
                 } else {
-                    row("Encryption", torrent.encryptionLabel)
+                    overviewField("Encryption", torrent.encryptionLabel)
                 }
                 if !torrent.protocolPrivate {
-                    row("Local discovery", torrent.lsdStatusLabel).help(torrent.lsdHelp)
+                    overviewField("Local discovery", torrent.lsdStatusLabel).help(torrent.lsdHelp)
                     if torrent.protocolLsdEnabled && !torrent.protocolLsdLastError.isEmpty {
-                        row("Discovery error", torrent.protocolLsdLastError)
+                        overviewField("Discovery error", torrent.protocolLsdLastError)
                             .help(torrent.protocolLsdLastError)
                     }
                 }
                 if torrent.protocolWebSeedEnabled {
-                    row("Web seeds", "\(formatBytes(torrent.webSources.bytes)) · \(torrent.webSources.failures) failures")
+                    overviewField("Web seeds", "\(formatBytes(torrent.webSources.bytes)) · \(torrent.webSources.failures) failures")
                 }
                 if torrent.protocolHolepunchEnabled {
-                    row("Hole punching", torrent.holepunchActiveLabel)
+                    overviewField("Hole punching", torrent.holepunchActiveLabel)
                         .help("Current peer connections established by a relay introduction. H in the Peers tab means a peer supports hole punching.")
-                    row("This run", torrent.holepunchStatusLabel)
+                    overviewField("This run", torrent.holepunchStatusLabel)
                     if torrent.introductions.dhtProbes > 0 {
-                        row("DHT relays", torrent.dhtRelayLabel).help(torrent.dhtRelayHelp)
+                        overviewField("DHT relays", torrent.dhtRelayLabel).help(torrent.dhtRelayHelp)
                     }
                     if !torrent.introductions.lastError.isEmpty {
-                        row("Last relay error", torrent.holepunchErrorLabel)
+                        overviewField("Last relay error", torrent.holepunchErrorLabel)
                             .help("The last unsuccessful introduction. A different relay may still be able to reach that peer.")
                     }
                 }
@@ -164,7 +187,7 @@ struct TransferInformation: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if torrent.protocolPrivate {
-                row("Private torrent", "DHT, PEX, LSD, WebTorrent and hole punching disabled")
+                overviewField("Private torrent", "DHT, PEX, LSD, WebTorrent and hole punching disabled")
             }
         }
     }
@@ -919,6 +942,38 @@ private struct TransferRemedyButton: View {
     }
 }
 
+// Keep the native menu and segmented control stable when the trace advances.
+private struct ActivityControls: View {
+    @SwiftUI.Binding var metric: ActivityMetric
+    @SwiftUI.Binding var seconds: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Picker("Activity graph", selection: $metric) {
+                ForEach(ActivityMetric.allCases, id: \.self) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .buttonStyle(.borderless)
+            .controlSize(.regular)
+            .font(.headline)
+            .fixedSize()
+            Spacer(minLength: 0)
+            Picker("Time window", selection: $seconds) {
+                Text("30s").tag(30)
+                Text("1m").tag(60)
+                Text("2m").tag(120)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+        }
+        .controlSize(.small)
+    }
+}
+
 private struct ActivityDashboard: View {
     let trace: TransferTrace
     let checks: CheckOutcomes
@@ -932,29 +987,7 @@ private struct ActivityDashboard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Picker("Activity graph", selection: $metric) {
-                    ForEach(ActivityMetric.allCases, id: \.self) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .buttonStyle(.borderless)
-                .controlSize(.regular)
-                .font(.headline)
-                .fixedSize()
-                Spacer(minLength: 0)
-                Picker("Time window", selection: $seconds) {
-                    Text("30s").tag(30)
-                    Text("1m").tag(60)
-                    Text("2m").tag(120)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .controlSize(.small)
+            ActivityControls(metric: $metric, seconds: $seconds)
 
             ActivityChart(plot: ActivityPlot(trace, metric: metric, seconds: seconds, dark: dark))
 

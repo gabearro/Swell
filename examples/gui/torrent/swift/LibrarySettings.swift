@@ -5,7 +5,16 @@ import SwiftUI
 /// Changing a defaults key alone would leave a running recorder behind.
 struct RecordingSettings: View {
     let store: GUIStore
-    @ObservedObject var model: ActivityWindow = .shared
+    let model: ActivityWindow
+    @SwiftUI.State private var recording: Bool
+    @SwiftUI.State private var problem: String?
+
+    init(store: GUIStore, model: ActivityWindow = .shared) {
+        self.store = store
+        self.model = model
+        _recording = SwiftUI.State(initialValue: model.recording)
+        _problem = SwiftUI.State(initialValue: model.problem)
+    }
 
     var body: some View {
         Section {
@@ -14,11 +23,11 @@ struct RecordingSettings: View {
                     Button("Open Activity…") { ActivityWindow.show(store) }
                         .fixedSize().help("View measurements or clear saved history")
                     Toggle("Record activity on this Mac", isOn: Binding(
-                        get: { model.recording }, set: { model.setRecording($0) }))
+                        get: { recording }, set: { model.setRecording($0) }))
                         .toggleStyle(.switch).labelsHidden()
                 }
             }
-            if let message = model.problem {
+            if let message = problem {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
             }
@@ -27,6 +36,9 @@ struct RecordingSettings: View {
         } footer: {
             Text("Keep up to 24 hours of transfer and system history. Clear past samples in Activity.")
         }
+        // Loading chart samples or navigating Activity doesn't change this form.
+        .onReceive(model.$recording) { if recording != $0 { recording = $0 } }
+        .onReceive(model.$problem) { if problem != $0 { problem = $0 } }
     }
 }
 
@@ -34,9 +46,20 @@ struct LibrarySettings: View {
     let store: GUIStore
     let open: (LibraryWindowDestination) -> Void
     @ObservedObject private var actions = SwellNativeActions.shared
+    @AppStorage(SwellVideoPlayer.key) private var videoPlayer = SwellVideoPlayer.system
 
     var body: some View {
         Form {
+            Section {
+                Picker("Video player", selection: $videoPlayer) {
+                    Text("System Default").tag(SwellVideoPlayer.system)
+                    Text("Swell").tag(SwellVideoPlayer.swell)
+                }
+            } header: {
+                Text("Playback")
+            } footer: {
+                Text("System Default uses the app you’ve chosen in Finder for each video format. While a video downloads, Swell streams verified pieces locally and can play it here if the app can’t open the stream.")
+            }
             if let controls = actions.libraryControls(for: store) {
                 LibraryDisplaySettings(store: store, controls: controls)
                     .id(ObjectIdentifier(controls))
@@ -215,8 +238,9 @@ struct DiscoverySettings: View {
 }
 
 struct SeedingSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     @ObservedObject var draft: SettingsDraft
+    @ObservedObject private var actions = SwellNativeActions.shared
 
     private func field(_ title: String, _ value: Binding<String>) -> some View {
         LabeledContent(title) {
@@ -265,7 +289,7 @@ struct SeedingSettings: View {
                 Text("Keep seeding past a goal until another connected peer has a full copy. You can always pause manually.")
             }
             Section {
-                if let controls = SwellNativeActions.shared.libraryControls(for: store),
+                if let controls = actions.libraryControls(for: store),
                    let selected = controls.index.torrent(store.state.selectedTorrentId, in: store.state.torrents) {
                     HStack {
                         Text(verbatim: selected.name).lineLimit(1).truncationMode(.middle).help(selected.name)

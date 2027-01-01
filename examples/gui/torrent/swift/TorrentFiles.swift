@@ -195,7 +195,7 @@ struct TorrentFiles: View, Equatable {
     let transferID: Int
     let torrent: Torrent?
     @StateObject private var search = FileSearchIndex()
-    @FileState private var preview: VerifiedMedia?
+    @StateObject private var mediaPresenter = TorrentMediaPresenter()
     @StateObject private var quickLook = SwellQuickLook()
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -242,7 +242,7 @@ struct TorrentFiles: View, Equatable {
         var index = -1
         if media.unavailableReason(in: store.state, row: &index) == nil {
             quickLook.cancel()
-            preview = media
+            mediaPresenter.play(media, in: store)
         }
     }
 
@@ -303,15 +303,16 @@ struct TorrentFiles: View, Equatable {
         }
         .task(id: key) { await search.prepare(files, for: key) }
         .quickLookPreview($quickLook.url)
-        .onDisappear { quickLook.cancel() }
+        .onDisappear { quickLook.cancel(); mediaPresenter.close() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             quickLook.cancel()
+            mediaPresenter.close()
         }
         .alert(item: $quickLook.issue) { issue in
             Alert(title: Text("Quick Look Unavailable"), message: Text(issue.message))
         }
-        .sheet(item: $preview) { media in
-            TorrentPlaybackSheet(store: store, media: media).neutralInitialFocus()
+        .sheet(item: $mediaPresenter.preview) { request in
+            TorrentPlaybackSheet(request).neutralInitialFocus()
         }
     }
 }
@@ -572,7 +573,7 @@ struct TorrentFileTable: NSViewRepresentable {
                 let action = file.progress >= 1 ? "Play" : "Stream"
                 isEnabled = issue == nil
                 setAccessibilityLabel("\(action) \(file.path)")
-                toolTip = issue ?? (action == "Play" ? "Play verified media" :
+                toolTip = issue ?? (action == "Play" ? "Play this file" :
                     "Stream while downloading. Only verified pieces are played.")
             }
             setAccessibilityHelp(toolTip)

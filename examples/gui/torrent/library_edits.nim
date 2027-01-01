@@ -15,7 +15,7 @@ type
     serial*, target*, fileIndex*, fileCount*: int
     resolved*, wasPaused*, pauseReset*: bool
     source*, before*, after*: string
-    metadata*: RemovedMagnet
+    metadata*: ref RemovedMagnet  # Immutable from capture through a successful Undo.
     order*: seq[int]
     priorities*: seq[tuple[id: int, priority: string]]
   LibraryEdits* = object
@@ -31,9 +31,10 @@ func actionName*(edit: LibraryEdit): string =
   of editRemove: "Remove Torrent"
 
 func cost(edit: LibraryEdit): int =
-  sizeof(edit[]) + edit.source.len + edit.before.len + edit.after.len +
-    edit.metadata.info.len + edit.metadata.hints.len +
+  result = sizeof(edit[]) + edit.source.len + edit.before.len + edit.after.len +
     sizeof(int) * edit.order.len + 48 * edit.priorities.len
+  if edit.metadata != nil:
+    result += sizeof(edit.metadata[]) + edit.metadata.info.len + edit.metadata.hints.len
 
 proc latest*(history: LibraryEdits): LibraryEdit =
   if history.stack.len > 0 and history.stack[^1].resolved:
@@ -64,7 +65,7 @@ proc pushEdit*(history: var LibraryEdits, edit: LibraryEdit) =
   history.trim()
 
 proc finishRemoval*(history: var LibraryEdits, id: int, snapshot: sink string,
-                    metadata: sink RemovedMagnet): bool =
+                    metadata: sink ref RemovedMagnet): bool =
   for i, edit in history.stack:
     if edit.kind == editRemove and edit.target == id and not edit.resolved:
       if snapshot.len == 0:

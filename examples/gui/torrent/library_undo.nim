@@ -181,7 +181,7 @@ proc undoRemoval(edit: LibraryEdit): bool =
   if findExistingTorrentIdx(path, key, aliases) >= 0:
     showNotice("Already in the library. Your current transfer is unchanged.")
     return true
-  let needsCache = edit.metadata.info.len > 0 and entry{"magnetUri"}.getStr.len > 0
+  let needsCache = edit.metadata != nil and edit.metadata.info.len > 0 and entry{"magnetUri"}.getStr.len > 0
   let wantsResume = not entry{"paused"}.getBool(true)
   if needsCache or wantsResume:
     ensureEventLoop()
@@ -202,11 +202,9 @@ proc undoRemoval(edit: LibraryEdit): bool =
       position = max(position, prior.policy.position + 1)
   ts.policy.position = gTorrents.high
   if needsCache:
-    var cached: ref RemovedMagnet
-    new(cached)
-    cached[] = edit.metadata
+    # A full mailbox must leave the undo entry intact for a retry.
     if not enqueueCommand(BridgeCommand(kind: cmdUndoCache, intParam: ts.id,
-        expectedHash: key, undoCache: cached)):
+        expectedHash: key, undoCache: edit.metadata)):
       forgetTorrent(gTorrents.high)
       return false
   for i in 0 ..< gTorrents.high:

@@ -132,28 +132,65 @@ struct SettingsBase: Equatable {
     }
 }
 
-/// Avoid invalidating the entire form when peers, samples or piece maps
-/// arrive. The NAT and selected-transfer subviews handle their own live data.
+/// Only Seeding needs the selected transfer. The library's index can be
+/// suspended while Settings stays visible, so validate the last offset here.
+private struct SettingsSelection: Equatable {
+    let identity: LibraryTransferIdentity
+    let name: String
+    let canRevise: Bool
+
+    init?(_ state: GUIState, offset: inout Int) {
+        guard state.settingsTab == SettingsPane.seeding.rawValue, state.hasSelection else { return nil }
+        let rows = state.torrents, id = state.selectedTorrentId
+        if !rows.indices.contains(offset) || rows[offset].id != id {
+            guard let found = rows.indices.first(where: { rows[$0].id == id }) else { return nil }
+            offset = found
+        }
+        let row = rows[offset]
+        identity = LibraryTransferIdentity(row)
+        name = row.name
+        canRevise = row.canRevise
+    }
+}
+
+/// All form sections share this subscription. Include live diagnostics
+/// only for the pane that displays them, never rates, peers or piece maps.
 private struct SettingsPresentation: Equatable {
     let fields: SettingsBase
     let tab: Int
     let error, bandwidth, schedule, options: String
-    let queue: Bool
+    let queue, webTorrentAvailable: Bool
+    let router: RouterSettingsSnapshot?
+    let selection: SettingsSelection?
 
-    init(_ state: GUIState) {
+    init(_ state: GUIState, selectionOffset: inout Int) {
         fields = SettingsBase(state)
         tab = state.settingsTab
         error = state.settingsError
         bandwidth = state.bandwidthState
-        schedule = state.activeSchedule
+        schedule = tab == SettingsPane.bandwidth.rawValue ? state.activeSchedule : ""
         options = state.settingsOptions
         queue = state.automaticQueue
+        webTorrentAvailable = (tab == SettingsPane.network.rawValue || tab == SettingsPane.bitTorrent.rawValue)
+            && state.webTorrentAvailable
+        router = tab == SettingsPane.nat.rawValue ? RouterSettingsSnapshot(state) : nil
+        selection = SettingsSelection(state, offset: &selectionOffset)
+    }
+}
+
+extension GUIStore {
+    /// Resolve both sides against the current store. A binding captured
+    /// before a bridge patch must never write an old GUIState back over it.
+    func setting<Value>(_ key: WritableKeyPath<GUIState, Value>) -> Binding<Value> {
+        Binding(get: { self.state[keyPath: key] }, set: { self.state[keyPath: key] = $0 })
     }
 }
 
 @MainActor
 final class SettingsDraft: ObservableObject {
     private var updates: AnyCancellable?
+    private var selectionOffset = -1
+    private var presentation: SettingsPresentation?
     @Published private(set) var options: SettingsOptions
     @Published private(set) var available: Bool
     private let baseline: SettingsBase
@@ -181,8 +218,21 @@ final class SettingsDraft: ObservableObject {
 
     convenience init(observing store: GUIStore) {
         self.init(store.state)
-        updates = store.$state.map(SettingsPresentation.init).removeDuplicates().dropFirst()
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+        setCovered(false, in: store)
+    }
+
+    /// Settings has its own window. Disconnect while covered, then compare
+    /// the first current value to the last visible one without losing edits.
+    func setCovered(_ covered: Bool, in store: GUIStore) {
+        if covered { updates = nil; return }
+        guard updates == nil else { return }
+        updates = store.$state.sink { [weak self] state in
+            guard let self else { return }
+            let next = SettingsPresentation(state, selectionOffset: &self.selectionOffset)
+            guard next != self.presentation else { return }
+            if self.presentation != nil { self.objectWillChange.send() }
+            self.presentation = next
+        }
     }
 
     func commitSearch(to defaults: UserDefaults = .standard) {

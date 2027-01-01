@@ -205,6 +205,20 @@ block firstFilesFrame:
 
 echo "PASS: first Files frame matches verified bytes and drops stale hidden-tab samples"
 
+block trackerHistoryTransitions:
+  let tc = newTorrentClient(TorrentMetainfo(info: TorrentInfo(name: "demo",
+    pieceLength: 4, totalLength: 4, pieces: repeat('x', 20))))
+  let url = "https://example.invalid/private/announce?token=hidden"
+  tc.trackerRuntime[url] = TrackerRuntime(url: url, status: "working")
+  var last: Table[string, string]
+  doAssert tc.captureTrackers(last) == @[("example.invalid", "working")]
+  doAssert tc.captureTrackers(last).len == 0
+  tc.trackerRuntime[url].errorText = "timed out"
+  doAssert tc.captureTrackers(last) == @[("example.invalid", "error")]
+  tc.trackerRuntime[url].errorText = ""
+  doAssert tc.captureTrackers(last) == @[("example.invalid", "working")]
+  doAssert tc.trackerRuntime[url].url == url
+
 block independentTrackerStats:
   bridgeResetForTest()
   let a = "https://a.invalid/announce"
@@ -814,6 +828,32 @@ block selectionAndRecheck:
   discard processUiEvents()
   doAssert gTorrents[0].status == tsSelected and gTorrents[0].scan == (0, 0)
 
+block deliveredFileLayout:
+  # File names move out of the event before priority sizing and the Pieces
+  # tab's extra file update, for both startup and late magnet metadata.
+  let files = @[(path: "one", length: 4'i64), (path: "two", length: 8'i64)]
+  for kind in [uiClientReady, uiPausedMetadata, uiProgress]:
+    bridgeResetForTest()
+    let id = registerTorrent("layout", "", true, @[])
+    if kind != uiPausedMetadata:
+      gTorrents[0].paused = false
+      gTorrents[0].status = tsDownloading
+    gSelectedTorrentId = id
+    gDetailTab = 4
+    gDirtyMask = 0
+    let priorities = if kind == uiProgress: @["high", "skip"] else: @["high"]
+    doAssert injectEvent(gRuntime, UiEvent(kind: kind, torrentId: id,
+      text2: "layout", text3: repeat('e', 40), intParam: 3, totalPieces: 3,
+      pieceLength: 4, floatParam: 12, floatParam6: 12, wantedBytes: 12,
+      wantedRemaining: 12, fileInfo: files, filePriorities: priorities))
+    doAssert processUiEvents().selectedTorrentAffected
+    doAssert gTorrents[0].fileInfo == files
+    doAssert (gDirtyMask and dmFiles) != 0
+    if kind == uiProgress:
+      doAssert gTorrents[0].filePriorities == priorities
+    else:
+      doAssert gTorrents[0].filePriorities == @["high", "normal"]
+
 block magnetDiskCheck:
   bridgeResetForTest()
   let id = registerTorrent("magnet", "", true, @[])
@@ -906,6 +946,30 @@ block peerPayloadState:
   sample(5.0)
   doAssert gPeers[0].uploadRate == 0 and 'U' notin gPeers[0].flags
   echo "PASS: idle grants, requests and payload samples remain distinct across redraws and reconnects"
+
+block peerRowChanges:
+  bridgeResetForTest()
+  let id = registerTorrent("peer changes", "", true, @[])
+  let original = PeerSnapshotEntry(address: "192.0.2.1:6881", clientName: "Example",
+    source: "DHT", connectionID: "one", transport: "uTP", flags: "H", flagsTooltip: "Hole punch")
+  gPeerSnapshots[id] = @[original, original]
+  buildPeerInfoFromSnapshot(id)
+  var changes: seq[int]
+  template refresh(expected: untyped) =
+    changes.setLen(0)
+    buildPeerInfoFromSnapshot(id, addr changes)
+    doAssert changes == expected
+  refresh(newSeq[int]())
+  gPeerSnapshots[id][1].traffic = PeerTraffic(up: 512, sending: true)
+  refresh(@[1])
+  doAssert gPeers[1].flags == "HU" and "Sent payload" in gPeers[1].flagsTooltip
+  refresh(newSeq[int]())
+  gPeerSnapshots[id][1] = original
+  refresh(@[1])
+  doAssert gPeers[0] == gPeers[1] and gPeers[1].flagsTooltip == original.flagsTooltip
+  gPeerSnapshots[id][0].connectionID = "two"
+  refresh(@[0])
+  doAssert gPeers[0].connectionID == "two" and gPeers[1].connectionID == "one"
 
 block peerSourcePatch:
   bridgeResetForTest()
@@ -1623,6 +1687,34 @@ block batchPause:
   doAssert events[1].kind == uiTorrentRemoved and events[1].torrentId == 0
 
 echo "PASS: Pause All acknowledges fast clients immediately and orders removal after pause"
+
+block ownedLibraryBuffers:
+  bridgeResetForTest()
+  var priorities = newSeq[string](4_096)
+  for level in priorities.mitems: level = "high"
+  let levels = cast[uint](addr priorities[0])
+  let id = registerTorrent("test", "", true, move priorities, torrentPath = "test.torrent", restoring = true)
+  doAssert id >= 0 and cast[uint](addr gTorrents[0].filePriorities[0]) == levels
+  var retained = queueSessionSave()
+  doAssert retained.revision > 0
+  retained.librarySources.add("test.torrent")
+  let queued = gPendingSessionSave.drainAll()
+  doAssert queued.len == 1 and queued[0].revision == retained.revision
+  doAssert queued[0].librarySources.len == 0 and retained.librarySources.len == 1
+  doAssert unsafeAddr(queued[0].data[0]) == unsafeAddr(retained.data[0])
+  let queue = newTransferCommands()
+  let pending = PendingStart()
+  queue.starts[id] = pending
+  var update = BridgeCommand(kind: cmdSetFilePriority, intParam: id, priorities: gTorrents[0].filePriorities)
+  let original = cast[uint](addr update.priorities[0])
+  doAssert original != levels and enqueueCommand(move update)
+  var commands = gCommandQueue.drainAll()
+  doAssert commands.len == 1 and cast[uint](addr commands[0].priorities[0]) == original
+  queue.scheduleTransfer(move commands[0])
+  doAssert pending.followups.len == 1 and cast[uint](addr pending.followups[0].priorities[0]) == original
+  pending.followups[0].priorities[0] = "skip"
+  doAssert gTorrents[0].filePriorities[0] == "high"
+  echo "PASS: immutable session bytes are shared and priority buffers move without aliasing the live row"
 
 block pendingCommands:
   bridgeResetForTest()

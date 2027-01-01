@@ -61,6 +61,28 @@ struct PeerTable: NSViewRepresentable {
             case .signals: a.flags < b.flags
             }
         }
+
+        // A live sort can put a different connection in the same row. Keep
+        // equal values, but always retarget the inspector on a reconnect.
+        func needsUpdate(from old: PeerInfo, to peer: PeerInfo, in mode: Layout) -> Bool {
+            switch self {
+            case .address: old.address != peer.address || (mode != .wide && old.client != peer.client)
+            case .client: old.client != peer.client
+            case .source:
+                old.source != peer.source || old.transport != peer.transport ||
+                    (peer.source == "Incoming" && old.usesIPv6 != peer.usesIPv6)
+            case .transport: old.transport != peer.transport
+            case .down where mode.combinedRates:
+                old.downloadRate != peer.downloadRate || old.uploadRate != peer.uploadRate ||
+                    (mode == .compact && old.progress != peer.progress)
+            case .down: old.downloadRate != peer.downloadRate
+            case .up: old.uploadRate != peer.uploadRate
+            case .progress: old.progress != peer.progress
+            case .signals:
+                old.id != peer.id || old.flags != peer.flags || old.flagsTooltip != peer.flagsTooltip ||
+                    old.source != peer.source || old.client != peer.client || old.transport != peer.transport
+            }
+        }
     }
 
     final class Table: NSTableView {
@@ -153,6 +175,14 @@ struct PeerTable: NSViewRepresentable {
         private static let left = style()
         private var paragraph = TextCell.left
 
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
         override var backgroundStyle: NSView.BackgroundStyle {
             didSet { if backgroundStyle != oldValue { needsDisplay = true } }
         }
@@ -174,6 +204,10 @@ struct PeerTable: NSViewRepresentable {
         func show(_ values: [String], field: Column, emphasis: Bool = false,
                   muted: Bool = false, hint: String? = nil, accessibility: [String] = [],
                   addressLines: Range<Int> = 0..<0) {
+            // Numeric cells keep their column identity. Their tooltip and
+            // spoken text come from the same rounded values as their lines.
+            if field.numeric && lines.count == values.count && lines.first?.muted == muted &&
+                values.indices.allSatisfy({ values[$0] == lines[$0].text }) { return }
             lineHeight = addressLines.count > 1 ? 15 : 16
             paragraph = field.numeric ? Self.right : field == .address || field == .client ? Self.middle : Self.left
             lines.removeAll(keepingCapacity: true)
@@ -196,8 +230,6 @@ struct PeerTable: NSViewRepresentable {
             if toolTip != tip { toolTip = tip }
             let spoken = field == .address ? tip : accessibility.isEmpty ? values.joined(separator: ", ") :
                 accessibility.prefix(values.count).joined(separator: ", ")
-            setAccessibilityElement(true)
-            setAccessibilityRole(.staticText)
             setAccessibilityValue(spoken)
             needsDisplay = true
         }
@@ -238,6 +270,7 @@ struct PeerTable: NSViewRepresentable {
         private var target: PeerTarget?
         private var mode: Layout = .standard
         private var areas = [NSView.ToolTipTag]()
+        private var tipFrames = [NSRect]()
         private var detailsText = ""
 
         override init(frame: NSRect) {
@@ -273,11 +306,15 @@ struct PeerTable: NSViewRepresentable {
             backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .labelColor
         }
 
-        private func colors() {
+        private func colors(reusing previous: [Mark] = []) {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let selected = backgroundStyle == .emphasized
             let base = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
             for i in marks.indices.prefix(4) {
+                if previous.indices.contains(i), previous[i].name == marks[i].name {
+                    marks[i].image = previous[i].image
+                    continue
+                }
                 guard let image = Self.symbols[marks[i].name] else { continue }
                 let tint: NSColor
                 if selected || i == 2 { tint = primary }
@@ -304,6 +341,7 @@ struct PeerTable: NSViewRepresentable {
                 .filter { !$0.isEmpty }.joined(separator: ", ")
             setAccessibilityLabel(description)
             detailsText = peer.flagsTooltip.isEmpty ? description : peer.flagsTooltip
+            let previous = marks
             marks.removeAll(keepingCapacity: true)
             let f = peer.flags
             func show(_ name: String, _ hint: String) { marks.append(Mark(name: name, hint: hint)) }
@@ -325,7 +363,7 @@ struct PeerTable: NSViewRepresentable {
                 let route = [peer.transport, peer.source].filter { !$0.isEmpty }.joined(separator: " · ")
                 show(route, origin)
             }
-            colors()
+            colors(reusing: previous)
             needsLayout = true
         }
 
@@ -349,10 +387,13 @@ struct PeerTable: NSViewRepresentable {
                 }
             }
             details.frame = NSRect(x: bounds.maxX - 23, y: mid - 11, width: 22, height: 22)
+            // The owner resolves the current hint at hover time, so an
+            // activity symbol swap needn't reinstall unchanged hit regions.
+            let frames = marks.compactMap { $0.name.isEmpty ? nil : $0.frame }
+            guard frames != tipFrames else { return }
+            tipFrames = frames
             areas.forEach { removeToolTip($0) }
-            areas = marks.filter { !$0.name.isEmpty }.map {
-                addToolTip($0.frame, owner: self, userData: nil)
-            }
+            areas = frames.map { addToolTip($0, owner: self, userData: nil) }
         }
 
         func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
@@ -381,6 +422,7 @@ struct PeerTable: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         fileprivate var snapshot: PeerTable
         private(set) var rows: [PeerInfo]
+        private var textOrder = [Int]()
         init(_ value: PeerTable) {
             snapshot = value
             rows = value.peers
@@ -425,24 +467,46 @@ struct PeerTable: NSViewRepresentable {
 
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
-        private func sortRows(in table: Table) {
-            if let descriptor = table.sortDescriptors.first, let key = descriptor.key,
-               let field = Column(rawValue: key) {
-                let mode = table.mode
-                rows.sort { descriptor.ascending ? field.less($0, $1, in: mode) : field.less($1, $0, in: mode) }
+        private func sortRows(in table: Table, previous: [PeerInfo]? = nil) {
+            guard let descriptor = table.sortDescriptors.first, let key = descriptor.key,
+                  let field = Column(rawValue: key) else {
+                textOrder = []
+                return
             }
+            let mode = table.mode, ascending = descriptor.ascending
+            func less(_ lhs: PeerInfo, _ rhs: PeerInfo) -> Bool {
+                ascending ? field.less(lhs, rhs, in: mode) : field.less(rhs, lhs, in: mode)
+            }
+            guard field == .address || field == .client else {
+                textOrder = []
+                rows.sort(by: less)
+                return
+            }
+            // Avoid repeating localized string comparisons on rate ticks.
+            // Preserve stable ties by checking keys in the bridge's input
+            // order, then applying the offsets to the latest peer records.
+            let peers = rows
+            let reusable = previous.map { prior in
+                prior.count == peers.count && textOrder.count == peers.count &&
+                    peers.indices.allSatisfy { i in
+                        field == .address ? prior[i].address == peers[i].address : prior[i].client == peers[i].client
+                    }
+            } ?? false
+            if !reusable { textOrder = peers.indices.sorted { less(peers[$0], peers[$1]) } }
+            rows = textOrder.map { peers[$0] }
         }
 
         func update(_ next: PeerTable, table: Table, resort: Bool = false) {
             let switched = snapshot.torrent != next.torrent
-            let refreshRows = switched || resort || !LibraryIndex.sharesStorage(snapshot.peers, next.peers)
+            let input = snapshot.peers
+            let refreshRows = switched || resort || !LibraryIndex.sharesStorage(input, next.peers)
             // SwiftUI can replace the inspector binding while sharing the same rows.
             snapshot = next
             guard refreshRows else { return }
             let previous = rows
             let selected = !switched && rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
             rows = next.peers
-            sortRows(in: table)
+            sortRows(in: table, previous: switched || resort ? nil : input)
             if previous.count != rows.count { table.noteNumberOfRowsChanged() }
             refresh(table, previous: switched ? [] : previous)
             let index = selected.flatMap { id in rows.firstIndex { $0.id == id } }
@@ -464,15 +528,20 @@ struct PeerTable: NSViewRepresentable {
         }
 
         func refresh(_ table: Table, previous: [PeerInfo]) {
+            let mode = table.mode
+            let fields = table.tableColumns.enumerated().compactMap { i, column -> (Int, Column)? in
+                guard !column.isHidden, let field = Column(rawValue: column.identifier.rawValue) else { return nil }
+                return (i, field)
+            }
             table.enumerateAvailableRowViews { row, index in
                 guard rows.indices.contains(index) else { return }
                 let peer = rows[index]
                 let before = previous.indices.contains(index) ? previous[index] : nil
-                let existing = before?.id == peer.id ? before : nil
-                for (i,column) in table.tableColumns.enumerated() where !column.isHidden {
-                    guard let field = Column(rawValue: column.identifier.rawValue),
-                          let view = row.view(atColumn: i) as? NSView else { continue }
-                    configure(view, peer: peer, old: existing, mode: table.mode, field: field)
+                if before == peer { return }
+                for (i, field) in fields {
+                    if let before, !field.needsUpdate(from: before, to: peer, in: mode) { continue }
+                    guard let view = row.view(atColumn: i) as? NSView else { continue }
+                    configure(view, peer: peer, mode: mode, field: field)
                 }
             }
         }
@@ -483,24 +552,19 @@ struct PeerTable: NSViewRepresentable {
             let cell = table.makeView(withIdentifier: column.identifier, owner: self) ??
                 (field == .signals ? SignalsCell() : TextCell())
             cell.identifier = column.identifier
-            configure(cell, peer: rows[row], old: nil, mode: table.mode, field: field)
+            configure(cell, peer: rows[row], mode: table.mode, field: field)
             return cell
         }
 
-        private func configure(_ view: NSView, peer: PeerInfo, old: PeerInfo?, mode: Layout, field: Column) {
+        private func configure(_ view: NSView, peer: PeerInfo, mode: Layout, field: Column) {
             if let cell = view as? SignalsCell {
-                if old?.flags != peer.flags || old?.flagsTooltip != peer.flagsTooltip ||
-                    old?.source != peer.source || old?.client != peer.client || old?.transport != peer.transport {
-                    cell.set(peer, owner: self, mode: mode)
-                }
+                cell.set(peer, owner: self, mode: mode)
                 return
             }
             guard let cell = view as? TextCell else { return }
-            let source = peer.sourceLabel.isEmpty ? "—" : peer.sourceLabel
-            let client = peer.client.isEmpty ? "Not reported" : peer.client
+            var client: String { peer.client.isEmpty ? "Not reported" : peer.client }
             switch field {
             case .address:
-                guard old?.client != peer.client || old?.source != peer.source || old?.transport != peer.transport else { return }
                 let address = peer.compactAddress
                 let offset = mode == .compact ? 1 : 0
                 let values = mode == .compact ? [client] + address : mode == .wide ? address : address + [client]
@@ -509,32 +573,30 @@ struct PeerTable: NSViewRepresentable {
                           accessibility: mode == .compact ? [client, peer.address] : [peer.address],
                           addressLines: offset..<(offset + address.count))
             case .client:
-                if old?.client != peer.client { cell.show([client], field: field) }
+                cell.show([client], field: field)
             case .source:
-                guard old?.source != peer.source || old?.transport != peer.transport else { return }
+                let source = peer.source.isEmpty ? "—" : peer.sourceLabel
                 let hint = peer.holepunched ? "Direct uTP connection established through a peer introduction." : source
                 cell.show(mode == .wide ? [source] : [source, peer.transport], field: field,
                           emphasis: peer.holepunched, hint: hint)
             case .transport:
-                if old?.transport != peer.transport { cell.show([peer.transport], field: field) }
+                cell.show([peer.transport], field: field)
             case .down where mode.combinedRates:
-                guard old?.downloadRate != peer.downloadRate || old?.uploadRate != peer.uploadRate ||
-                        old?.progress != peer.progress else { return }
                 let down = formatRate(peer.downloadRate), up = formatRate(peer.uploadRate)
-                let done = formatPercent(peer.progress)
                 let rates = ["↓ " + down, "↑ " + up]
-                cell.show(mode == .compact ? rates + [done] : rates, field: field,
-                          accessibility: ["Download " + down, "Upload " + up, done + " complete"])
+                let spoken = ["Download " + down, "Upload " + up]
+                if mode == .compact {
+                    let done = formatPercent(peer.progress)
+                    cell.show(rates + [done], field: field, accessibility: spoken + [done + " complete"])
+                } else {
+                    cell.show(rates, field: field, accessibility: spoken)
+                }
             case .down, .up:
                 let value = field == .down ? peer.downloadRate : peer.uploadRate
-                if (field == .down ? old?.downloadRate : old?.uploadRate) != value {
-                    cell.show([formatRate(value)], field: field, muted: value <= 0)
-                }
+                cell.show([formatRate(value)], field: field, muted: value <= 0)
             case .progress:
-                if old?.progress != peer.progress {
-                    let done = formatPercent(peer.progress)
-                    cell.show([done], field: field, accessibility: [done + " complete"])
-                }
+                let done = formatPercent(peer.progress)
+                cell.show([done], field: field, accessibility: [done + " complete"])
             case .signals: break
             }
         }

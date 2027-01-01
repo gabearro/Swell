@@ -34,7 +34,7 @@ struct TorrentPanelAnchor: NSViewRepresentable {
 }
 
 struct TorrentFilePickerButton: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     let selectedPath: String
     let didChoose: (String) -> Void
     @EnvironmentObject private var panels: TorrentPanels

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private typealias ComposerState = SwiftUI.State
@@ -392,6 +393,35 @@ struct ComposerSwarm: Decodable, Equatable {
 
 @MainActor
 final class ComposerReview: ObservableObject {
+    // Keep only form inputs. Holding a complete GUIState across batches
+    // forces the transfer arrays to copy on every indexed update.
+    private struct Inputs: Equatable {
+        let magnet, path, source, preview, swarm, previewError, error, duplicate: String
+        let folder, defaultFolder, incomplete, completed: String
+        let paused: Bool
+        let existing: Torrent?
+
+        init(_ state: GUIState) {
+            magnet = state.addMagnetLink
+            path = state.addTorrentPath
+            source = state.addPreviewSource
+            preview = state.addPreviewJSON
+            swarm = state.addSwarmJSON
+            previewError = state.addPreviewError
+            error = state.addError
+            duplicate = state.duplicateInfo
+            folder = state.addDownloadDir
+            defaultFolder = state.downloadDir
+            incomplete = state.incompleteDir
+            completed = state.completedDir
+            paused = state.addPaused
+            existing = DuplicateReview.read(state.duplicateInfo).flatMap { item in
+                state.torrents.first { $0.id == item.id }
+            }
+        }
+    }
+
+    private var updates: AnyCancellable?
     @Published private(set) var source = ""
     private(set) var created: ComposerSeed?
     @Published private(set) var pending = false
@@ -409,6 +439,15 @@ final class ComposerReview: ObservableObject {
 
     init(dispatch: @escaping @MainActor (GUIStore, GUIAction) -> Void = { $0.send($1) }) {
         self.dispatch = dispatch
+    }
+
+    convenience init(observing store: GUIStore) {
+        self.init()
+        updates = store.$state.map(Inputs.init).removeDuplicates().dropFirst()
+            .sink { [weak self, weak store] _ in
+                guard store?.libraryWindow.covered == false else { return }
+                self?.objectWillChange.send()
+            }
     }
 
     static func input(_ state: GUIState) -> String {
@@ -870,6 +909,7 @@ private struct DuplicateTransferSheet: View {
     let store: GUIStore
     let review: DuplicateReview
     let item: Torrent?
+    let error: String
     @EnvironmentObject private var panels: TorrentPanels
 
     private func resolve(_ choice: DuplicateReview.Choice, folder: URL? = nil) {
@@ -928,8 +968,8 @@ private struct DuplicateTransferSheet: View {
             } else {
                 Text("This transfer is no longer in the library. Close the review and add it again.")
             }
-            if !store.state.addError.isEmpty {
-                Text(verbatim: store.state.addError).foregroundStyle(.red)
+            if !error.isEmpty {
+                Text(verbatim: error).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 10) {
@@ -950,14 +990,19 @@ private struct DuplicateTransferSheet: View {
 }
 
 struct TorrentComposer: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
     @StateObject private var panels = TorrentPanels()
-    @StateObject private var review = ComposerReview()
+    @StateObject private var review: ComposerReview
     @StateObject private var creator = TorrentCreator()
     @ComposerState private var creating = false
     @ComposerState private var volume = ComposerVolume.unknown
     @ComposerState private var mountGeneration = 0
     @FocusState private var magnetFocused: Bool
+
+    init(store: GUIStore) {
+        self.store = store
+        _review = StateObject(wrappedValue: ComposerReview(observing: store))
+    }
 
     private var path: String { store.state.addTorrentPath }
     private var source: String { ComposerReview.input(store.state) }
@@ -975,6 +1020,8 @@ struct TorrentComposer: View {
     }
 
     var body: some View {
+        // Reconcile responses that arrived while the sheet was hidden.
+        let _ = store.libraryWindow.covered
         let duplicate = DuplicateReview.read(store.state.duplicateInfo)
         let needsInput = source.isEmpty && duplicate == nil
         VStack(alignment: .leading, spacing: 0) {
@@ -1003,7 +1050,7 @@ struct TorrentComposer: View {
 
             if let duplicate {
                 DuplicateTransferSheet(store: store, review: duplicate,
-                    item: store.state.torrents.first { $0.id == duplicate.id })
+                    item: store.state.torrents.first { $0.id == duplicate.id }, error: store.state.addError)
             } else if creating {
                 TorrentCreationForm(creator: creator, close: close, review: openCreatedFile)
             } else {
@@ -1070,7 +1117,7 @@ struct TorrentComposer: View {
                     .truncationMode(.middle)
                     .help(review.files?.name ?? "Add a magnet link or a .torrent file")
                 HStack(spacing: 10) {
-                    TextField("Paste a magnet link", text: $store.state.addMagnetLink)
+                    TextField("Paste a magnet link", text: store.setting(\.addMagnetLink))
                         .accessibilityLabel("Magnet link")
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
@@ -1146,7 +1193,7 @@ struct TorrentComposer: View {
             .padding(.bottom, 20)
 
             TorrentSheetActions {
-                Toggle("Start paused", isOn: $store.state.addPaused)
+                Toggle("Start paused", isOn: store.setting(\.addPaused))
                     .toggleStyle(.checkbox)
                 Spacer()
                 Button("Cancel", role: .cancel, action: close)

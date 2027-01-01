@@ -387,6 +387,8 @@ app Swell {
   action ReadPieceLayout owner nim
   action ConnectionCommand(request: String) owner nim
   action NavigateTransfer(torrentId: Int, tab: Int) owner both
+  action SuspendLibraryDisplay owner nim
+  action ResumeLibraryDisplay owner nim
 
   reducer {
     on ToggleSidebar {
@@ -570,6 +572,8 @@ app Swell {
   escape swiftFile "swift/LibrarySettings.swift"
   escape swiftFile "swift/MP4VideoCompatibility.swift"
   escape swiftFile "swift/TorrentPlayback.swift"
+  escape swiftFile "swift/SystemVideo.swift"
+  escape swiftFile "swift/VerifiedVideoStream.swift"
   escape swiftFile "swift/TorrentSources.swift"
   escape swiftFile "swift/TorrentSearch.swift"
   escape swiftFile "swift/DhtSearch.swift"

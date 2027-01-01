@@ -165,7 +165,10 @@ struct TorrentDropModifier: ViewModifier {
             }
             return !items.isEmpty
         }
-        .background(TorrentLocationAnchor(location: location).frame(width: 0, height: 0))
+        .background(TorrentLocationAnchor(store: store, location: location).frame(width: 0, height: 0))
+        .onChange(of: store.state.pollActive, initial: true) { _, started in
+            if started { store.libraryWindow.suspendIfNeeded(in: store) }
+        }
         .environmentObject(location)
         .environmentObject(opens)
         .sheet(item: $location.choice, onDismiss: location.didDismiss) { choice in

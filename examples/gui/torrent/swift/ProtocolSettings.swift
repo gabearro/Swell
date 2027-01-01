@@ -59,10 +59,6 @@ struct TorrentSettings: View {
         _draft = StateObject(wrappedValue: SettingsDraft(observing: store))
     }
 
-    private func field<Value>(_ key: WritableKeyPath<GUIState, Value>) -> Binding<Value> {
-        Binding(get: { store.state[keyPath: key] }, set: { store.state[keyPath: key] = $0 })
-    }
-
     private func open(_ destination: LibraryWindowDestination) {
         if draft.changed(store.state) { continuation = destination }
         else { TorrentSettingsWindow.finish(store, then: destination) }
@@ -86,8 +82,8 @@ struct TorrentSettings: View {
         case .bandwidth: bandwidth
         case .seeding: SeedingSettings(store: store, draft: draft)
         case .network: network
-        case .nat: PortMappingSettings(store: store)
-        case .bitTorrent: ProtocolSettings(store: store)
+        case .nat: PortMappingSettings(store: store, draft: draft)
+        case .bitTorrent: ProtocolSettings(store: store, draft: draft)
         }
     }
 
@@ -181,18 +177,18 @@ struct TorrentSettings: View {
             Section("Download folders") {
                 HStack(spacing: 12) {
                     Text("Default").frame(width: 84, alignment: .leading)
-                    TextField("Download folder", text: field(\.downloadDir), prompt: Text("~/Downloads"))
+                    TextField("Download folder", text: store.setting(\.downloadDir), prompt: Text("~/Downloads"))
                         .labelsHidden().textFieldStyle(.roundedBorder)
                     DownloadFolderPicker(store: store)
                 }
-                CompletionFolderSettings(store: store)
+                CompletionFolderSettings(store: store, draft: draft)
                 LabeledContent("Space, file checks and safe ejection") {
                     Button("Manage Drives…") { open(.drives) }
                 }
             }
-            DownloadQueueSettings(store: store, automatic: $draft.value.queue)
+            DownloadQueueSettings(limit: store.setting(\.maxConcurrent), automatic: $draft.value.queue)
             Section {
-                Toggle("Pause after downloading the selected files", isOn: field(\.pauseAfterDownload))
+                Toggle("Pause after downloading the selected files", isOn: store.setting(\.pauseAfterDownload))
                     .toggleStyle(.switch)
             } header: {
                 Text("When downloads finish")
@@ -235,14 +231,14 @@ struct TorrentSettings: View {
             }
             if draft.value.profile == "automatic" || draft.editedSpeeds(store.state) {
                 Section {
-                    speed("Download", limit: field(\.maxDownloadRate), unit: field(\.downloadUnitChoice))
-                    speed("Upload", limit: field(\.maxUploadRate), unit: field(\.uploadUnitChoice))
+                    speed("Download", limit: store.setting(\.maxDownloadRate), unit: store.setting(\.downloadUnitChoice))
+                    speed("Upload", limit: store.setting(\.maxUploadRate), unit: store.setting(\.uploadUnitChoice))
                     LabeledContent("Limit percentage") {
                         HStack(spacing: 8) {
                             Button("50%") { store.send(.setBandwidth50) }
                             Button("80%") { store.send(.setBandwidth80) }
                             Button("100%") { store.send(.setBandwidth100) }
-                            number("Speed limit percentage", value: field(\.bandwidthPercent), prompt: "100")
+                            number("Speed limit percentage", value: store.setting(\.bandwidthPercent), prompt: "100")
                             Text("%").foregroundStyle(.secondary)
                         }
                     }
@@ -309,12 +305,12 @@ struct TorrentSettings: View {
         Form {
             Section {
                 LabeledContent("Listen port") {
-                    number("Listen port", value: field(\.listenPort), prompt: "6881")
+                    number("Listen port", value: store.setting(\.listenPort), prompt: "6881")
                 }
                 LabeledContent("Maximum peers per torrent") {
-                    number("Maximum peers per torrent", value: field(\.maxPeers), prompt: "100")
+                    number("Maximum peers per torrent", value: store.setting(\.maxPeers), prompt: "100")
                 }
-                Picker("Peer encryption (MSE)", selection: field(\.encryptionChoice)) {
+                Picker("Peer encryption (MSE)", selection: store.setting(\.encryptionChoice)) {
                     ForEach(TorrentPeerEncryption.allCases, id: \.self) { mode in
                         Text(mode.title).tag(mode)
                     }
@@ -337,7 +333,8 @@ struct TorrentSettings: View {
 
 /// Only Save commits the protocol draft and decides whether to reconnect.
 struct ProtocolSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    @ObservedObject var draft: SettingsDraft
     @Environment(\.settingsQuery) private var query
 
     enum Group: String, CaseIterable {
@@ -441,54 +438,54 @@ struct ProtocolSettings: View {
     private var peers: some View {
         section(.peers, footer: "Private torrents and network routes may restrict some features.") {
             option("Peer exchange (PEX)", bep: 11,
-                   "Share peer addresses with connected peers.", $store.state.pexEnabled)
+                   "Share peer addresses with connected peers.", store.setting(\.pexEnabled))
             option("Local service discovery (LSD)", bep: 14,
                    "Find nearby peers sharing the same public torrent. Proxies and network bindings disable multicast discovery.",
-                   $store.state.lsdEnabled)
+                   store.setting(\.lsdEnabled))
             option("Magnet peer hints", bep: 9,
-                   "Try peer addresses listed in a magnet link’s x.pe fields.", $store.state.magnetPeersEnabled)
+                   "Try peer addresses listed in a magnet link’s x.pe fields.", store.setting(\.magnetPeersEnabled))
             option("uTP", bep: 29,
-                   "Use UDP for peer connections alongside TCP.", $store.state.utpEnabled)
+                   "Use UDP for peer connections alongside TCP.", store.setting(\.utpEnabled))
             option("Hole punching", bep: 55,
                    store.state.utpEnabled ? store.state.holepunchNotice : "Enable uTP to connect through peer introductions.",
-                   $store.state.holepunchEnabled, enabled: store.state.utpEnabled)
+                   store.setting(\.holepunchEnabled), enabled: store.state.utpEnabled)
             option("WebTorrent",
                    store.state.webTorrentAvailable
                     ? "Public v1 and hybrid torrents with WS or WSS trackers can use WebRTC. Peers, trackers and Google’s STUN service can see your public IP. A proxy, network binding, IP blocklist or Force RC4 disables WebTorrent."
                     : "This build does not support WebRTC connections.",
-                   $store.state.webTorrentEnabled, enabled: store.state.webTorrentAvailable)
+                   store.setting(\.webTorrentEnabled), enabled: store.state.webTorrentAvailable)
         }
     }
 
     private var discovery: some View {
         section(.discovery, footer: "For read-only DHT (BEP 43), open Network → Peers. Read-only mode ignores incoming requests.") {
             option("DHT", bep: 5,
-                   "Find peers for public torrents without a tracker.", $store.state.dhtEnabled)
+                   "Find peers for public torrents without a tracker.", store.setting(\.dhtEnabled))
             option("DHT scrape", bep: 33,
-                   "Estimate how many peers and seeds are in a swarm.", $store.state.dhtScrapeEnabled,
+                   "Estimate how many peers and seeds are in a swarm.", store.setting(\.dhtScrapeEnabled),
                    enabled: store.state.dhtEnabled)
             option("DHT data items", bep: 44,
-                   "Support storage and retrieval of small data items on the DHT.", $store.state.dhtItemsEnabled,
+                   "Support storage and retrieval of small data items on the DHT.", store.setting(\.dhtItemsEnabled),
                    enabled: store.state.dhtEnabled)
             option("Reply to sample requests", bep: 51,
                    "Answer requests for a sample of info hashes. Local indexing is a separate choice in Search.",
-                   $store.state.dhtSampleRepliesEnabled, enabled: store.state.dhtEnabled)
+                   store.setting(\.dhtSampleRepliesEnabled), enabled: store.state.dhtEnabled)
         }
     }
 
     private var trackers: some View {
         section(.trackers) {
             option("Tracker scrape", bep: 48,
-                   "Ask trackers for swarm statistics between announces.", $store.state.trackerScrapeEnabled)
+                   "Ask trackers for swarm statistics between announces.", store.setting(\.trackerScrapeEnabled))
             option("External IP hints", bep: 24,
                    "Hover over a tracker row to see the address it reported for your connection. This is for display only.",
-                   $store.state.trackerIpHintsEnabled)
+                   store.setting(\.trackerIpHintsEnabled))
             option("UDP tracker URL data", bep: 41,
                    "Send the tracker’s path and query with UDP announces. Turning this off skips trackers that need those details.",
-                   $store.state.trackerUrlDataEnabled)
+                   store.setting(\.trackerUrlDataEnabled))
             option("Tracker exchange (TEX)", bep: 28,
                    "Exchange tracker addresses with peers on verified public torrents. Unavailable through a proxy.",
-                   $store.state.trackerExchangeDefault)
+                   store.setting(\.trackerExchangeDefault))
         }
     }
 
@@ -496,11 +493,11 @@ struct ProtocolSettings: View {
         let enabled = store.state.webSeedEnabled
         let needsSource = enabled && !store.state.httpSeedsEnabled && !store.state.urlSeedsEnabled
         return section(.mirrors, footer: needsSource ? "Choose HTTP seeds or URL seeds to download from mirrors." : nil) {
-            option("Web seeds", "Download pieces from web mirrors when available.", $store.state.webSeedEnabled)
+            option("Web seeds", "Download pieces from web mirrors when available.", store.setting(\.webSeedEnabled))
             option("HTTP seeds", bep: 17,
-                   "Request pieces from a web server’s torrent script.", $store.state.httpSeedsEnabled, enabled: enabled)
+                   "Request pieces from a web server’s torrent script.", store.setting(\.httpSeedsEnabled), enabled: enabled)
             option("URL seeds", bep: 19,
-                   "Fetch file ranges directly from a web mirror.", $store.state.urlSeedsEnabled, enabled: enabled)
+                   "Fetch file ranges directly from a web mirror.", store.setting(\.urlSeedsEnabled), enabled: enabled)
         }
     }
 
@@ -508,10 +505,10 @@ struct ProtocolSettings: View {
         section(.sharing) {
             option("Initial seeding (super-seeding)", bep: 16,
                    "Offer one piece per peer until another peer has a copy. A lone downloader may stall.",
-                   $store.state.superSeedingDefault)
+                   store.setting(\.superSeedingDefault))
             option("Share mode",
                    "Download one in-demand piece at a time to share it. The torrent may stay incomplete.",
-                   $store.state.shareModeDefault)
+                   store.setting(\.shareModeDefault))
             shareTarget
         }
     }
@@ -530,7 +527,7 @@ struct ProtocolSettings: View {
                 }
             }
             Spacer(minLength: 0)
-            TextField("Share mode target upload ratio", text: $store.state.shareTargetDefault, prompt: Text("3"))
+            TextField("Share mode target upload ratio", text: store.setting(\.shareTargetDefault), prompt: Text("3"))
                 .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
                 .monospacedDigit().frame(width: 84)
                 .accessibilityHint("Enter a whole number from 2 to 10,000.")
@@ -540,12 +537,12 @@ struct ProtocolSettings: View {
     private var requests: some View {
         section(.requests) {
             option("Block racing",
-                   "Ask another peer for a slow block. This can use extra bandwidth.", $store.state.blockRacingEnabled)
+                   "Ask another peer for a slow block. This can use extra bandwidth.", store.setting(\.blockRacingEnabled))
             option("Optimistic verification",
                    store.state.blockRacingEnabled
                     ? "Check pieces in the background when peers agree. Each piece still needs a full hash check and a successful disk write."
                     : "Turn on Block racing to compare blocks from different peers.",
-                   $store.state.optimisticVerificationEnabled, enabled: store.state.blockRacingEnabled)
+                   store.setting(\.optimisticVerificationEnabled), enabled: store.state.blockRacingEnabled)
         }
     }
 }

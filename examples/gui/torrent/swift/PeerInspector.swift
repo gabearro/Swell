@@ -541,7 +541,8 @@ struct PeerInspector: View {
             }
         }
         .frame(width: 628, height: 562)
-        .task {
+        .task(id: store.libraryWindow.covered) {
+            guard !store.libraryWindow.covered else { reader.cancel(); return }
             while !Task.isCancelled {
                 if !confirming && reader.error.isEmpty { refresh() }
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }

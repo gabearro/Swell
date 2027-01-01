@@ -24,7 +24,14 @@ struct RemoteAccess: Sendable {
 enum RemoteHTTP {
     static let maxHeader = 16_384
     static let maxBody = 12_288
-    private static let separator = Data([13, 10, 13, 10])
+    static let separator = Data([13, 10, 13, 10])
+
+    static func loopbackTCP() -> NWParameters {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        parameters.requiredInterfaceType = .loopback
+        return parameters
+    }
 
     struct Reply: Sendable {
         let status: Int
@@ -84,6 +91,31 @@ enum RemoteHTTP {
         case route(RemoteOperation)
     }
 
+    // Both local listeners use the same bounded header grammar. Their
+    // authorities, routes, authentication and lifetimes are independent.
+    static func parseHead(_ bytes: Data, allowHTTP10: Bool = false) -> (parts: [String], fields: [String: String])? {
+        guard bytes.count <= maxHeader, let header = String(data: bytes, encoding: .ascii) else { return nil }
+        let lines = header.components(separatedBy: "\r\n")
+        guard lines.count <= 64, let first = lines.first,
+              !first.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { return nil }
+        let parts = first.components(separatedBy: " ")
+        guard parts.count == 3, parts[2] == "HTTP/1.1" || (allowHTTP10 && parts[2] == "HTTP/1.0"),
+              parts[1].hasPrefix("/"), !parts[1].hasPrefix("//"),
+              parts[1].utf8.count <= 2048, !parts[1].contains("#") else { return nil }
+
+        var fields = [String: String]()
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let name = line[..<colon].lowercased()
+            let raw = line[line.index(after: colon)...]
+            guard !name.isEmpty, fields[name] == nil,
+                  name.utf8.allSatisfy({ 97...122 ~= $0 || 48...57 ~= $0 || $0 == 45 }),
+                  raw.utf8.allSatisfy({ 32...126 ~= $0 || $0 == 9 }) else { return nil }
+            fields[name] = raw.trimmingCharacters(in: .whitespaces)
+        }
+        return (parts, fields)
+    }
+
     static func read(_ bytes: Data, access: RemoteAccess) -> Result {
         let bad = Result.reply(.error(400, "Invalid request."))
         let large = Result.reply(.error(431, "Headers are too large."))
@@ -92,25 +124,7 @@ enum RemoteHTTP {
             return bytes.count < maxHeader ? .more : large
         }
         guard boundary.upperBound <= maxHeader else { return large }
-        guard let header = String(data: bytes[..<boundary.lowerBound], encoding: .ascii) else { return bad }
-        let lines = header.components(separatedBy: "\r\n")
-        guard lines.count <= 64, let first = lines.first,
-              !first.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { return bad }
-        let parts = first.components(separatedBy: " ")
-        guard parts.count == 3, parts[2] == "HTTP/1.1",
-              parts[1].hasPrefix("/"), !parts[1].hasPrefix("//"),
-              parts[1].utf8.count <= 2048, !parts[1].contains("#") else { return bad }
-
-        var fields = [String: String]()
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { return bad }
-            let name = line[..<colon].lowercased()
-            let raw = line[line.index(after: colon)...]
-            guard !name.isEmpty, fields[name] == nil,
-                  name.utf8.allSatisfy({ 97...122 ~= $0 || 48...57 ~= $0 || $0 == 45 }),
-                  raw.utf8.allSatisfy({ 32...126 ~= $0 || $0 == 9 }) else { return bad }
-            fields[name] = raw.trimmingCharacters(in: .whitespaces)
-        }
+        guard let (parts, fields) = parseHead(bytes[..<boundary.lowerBound]) else { return bad }
         let origin = "http://" + access.authority
         guard fields["host"] == access.authority,
               fields["origin"].map({ $0 == origin }) ?? true,
@@ -193,10 +207,7 @@ final class RemoteListener: @unchecked Sendable {
         queue.async { [self] in
             guard listener == nil else { return }
             do {
-                let parameters = NWParameters.tcp
-                parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
-                parameters.requiredInterfaceType = .loopback
-                let service = try NWListener(using: parameters)
+                let service = try NWListener(using: RemoteHTTP.loopbackTCP())
                 listener = service
                 service.newConnectionHandler = { [weak self] connection in
                     guard let self else { connection.cancel(); return }

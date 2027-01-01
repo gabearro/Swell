@@ -97,7 +97,7 @@ request("saveSettings", dialogs &
 # for each newly generated action.
 request("poll startPoll pauseAll resumeAll showAddTorrent hideAddTorrent showSettings hideSettings" &
         " hideRemoveConfirm setBandwidth50 setBandwidth80 setBandwidth100 appShutdown toggleSidebar" &
-        " checkRouter cancelPreview readPreview connectionCommand")
+        " checkRouter cancelPreview readPreview connectionCommand suspendLibraryDisplay resumeLibraryDisplay")
 doAssert tags.len == 0, "Missing input projection for " & $tags
 body.add("  default: break\n  }\n")
 writeFile(path, source[0 ..< first] & body & source[last .. ^1])

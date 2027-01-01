@@ -59,28 +59,42 @@ Choose **Stream** for a rolling window of piece deadlines. The client
 estimates when each peer can deliver the next block and can ask another
 peer for a late block. With multiple streamed files it starts with the
 first unfinished one in file order. **Sequential** simply requests pieces
-in order. Both priorities survive a restart. In the built-in player a seek
-moves the deadline window to the new playback position. Closing the player
-restores the saved priorities. Only verified bytes reach the player.
+in order. Both priorities survive a restart. During playback a seek moves
+the deadline window to the requested position. Ending the preview restores
+the saved priorities.
 
 **Files** lets you filter by path. Select a file and press **Space** for
 Quick Look. Complete files open directly. For supported text and media
 still downloading, Swell can preview a temporary excerpt from the
 verified beginning. Some formats need the whole file.
 
-Choose **Play** in **Files** to watch or listen while downloading or seeding.
-Swell asks macOS which audio and video formats it can open. It buffers
-the header and, for indexed movies, the end of the file. Seeking moves
-the download priority to the new position. Closing the player clears that
-priority. Playback waits for missing pieces and only uses verified data.
+### Video player
+
+Choose **Play** or **Stream** in **Files**. By default Swell opens video
+in the app macOS associates with that file type. To always use the built-in
+player, choose **Settings → Library → Playback → Video player → Swell**.
+Audio previews and Quick Look are independent of this preference.
+
+A finished video normally opens directly from disk. For a video still
+downloading, Swell buffers the header and, for indexed movies, the end of
+the file. It serves verified ranges to the chosen app over a temporary
+connection on this Mac. Keep the stream window open while watching. Close
+it to stop serving the video and restore the saved download priorities.
+
+If the app cannot open the stream or only probes it, Swell tries its
+built-in player. Choose **Play in Swell** to switch manually. Some players
+accept a stream but cannot decode its picture or seek within it.
 
 You can also play a completed file while the transfer is paused. Swell
-rechecks the pieces it reads without resuming the transfer or contacting
-peers. Keep the original torrent or cached metadata and the download drive
-available. Resume the transfer first if the file is incomplete.
+rechecks the whole file before handing it to another app. The built-in
+player checks pieces as it reads them. Neither check resumes the transfer
+or contacts peers. Keep the original torrent or cached metadata and the
+download drive available. Resume the transfer first if the file is incomplete.
 
 Codec support depends on your Mac. For some HEVC MP4 files, Swell can
-adapt the video format tag for the player without changing the saved file.
+adapt the video format tag for QuickTime or the built-in player without
+changing the saved file. QuickTime uses a local stream in this case,
+even for a finished video.
 If macOS cannot decode the video, try opening the finished file in another
 player.
 

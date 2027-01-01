@@ -800,23 +800,31 @@ private struct DriveLoadingIndicator: View {
     }
 }
 
+/// The button and its sheet share one visible snapshot. Drive monitoring
+/// and alerts continue independently when the library goes away.
+struct TorrentDriveDisplay: Equatable {
+    let drives: [TorrentDrive]
+    let report: TorrentDriveReport?
+}
+
 struct TorrentDrivesButton: View {
     let store: GUIStore
-    @ObservedObject private var monitor = TorrentDriveMonitor.shared
+    private let monitor = TorrentDriveMonitor.shared
+    @DriveState private var display = TorrentDriveDisplay(drives: [], report: nil)
     @DriveState private var showing = false
     @DriveState private var managing = false
 
     private var label: String {
-        if let status = monitor.report {
+        if let status = display.report {
             if status.phase == "ready" { return "Ready to eject" }
             if status.phase == "failed" { return "Check drive" }
             if status.active { return "Preparing drive…" }
             if status.running { return "Checking \(status.visited) of \(status.total)" }
         }
-        guard let first = monitor.drives.first else { return "Drives" }
+        guard let first = display.drives.first else { return "Drives" }
         if first.low { return "Low space" }
         guard let capacity = first.capacity else { return first.unavailableLabel }
-        if monitor.drives.count > 1 { return "\(monitor.drives.count) drives" }
+        if display.drives.count > 1 { return "\(display.drives.count) drives" }
         return "\(formatBytes(capacity.free)) free"
     }
 
@@ -825,7 +833,7 @@ struct TorrentDrivesButton: View {
             monitor.refresh(store)
             showing = true
         } label: {
-            let warning = monitor.drives.first.map { $0.low || $0.capacity == nil } ?? false
+            let warning = display.drives.first.map { $0.low || $0.capacity == nil } ?? false
             let icon = Image(systemName: warning ? "exclamationmark.triangle.fill" : "externaldrive")
                 .foregroundStyle(warning ? Color.orange : Color.secondary)
             ViewThatFits(in: .horizontal) {
@@ -845,7 +853,7 @@ struct TorrentDrivesButton: View {
                     Button("Manage…") { showManager() }
                         .accessibilityLabel("Manage download drives and check library")
                 }
-                if let report = monitor.report, !report.status.isEmpty {
+                if let report = display.report, !report.status.isEmpty {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(report.root).fontWeight(.medium).lineLimit(1)
                             .truncationMode(.middle).help(report.root)
@@ -853,20 +861,20 @@ struct TorrentDrivesButton: View {
                     }
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
-                if monitor.drives.isEmpty {
+                if display.drives.isEmpty {
                     DriveLoadingIndicator()
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(monitor.drives) { drive in
-                                if drive.id != monitor.drives.first?.id { Divider() }
+                            ForEach(display.drives) { drive in
+                                if drive.id != display.drives.first?.id { Divider() }
                                 TorrentDriveSummary(drive: drive, compact: true)
                             }
                         }
                     }
                     .frame(maxHeight: 310)
                     .fixedSize(horizontal: false, vertical: true)
-                    if monitor.drives.contains(where: { $0.count > 0 }) {
+                    if display.drives.contains(where: { $0.count > 0 }) {
                         Text("Estimates include paused downloads and exclude space already allocated.")
                             .font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -877,11 +885,19 @@ struct TorrentDrivesButton: View {
             .neutralInitialFocus()
         }
         .sheet(isPresented: $managing) {
-            TorrentDriveManager(store: store, monitor: monitor).neutralInitialFocus()
+            TorrentDriveManager(store: store, monitor: monitor, display: $display).neutralInitialFocus()
         }
         .onReceive(NotificationCenter.default.publisher(for: .torrentManageDrives)) { note in
             if let target = note.object as? GUIStore, target !== store { return }
             showManager()
+        }
+        .onReceive(monitor.$drives.combineLatest(monitor.$report)
+            .filter { [weak store] _ in store?.libraryWindow.covered == false }) { drives, report in
+            let next = TorrentDriveDisplay(drives: drives, report: report)
+            if display != next { display = next }
+        }
+        .onChange(of: store.libraryWindow.covered) { _, covered in
+            if !covered { display = TorrentDriveDisplay(drives: monitor.drives, report: monitor.report) }
         }
         .onAppear { monitor.start(store) }
     }
@@ -898,8 +914,9 @@ struct TorrentDrivesButton: View {
 }
 
 struct TorrentDriveManager: View {
-    @ObservedObject var store: GUIStore
-    @ObservedObject var monitor: TorrentDriveMonitor
+    let store: GUIStore
+    let monitor: TorrentDriveMonitor
+    @Binding var display: TorrentDriveDisplay
     @Environment(\.dismiss) private var dismiss
     @StateObject private var panels = TorrentPanels()
     @StateObject private var location = TorrentLocationFlow()
@@ -920,10 +937,12 @@ struct TorrentDriveManager: View {
         }
     }
 
-    private var report: TorrentDriveReport? { monitor.report }
+    private var report: TorrentDriveReport? { display.report }
     private var busy: Bool { report?.active == true || report?.running == true || location.busy }
 
     var body: some View {
+        let _ = !store.libraryWindow.covered && store.fieldChanges.changed_statusText
+        let _ = !store.libraryWindow.covered && store.fieldChanges.changed_torrents
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "externaldrive")
@@ -939,11 +958,11 @@ struct TorrentDriveManager: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if let report, !report.root.isEmpty { preparation(report) }
-                    if monitor.drives.isEmpty {
+                    if display.drives.isEmpty {
                         DriveLoadingIndicator()
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
-                            ForEach(monitor.drives) { drive in driveCard(drive) }
+                            ForEach(display.drives) { drive in driveCard(drive) }
                             if !store.state.torrents.isEmpty {
                                 Text("Estimates include paused downloads and incoming completed transfers. Moving files may temporarily require a second copy.")
                                     .font(.caption).foregroundStyle(.secondary)

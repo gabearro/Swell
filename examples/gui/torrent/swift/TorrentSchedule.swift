@@ -88,11 +88,11 @@ struct ScheduleDraft: Identifiable {
 }
 
 struct DownloadQueueSettings: View {
-    @ObservedObject var store: GUIStore
+    @Binding var limit: String
     @Binding var automatic: Bool
 
     var body: some View {
-        let count = Int(store.state.maxConcurrent)
+        let count = Int(limit)
         let valid = (0...100_000).contains(count ?? -1)
         Section {
             HStack(spacing: 8) {
@@ -100,7 +100,7 @@ struct DownloadQueueSettings: View {
                 Spacer(minLength: 0)
                 Text(valid ? "0 = unlimited" : "Use 0–100,000")
                     .font(.callout).foregroundStyle(valid ? Color.secondary : .red)
-                TextField("Concurrent downloads", text: $store.state.maxConcurrent, prompt: Text("4"))
+                TextField("Concurrent downloads", text: $limit, prompt: Text("4"))
                     .labelsHidden().textFieldStyle(.roundedBorder)
                     .monospacedDigit().multilineTextAlignment(.trailing).frame(width: 84)
                     .help("Use 0 for unlimited downloads or a whole number up to 100,000.")
@@ -120,11 +120,16 @@ struct DownloadQueueSettings: View {
 }
 
 struct TransferScheduleSettings: View {
-    @ObservedObject var store: GUIStore
+    let store: GUIStore
+    let name: String
     @ScheduleState private var editing = false
 
+    init(store: GUIStore) {
+        self.store = store
+        name = store.state.activeSchedule
+    }
+
     var body: some View {
-        let name = store.state.activeSchedule
         HStack(spacing: 10) {
             Text("Schedule")
             Spacer(minLength: 0)

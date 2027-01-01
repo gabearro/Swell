@@ -645,6 +645,30 @@ proc privateRemovalTest() =
   doAssert commands[0].originalPrivateMagnet
   echo "PASS: Undo retains private magnet restrictions and both identities before the first verified piece map"
 
+proc undoCacheOwnership() =
+  reset()
+  let id = addFixture(magnet = true)
+  beginRemoval(id)
+  var cache: ref RemovedMagnet
+  new(cache)
+  cache.info = repeat('m', 131_072)
+  cache.hints = "hints"
+  let bytes = cast[uint](addr cache.info[0])
+  doAssert injectEvent(gRuntime, UiEvent(kind: uiTorrentRemoved, torrentId: id, undoCache: move cache))
+  discard processUiEvents()
+  doAssert gTorrents.len == 0 and gCommandQueue.count.load() == 0
+  doAssert cast[uint](addr gRuntime.edits.latest.metadata.info[0]) == bytes
+  # Simulate the noncritical mailbox cap without allocating 16,384 commands.
+  gCommandQueue.count.store(MailboxMaxCapacity)
+  undo()
+  gCommandQueue.count.store(0)
+  doAssert gTorrents.len == 0 and cast[uint](addr gRuntime.edits.latest.metadata.info[0]) == bytes
+  undo()
+  let commands = gCommandQueue.drainAll()
+  doAssert commands.len == 1 and commands[0].kind == cmdUndoCache and undoToken() == ""
+  doAssert cast[uint](addr commands[0].undoCache.info[0]) == bytes and commands[0].undoCache.hints == "hints"
+  echo "PASS: Undo retains one magnet cache allocation through a rejected enqueue and successful retry"
+
 proc removalTests() =
   for replaced in [false, true]:
     reset()
@@ -716,7 +740,7 @@ proc removalTests() =
     doAssert history.latest.serial == n
   history.pushEdit(LibraryEdit(kind: editRemove, target: 77))
   doAssert history.latest == nil
-  doAssert not history.finishRemoval(77, newString(MaxUndoBytes + 1), RemovedMagnet())
+  doAssert not history.finishRemoval(77, newString(MaxUndoBytes + 1), nil)
   doAssert history.stack.len == 0
   echo "PASS: stopped removal, restored ID and ordering, stale stop, re-add collision, delete exclusion and bounded stack"
 
@@ -736,5 +760,6 @@ block:
   removalTests()
   removalOrderTests()
   privateRemovalTest()
+  undoCacheOwnership()
   offlineFileTests()
   gEventLoopRunning = false

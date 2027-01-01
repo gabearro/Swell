@@ -594,7 +594,7 @@ struct TransferRemovalReview: Identifiable {
 /// publications should not rebuild the window or any of its presentations.
 struct TorrentDialogs: ViewModifier {
     let store: GUIStore
-    let isDark, adding, removing: Bool
+    let adding, removing: Bool
     let removalID: Int
     @StateObject private var addPresentation = TorrentAddPresentation()
     @EnvironmentObject private var location: TorrentLocationFlow
@@ -606,7 +606,7 @@ struct TorrentDialogs: ViewModifier {
             .onReceive(store.$state.map(\.showAddTorrent).removeDuplicates()) { visible in
                 addPresentation.update(store, visible: visible)
             }
-            .sheet(isPresented: add) { Component_AddTorrentSheet(store: store, isDark: isDark) }
+            .sheet(isPresented: add) { TorrentComposer(store: store) }
             .onChange(of: removing ? removalID : nil, initial: true) { _, target in
                 removal.dismiss()
                 guard let target else { return }

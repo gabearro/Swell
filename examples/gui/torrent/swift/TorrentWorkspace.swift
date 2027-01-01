@@ -185,8 +185,29 @@ enum TransferTab: Int, CaseIterable {
     }
 }
 
-/// A hidden table keeps its last rows and its scroll position, without
-/// subscribing to live changes or keeping other transfers' data alive.
+/// Keep the expensive pane fields together, scoped to the visible tab.
+/// A cached pane never subscribes to the store or retains another tab's data.
+struct PaneDetails: Equatable {
+    var history = "", report = "", map = "", availability = "", requests = "", layout = ""
+
+    init() {}
+    init(tab: Int, history: String, report: String, map: String, availability: String, requests: String, layout: String) {
+        switch TransferTab(rawValue: tab) ?? .overview {
+        case .overview:
+            self.history = history
+            self.report = report
+        case .pieces:
+            self.map = map
+            self.availability = availability
+            self.requests = requests
+            self.layout = layout
+        default: break
+        }
+    }
+}
+
+/// A hidden pane keeps its last rows and scroll position without subscribing
+/// to changes or holding data from other transfers.
 struct PaneRows {
     var id = -1
     var torrent: Torrent?
@@ -194,18 +215,17 @@ struct PaneRows {
     var peers: [PeerInfo] = []
     var trackers: [TrackerInfo] = []
     var exchange = ""
+    var details = PaneDetails()
 
     func hasSameInputs(as previous: Self) -> Bool {
-        id == previous.id && torrent == previous.torrent && exchange == previous.exchange &&
+        id == previous.id && torrent == previous.torrent && exchange == previous.exchange && details == previous.details &&
             LibraryIndex.sharesStorage(files, previous.files) &&
             LibraryIndex.sharesStorage(peers, previous.peers) &&
             LibraryIndex.sharesStorage(trackers, previous.trackers)
     }
 }
 
-/// One lazy host per tab. AppKit can keep native table cells attached
-/// between visits. Overview and Pieces observe live state directly, so
-/// detach those hosts when inactive, including their asynchronous tasks.
+/// One lazy host per tab. Each host gets a snapshot for a single transfer.
 struct TransferPanes: NSViewRepresentable, Equatable {
     let store: GUIStore
     let tab: Int
@@ -216,15 +236,17 @@ struct TransferPanes: NSViewRepresentable, Equatable {
     let peers: [PeerInfo]
     let trackers: [TrackerInfo]
     let exchange: String
+    var details = PaneDetails()
+    var obscured = false
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        guard lhs.store === rhs.store, lhs.tab == rhs.tab, lhs.selectedID == rhs.selectedID,
-              lhs.isDark == rhs.isDark else { return false }
-        // Overview and Pieces observe their own fields. Only push a new
-        // root into a table host when the visible table or its owner changed.
+        guard lhs.store === rhs.store, lhs.obscured == rhs.obscured else { return false }
+        if lhs.obscured { return true }
+        guard lhs.tab == rhs.tab, lhs.selectedID == rhs.selectedID,
+              lhs.isDark == rhs.isDark, lhs.details == rhs.details else { return false }
         switch TransferTab(rawValue: lhs.tab) ?? .overview {
-        case .overview, .pieces: return true
-        case .files:
+        case .overview: break
+        case .files, .pieces:
             guard LibraryIndex.sharesStorage(lhs.files, rhs.files) else { return false }
         case .peers:
             guard LibraryIndex.sharesStorage(lhs.peers, rhs.peers) else { return false }
@@ -242,17 +264,14 @@ struct TransferPanes: NSViewRepresentable, Equatable {
     }
 
     func rows(for tab: TransferTab) -> PaneRows {
-        // These two read the selection directly. Don't look it up again or
-        // let a detached host retain a transfer that has left the library.
-        if tab == .overview || tab == .pieces { return PaneRows() }
-        var rows = PaneRows(id: selectedID, torrent: torrents.first { $0.id == selectedID })
+        var rows = PaneRows(id: selectedID, torrent: torrents.first { $0.id == selectedID }, details: details)
         switch tab {
-        case .files: rows.files = files
+        case .files, .pieces: rows.files = files
         case .peers: rows.peers = peers
         case .trackers:
             rows.trackers = trackers
             rows.exchange = exchange
-        case .overview, .pieces: break
+        case .overview: break
         }
         return rows
     }
@@ -265,11 +284,11 @@ struct TransferPanes: NSViewRepresentable, Equatable {
 
         @ViewBuilder var body: some View {
             switch tab {
-            case .overview: Component_DetailOverview(store: store, isDark: isDark)
+            case .overview: Component_DetailOverview(store: store, isDark: isDark, rows: rows)
             case .files: Component_DetailFiles(store: store, isDark: isDark, rows: rows)
             case .peers: Component_DetailPeers(store: store, isDark: isDark, rows: rows)
             case .trackers: Component_DetailTrackers(store: store, isDark: isDark, rows: rows)
-            case .pieces: Component_DetailPieces(store: store, isDark: isDark)
+            case .pieces: Component_DetailPieces(store: store, isDark: isDark, rows: rows)
             }
         }
     }
@@ -286,13 +305,17 @@ struct TransferPanes: NSViewRepresentable, Equatable {
         private var tableOwner: TableOwner?
 
         func present(_ config: TransferPanes) {
+            // A hidden window may be created or change selection via the
+            // menu extra. On reveal reconcile once against the last *shown*
+            // owner, including transfers that have reused the same numeric ID.
+            guard !config.obscured else { return }
             let tab = TransferTab(rawValue: config.tab) ?? .overview
             let rows = config.rows(for: tab)
-            let owner = tab == .overview || tab == .pieces ? nil :
-                TableOwner(store: ObjectIdentifier(config.store), transfer: rows.torrent.map(LibraryTransferIdentity.init))
+            let owner = TableOwner(store: ObjectIdentifier(config.store),
+                                   transfer: rows.torrent.map(LibraryTransferIdentity.init))
             // Some table children key editors and inspector state by numeric
             // ID. A new transfer with that same ID must get fresh hosts.
-            let replaced = selection == config.selectedID && owner != nil && tableOwner != nil && owner != tableOwner
+            let replaced = selection == config.selectedID && tableOwner != nil && owner != tableOwner
             // Hiding a focused table makes AppKit pick the next key view,
             // often an unrelated toolbar button or search field. Resign
             // before hiding or reusing its host for a different transfer.
@@ -303,14 +326,14 @@ struct TransferPanes: NSViewRepresentable, Equatable {
                 window.makeFirstResponder(nil)
             }
             if selection != config.selectedID || replaced {
-                for key in [TransferTab.files, .peers, .trackers] where replaced || key != tab {
+                for key in TransferTab.allCases where replaced || key != tab {
                     hosts.removeValue(forKey: key)?.removeFromSuperview()
                 }
                 if replaced && active == tab { active = nil }
                 selection = config.selectedID
                 tableOwner = nil
             }
-            if let owner { tableOwner = owner }
+            tableOwner = owner
             let pane = Pane(store: config.store, tab: tab, isDark: config.isDark, rows: rows)
             let view: NSHostingView<Pane>
             if let cached = hosts[tab] {
@@ -328,11 +351,7 @@ struct TransferPanes: NSViewRepresentable, Equatable {
             }
             guard active != tab else { return }
             if let active {
-                if active == .pieces || active == .overview {
-                    hosts[active]?.removeFromSuperview()
-                } else {
-                    hosts[active]?.isHidden = true
-                }
+                hosts[active]?.isHidden = true
             }
             self.active = tab
             if view.frame != bounds { view.frame = bounds }
@@ -653,7 +672,7 @@ struct LiveTransferWorkspace: View {
         } else {
             VSplitView {
                 if controls.presentation != .detail || !visible {
-                    TransferTable(library: context, torrents: torrents, isDark: isDark)
+                    TransferTable(library: context, torrents: torrents, isDark: isDark, obscured: store.libraryWindow.covered)
                         .frame(maxWidth: .infinity, minHeight: 128, idealHeight: 348, maxHeight: .infinity)
                 }
                 if controls.presentation != .list && visible {
@@ -672,7 +691,7 @@ struct LiveTransferWorkspace: View {
         let snapshot = TransferSnapshot(store: store, controls: controls, location: location,
                                         torrents: torrents, selectedID: selectedID)
         let visit = TransferVisit(store: store, controls: controls, primary: snapshot.context.primary)
-        let deadline = controls.index.nextCollectionChange
+        let deadline = store.libraryWindow.covered ? nil : controls.index.nextCollectionChange
         workspace(snapshot.context)
             .task(id: deadline) {
                 guard let change = deadline else { return }
@@ -910,8 +929,13 @@ struct TransferNetworkButton: View {
         .accessibilityLabel("Network status")
         .accessibilityValue("\(snapshot.nodes) DHT nodes, \(snapshot.label)")
         .popover(isPresented: $showing) { details }
-        .onReceive(store.$state.map(Summary.init).removeDuplicates()) { value in
-            if value != snapshot { snapshot = value }
+        .onChange(of: store.libraryWindow.covered) { _, covered in
+            if !covered { snapshot = Summary(store.state) }
+        }
+        .onReceive(store.$state.map { [weak store] state in
+            store?.libraryWindow.covered == false ? Summary(state) : nil
+        }.removeDuplicates()) { value in
+            if let value, value != snapshot { snapshot = value }
         }
     }
 }
@@ -999,7 +1023,6 @@ struct EmptyTransferDetail: View {
 
 struct SidebarTransfers: View {
     let store: GUIStore
-    let torrents: [Torrent]
     let selectedID: Int
     let isDark: Bool
     @EnvironmentObject private var controls: TorrentLibraryControls
@@ -1008,11 +1031,13 @@ struct SidebarTransfers: View {
     var body: some View {
         // Let the table relinquish keyboard focus before the sidebar hides.
         let _ = store.fieldChanges.changed_sidebarVisible
+        let _ = !store.libraryWindow.covered && store.fieldChanges.changed_torrents
+        let torrents = store.state.torrents
         let context = TransferSnapshot(store: store, controls: controls, location: location,
                                        torrents: torrents, selectedID: selectedID).context
         VStack(spacing: 0) {
             SidebarFilters(controls: controls, summary: LibrarySummary(context, total: torrents.count))
-            TransferTable(library: context, torrents: torrents, isDark: isDark, sidebar: true)
+            TransferTable(library: context, torrents: torrents, isDark: isDark, sidebar: true, obscured: store.libraryWindow.covered)
         }
     }
 }

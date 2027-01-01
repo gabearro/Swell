@@ -1038,6 +1038,30 @@ struct TorrentLibraryTests {
     }
 
     @MainActor static func testTransferTable() {
+        // Partial bytes can advance without changing the piece strip. The
+        // same cell must still show changed checks and fall back on bad data.
+        var partial = Torrent(state: "downloading", progress: 0.25, totalSize: 1024, pieceCount: 4,
+                              pctVerified: 0.25, pctPartial: 0.01, pieceStrip: "3100")
+        let sampleCell = TransferTable.ProgressCell()
+        func painted() -> TransferTable.Progress {
+            sampleCell.update(TransferTable.Progress(partial, dark: false))
+            return (sampleCell.subviews.first as! NSHostingView<TransferTable.Progress>).rootView
+        }
+        let first = painted()
+        partial.pctPartial = 0.02
+        precondition(painted() == first)
+        partial.recentChecks = "0"
+        precondition(painted().bar.recentChecks == "0")
+        partial.recentChecks = ""
+        partial.pieceStrip = "3010"
+        precondition(painted() != first)
+        for fallback in ["3?00", ""] {
+            partial.pieceStrip = fallback
+            let before = painted()
+            partial.pctPartial += 0.01
+            precondition(painted() != before)
+        }
+
         var state = GUIState()
         var a = Torrent(id: 12, name: "Linux 12", state: "downloading", progress: 0.3,
                         downloadRate: 1_000, uploadRate: 70, totalSize: 2_000, peerCount: 6, eta: "2s")
@@ -1068,6 +1092,16 @@ struct TorrentLibraryTests {
         }
 
         let initial = browser()
+        var initiallyHidden = initial
+        initiallyHidden.obscured = true
+        let deferred = initiallyHidden.makeCoordinator()
+        let dormant = deferred.create()
+        let lazyTable = dormant.documentView as! TransferTable.Table
+        precondition(lazyTable.numberOfRows == 0)
+        precondition(deferred.tableView(lazyTable, viewFor: lazyTable.tableColumns.first, row: 0) == nil)
+        deferred.update(initial, table: lazyTable)
+        precondition(lazyTable.numberOfRows == 3 && lazyTable.selectedRow == 0)
+        print("PASS: a transfer table created while hidden waits for reveal before populating cells")
         precondition(initial.library.canReorder && initial.library.canRemove && initial.library.canToggle)
         precondition(controls.index.groupCounts[.untagged] == 1 && controls.index.groupCounts[.tag("Linux")] == 2)
         precondition(controls.index.stateCounts["error"] == 1)
@@ -1097,7 +1131,26 @@ struct TorrentLibraryTests {
         scroll.layoutSubtreeIfNeeded()
         window.displayIfNeeded()
         precondition(table.tableColumn(withIdentifier: TransferTable.Column.down.identifier)?.isHidden == true)
-        precondition((cell(.name, 0) as? TransferTable.ValueCell)?.subtitle?.stringValue == "↓ " + formatRate(a.downloadRate) + "   ↑ " + formatRate(a.uploadRate))
+        let line = (cell(.name, 0) as! TransferTable.ValueCell).subtitle!
+        let originalRate = "↓ " + formatRate(a.downloadRate) + "   ↑ " + formatRate(a.uploadRate)
+        precondition(line.stringValue == originalRate)
+        store.state.torrents[0].uploadRate = 3_072
+        var obscured = browser()
+        obscured.obscured = true
+        coordinator.update(obscured, table: table)
+        coordinator.setInlineRates(false, table: table)
+        coordinator.setInlineRates(true, table: table)
+        precondition(line.stringValue == originalRate)
+        coordinator.update(browser(), table: table)
+        precondition(line.stringValue == "↓ " + formatRate(a.downloadRate) + "   ↑ " + formatRate(3_072))
+        store.state.torrents[0].uploadRate = 5_120
+        coordinator.update(browser(), table: table)
+        precondition(line.stringValue.hasSuffix(formatRate(5_120)))
+        store.state.torrents[0].peerCount = 9
+        coordinator.update(browser(), table: table)
+        precondition(cell(.name, 0).toolTip?.contains("9 peers") == true)
+        store.state.torrents[0] = a
+        coordinator.update(browser(), table: table)
         precondition(table.selectedRow == 0)
         window.setContentSize(NSSize(width: 900, height: 300))
         scroll.layoutSubtreeIfNeeded()
@@ -1299,7 +1352,9 @@ struct TorrentLibraryTests {
         let store = GUIStore(initial: state)
         // HSplitView measures its children at a very narrow width when a
         // tab changes. Reserve space for the toolbar, tab bar and status.
-        let host = NSHostingController(rootView: Component_DetailPieces(store: store, isDark: false))
+        var rows = PaneRows(id: sample.id, torrent: sample)
+        rows.details.map = state.pieceMapData
+        let host = NSHostingController(rootView: Component_DetailPieces(store: store, isDark: false, rows: rows))
         for width: CGFloat in [0, 360, 640] {
             let minimum = host.sizeThatFits(in: CGSize(width: width, height: 0))
             precondition(minimum.height <= 380, "Pieces cannot shrink at width \(width): \(minimum)")
@@ -1533,9 +1588,10 @@ struct TorrentLibraryTests {
         store.state.selectedTorrentId = live.id
         store.state.detailTab = TransferTab.peers.rawValue
         store.state.peers = peers
+        let activity = TorrentLocationFlow()
         let browser = Component_TorrentBrowser(store: store, isDark: false)
             .environmentObject(TorrentLibraryControls())
-            .environmentObject(TorrentLocationFlow())
+            .environmentObject(activity)
         let host = NSHostingView(rootView: browser)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -1559,9 +1615,12 @@ struct TorrentLibraryTests {
         guard let sidebar = find(TransferTable.Table.self, in: host),
               let row = sidebar.view(atColumn: 0, row: 1, makeIfNecessary: true) as? TransferTable.SidebarCell,
               let content = find(NSHostingView<TransferTable.SidebarRow>.self, in: row),
+              let rateField = find(TransferTable.StatusField.self, in: content),
               let table = find(PeerTable.Table.self, in: host) else { preconditionFailure("Missing live tables") }
         precondition(table.numberOfRows == 2 && sidebar.selectedRow == 1)
         precondition(row.accessibilityLabel()?.contains(formatRate(live.downloadRate)) == true)
+        precondition(rateField.bounds.width > 40 && rateField.bounds.height >= 13)
+        precondition(rateField.text == content.rootView.status)
 
         // Publish the indexed library row and any peer changes in one state
         // assignment, as the bridge does. A size change sends all peer rows.
@@ -1584,6 +1643,8 @@ struct TorrentLibraryTests {
             precondition(find(TransferTable.Table.self, in: host) === sidebar && sidebar.selectedRow == 1)
             precondition(sidebar.view(atColumn: 0, row: 1, makeIfNecessary: false) === row)
             let label = content.rootView.status
+            precondition(find(TransferTable.StatusField.self, in: content) === rateField)
+            precondition(rateField.text == label)
             precondition(row.accessibilityLabel() == content.rootView.description)
             let seeding = live.state == "seeding"
             let rate = seeding ? live.uploadRate : live.downloadRate
@@ -1619,6 +1680,31 @@ struct TorrentLibraryTests {
         live.uploadRate = 786_432
         peers[0].uploadRate = 720_896
         try tick()
+        // Occlusion suspends drawing only. The store, selection and live
+        // command state continue advancing. Reveal publishes just the latest.
+        store.libraryWindow.setCovered(true, in: store)
+        layout()
+        let lastRate = rateField.text
+        let heading: PeerTable.Column = table.mode.combinedRates ? .down : .up
+        let rateColumn = table.column(withIdentifier: heading.identifier)
+        let oldPeer = table.view(atColumn: rateColumn, row: 0, makeIfNecessary: true) as! PeerTable.TextCell
+        let priorLine = oldPeer.lines.map(\.text)
+        for extra in 1...4 {
+            var next = store.state
+            live.uploadRate += Double(extra * 65536)
+            peers[0].uploadRate += Double(extra * 32768)
+            next.torrents[1] = live
+            next.peers = peers
+            store.state = next
+            layout()
+            precondition(rateField.text == lastRate, "Sidebar drew a covered status")
+            precondition(oldPeer.lines.map(\.text) == priorLine, "Peer pane updated under another window")
+        }
+        store.libraryWindow.setCovered(false, in: store)
+        layout()
+        precondition(rateField.text.contains(formatRate(live.uploadRate)), "Sidebar hasn't caught up")
+        precondition(oldPeer.lines.contains { $0.text.contains(formatRate(peers[0].uploadRate)) }, "Late peer row")
+        print("PASS: obscured rows skip redraws and catch up in the first visible frame")
         peers.removeLast()
         try tick()
         peers.append(PeerInfo(address: "192.0.2.3:6881", transport: "uTP", connectionID: "three"))

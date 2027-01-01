@@ -641,6 +641,22 @@ proc testRowReceipts() =
   doAssert poll(RowRepair.int - 1).header == 1
   # A new store without any receipts requires a new baseline.
   doAssert issue(tagPoll, capabilities = caps).header == (RowRepair or 2'u16)
+  # A missed hidden update repairs the library for background actions but
+  # defers display payloads until the window returns.
+  issue(tagSelectTorrent, [input(fldSelectedTorrentId, 0), input(fldDetailTab, 0)])
+  discard issue(tagSuspendLibraryDisplay)
+  gTorrents[0].recordActivity(UiEvent(metrics: ActivityMetrics(available: true),
+    sampledAt: peerSampleTime()))
+  let hidden = poll(1)
+  doAssert hidden.header == (RowRepair or 3'u16)
+  doAssert hidden.stringValue(fldTorrents, RowValueType)[4] == char(0)
+  for field in [fldFiles, fldPeers, fldTrackers]:
+    doAssert hidden.stringValue(field, RowValueType).len == 0
+  for field in [fldTransferActivity, fldSeedingReport, fldPieceLayout]:
+    doAssert hidden.stringValue(field).len == 0
+  let shown = issue(tagResumeLibraryDisplay, capabilities = caps)
+  doAssert shown.header == 4
+  doAssert shown.stringValue(fldTransferActivity).len > 0
   let legacy = issue(tagSelectTorrent, [input(fldSelectedTorrentId, 1)], 7'u16)
   doAssert legacy.header == 0
   echo "PASS: compact row updates recover missed replies, reject malformed receipts and wrap safely"

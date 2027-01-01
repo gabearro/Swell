@@ -9,6 +9,26 @@ let stateFile = root / "GUI.generated.swift"
 let runtimeFile = root / "GUIRuntime.generated.swift"
 var state = readFile(stateFile)
 var runtime = readFile(runtimeFile)
+# Only the generated library views should stop observing fast-changing
+# fields while hidden. Keep the store, menu, playback, automation and
+# notification subscriptions live. Swift Observation drops the dependencies
+# on the right of && and subscribes to their latest values once on reveal.
+let observations = "  let fieldChanges = FieldChanges()"
+doAssert state.count(observations) == 1, "Unexpected CPS GUI observation owner"
+state = state.replace(observations, observations & "\n  let libraryWindow = SwellLibraryWindow()")
+# Start only the real library scene covered. An app launched at login can
+# start its bridge before the first window becomes visible. Standalone
+# previews and test stores have no AppKit attachment to reveal them.
+let sceneStore = "  @SceneState private var store = GUIStore()"
+doAssert state.count(sceneStore) == 1, "Unexpected Swell scene store"
+state = state.replace(sceneStore, "  @SceneState private var store = GUIStore.libraryScene()")
+for name in ["torrents", "files", "peers", "trackers", "trackerExchangeReport",
+             "transferActivity", "seedingReport", "pieceMapData", "pieceAvailability",
+             "pieceRequests", "pieceLayout", "statusDownRate", "statusUpRate", "statusText"]:
+  let getter = "store.fieldChanges.changed_" & name & "\n"
+  let read = "    let _ = " & getter
+  doAssert state.contains(read), "Missing library observation: " & name
+  state = state.replace(read, "    let _ = !store.libraryWindow.covered && " & getter)
 let schemas = allSchemas(readFile("examples/gui/torrent/app.gui"))
 let capability = "var capabilities = UInt16(7).littleEndian"
 doAssert runtime.count(capability) == 1, "Unexpected CPS GUI capability declaration"

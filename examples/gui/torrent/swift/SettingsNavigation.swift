@@ -8,9 +8,8 @@ struct TorrentSettingsHosting: ViewModifier {
     let store: GUIStore
 
     func body(content: Content) -> some View {
-        content.onReceive(store.$state.map(\.showSettings).removeDuplicates()) { visible in
-            guard visible, !TorrentSettingsWindow.isPresented else { return }
-            // @Published delivers before the new draft is installed.
+        content.onChange(of: store.fieldChanges.changed_showSettings, initial: true) {
+            guard store.state.showSettings, !TorrentSettingsWindow.isPresented else { return }
             DispatchQueue.main.async { TorrentSettingsWindow.presentIfNeeded(store) }
         }
     }
@@ -261,10 +260,16 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
     private var destination: LibraryWindowDestination?
     private var pendingSave: SettingsDraft?
     private weak var draft: SettingsDraft?
+    // The form can subscribe while its host is still being attached.
+    private var covered = true
 
     static func track(_ draft: SettingsDraft, changes: Set<SettingsPane>, for store: GUIStore) {
         guard let current, current.store === store, store.state.showSettings else { return }
-        current.draft = draft
+        if current.draft !== draft {
+            current.draft?.setCovered(true, in: store)
+            current.draft = draft
+            draft.setCovered(current.covered, in: store)
+        }
         if current.navigation.edited != changes { current.navigation.edited = changes }
         current.window.isDocumentEdited = !changes.isEmpty
     }
@@ -279,7 +284,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
                     current.navigation.query = ""
                     current.select(requested)
                 }
-                current.window.makeKeyAndOrderFront(nil)
+                current.show()
                 return
             }
             // Reopening on the same turn as a dismissal starts a fresh draft.
@@ -298,8 +303,12 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
     fileprivate static func presentIfNeeded(_ store: GUIStore) {
         guard SwellStoreLifetime.active(store), store.state.showSettings, current == nil else { return }
         let controller = TorrentSettingsWindow(store: store)
-        current = controller
-        controller.window.makeKeyAndOrderFront(nil)
+        controller.show()
+    }
+
+    private func show() {
+        window.makeKeyAndOrderFront(nil)
+        updateVisibility()
     }
 
     static func focusSearch() -> Bool {
@@ -343,7 +352,7 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
         }
     }
 
-    init(store: GUIStore) {
+    private init(store: GUIStore) {
         self.store = store
         let pane = SettingsPane(rawValue: store.state.settingsTab) ?? .general
         navigation = SettingsNavigation(pane)
@@ -351,6 +360,9 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
         window = SettingsPanel(contentRect: NSRect(origin: .zero, size: size),
                                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         super.init()
+        // AppKit can mount the form synchronously when assigning the host.
+        // Its first draft registration must already have an owner.
+        Self.current = self
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
@@ -428,7 +440,20 @@ final class TorrentSettingsWindow: NSObject, NSWindowDelegate {
         return false
     }
 
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateVisibility()
+    }
+
+    private func updateVisibility() {
+        guard Self.current === self else { return }
+        let hidden = !window.isVisible || window.isMiniaturized || !window.occlusionState.contains(.visible)
+        guard covered != hidden else { return }
+        covered = hidden
+        draft?.setCovered(covered, in: store)
+    }
+
     func windowWillClose(_ notification: Notification) {
+        draft?.setCovered(true, in: store)
         visibility = nil
         shutdown = nil
         guard Self.current === self else { return }

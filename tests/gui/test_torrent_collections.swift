@@ -72,12 +72,20 @@ extension TorrentLibraryTests {
         precondition(peerHost.superview == nil && trackerHost.superview == nil)
         precondition(show(.peers) !== peerHost && show(.files) === replacement)
         for tab in [TransferTab.overview, .pieces] {
-            precondition(pane(tab).rows(for: tab).torrent == nil)
+            precondition(pane(tab).rows(for: tab).torrent == rows[1])
             let previous = show(.files)
-            _ = show(tab)
+            let observer = show(tab)
+            let cachedRate = rows[1].uploadRate
+            _ = show(.files)
+            rows[1].uploadRate += 512
+            precondition(observer.rootView.rows.torrent?.uploadRate == cachedRate)
+            precondition(show(tab) === observer && observer.rootView.rows.torrent == rows[1])
             rows[1].addedDate += "!"
             let fresh = show(.files)
             precondition(fresh !== previous && fresh.rootView.rows.torrent == rows[1])
+            precondition(observer.superview == nil && show(tab) !== observer,
+                         "A replacement torrent must not inherit the previous pane’s state")
+            precondition(show(.files) === fresh)
         }
         print("PASS: unchanged pane hosts survive repeated visits and hidden rows refresh only on return")
     }

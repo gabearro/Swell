@@ -315,6 +315,24 @@ extension TorrentLibraryTests {
         }
         print("PASS: Swell menu bar template preserves two distinct waves at 1x and 2x")
 
+        let rateLabel = SwellMenuRateLabel()
+        let testButton = NSButton()
+        testButton.title = ""
+        rateLabel.update(testButton, down: 2048, up: 1024, visible: false)
+        precondition(testButton.title.isEmpty && testButton.toolTip == nil)
+        rateLabel.update(testButton, down: 2048, up: 1024, visible: true)
+        precondition(testButton.title == " " + formatRate(2048))
+        func unexpectedVisibilityCheck() -> Bool { preconditionFailure("Rechecking unchanged rates") }
+        rateLabel.update(testButton, down: 2048, up: 1024, visible: unexpectedVisibilityCheck())
+        rateLabel.update(testButton, down: 0, up: 3072, visible: false)
+        precondition(testButton.title == " " + formatRate(2048))
+        rateLabel.update(testButton, down: 0, up: 3072, visible: true)
+        let replacement = NSButton()
+        rateLabel.update(replacement, down: 0, up: 3072, visible: true)
+        precondition(testButton.title.isEmpty && testButton.toolTip?.contains(formatRate(3072)) == true)
+        precondition(replacement.toolTip == testButton.toolTip)
+        print("PASS: invisible menu button defers rates until shown, including steady rates and a new button")
+
         let rates = SwellMenuRates()
         for n in 0..<900 {
             rates.record(down: Double(n) * 2, up: Double(n), now: Double(n) * 0.1)
@@ -507,6 +525,8 @@ extension TorrentLibraryTests {
         state.detailTab = TransferTab.files.rawValue
         state.files = [file]
         let store = GUIStore(initial: state)
+        store.libraryWindow.setCovered(true, in: store)
+        precondition(store.libraryWindow.covered)
         let menu = SwellMenuModel(store)
         var refreshes = 0
         let observation = menu.$snapshot.dropFirst().sink { _ in refreshes += 1 }
@@ -531,13 +551,14 @@ extension TorrentLibraryTests {
         precondition(refreshes == 1)
         observation.cancel()
         let reopened = SwellMenuModel(store)
+        precondition(reopened.snapshot.summary.seeding == 1 && store.libraryWindow.covered)
         let reopenedObservation = reopened.$snapshot.dropFirst().sink { _ in refreshes += 1 }
         store.state.torrents = initial
         store.shutdown {}
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
         precondition(refreshes == 1)
         reopenedObservation.cancel()
-        print("PASS: 1,500 non-row updates caused zero menu list refreshes, 100 patches coalesced to one and closure canceled pending work")
+        print("PASS: menu updates independently of a covered library, coalesces 100 row patches and stops on close")
 
         let target = SwellQuickLookFile(row, file)!
         var hint = -1

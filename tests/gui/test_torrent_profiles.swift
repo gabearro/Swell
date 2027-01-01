@@ -104,6 +104,83 @@ extension TorrentLibraryTests {
         precondition(redraws == 4 && scoped.editedPanes(live.state) == [.bandwidth, .nat, .bitTorrent])
         subscription.cancel()
         print("PASS: 3,000 unrelated state publications cause no Settings draft updates")
+        testSettingsVisibility()
+    }
+
+    @MainActor private static func testSettingsVisibility() {
+        var state = GUIState()
+        state.showSettings = true
+        state.settingsTab = SettingsPane.seeding.rawValue
+        state.torrents = [Torrent(id: 1, name: "One", state: "paused"),
+                          Torrent(id: 2, name: "Two", state: "downloading")]
+        state.selectedTorrentId = 2
+        let store = GUIStore(initial: state)
+        store.libraryWindow.setCovered(true, in: store)
+        let draft = SettingsDraft(observing: store)
+        draft.value.seeding.minutes = "12"
+        var redraws = 0
+        let observation = draft.objectWillChange.sink { redraws += 1 }
+        defer { observation.cancel() }
+
+        for i in 1...1_000 {
+            store.state.torrents[1].downloadRate = Double(i)
+            store.state.natDetail = "Check \(i)"
+        }
+        store.state.torrents.swapAt(0, 1)
+        store.state.torrents[1].name = "Unselected"
+        precondition(redraws == 0)
+        store.state.torrents[0].name = "Renamed"
+        store.state.torrents[0].state = "moving"
+        store.state.torrents[0].infoHash = String(repeating: "a", count: 40)
+        store.state.selectedTorrentId = 1
+        store.state.torrents.removeLast()
+        precondition(redraws == 5)
+
+        store.state.settingsTab = SettingsPane.nat.rawValue
+        redraws = 0
+        store.state.torrents[0].name = "Hidden"
+        store.state.activeSchedule = "Work"
+        store.state.webTorrentAvailable.toggle()
+        precondition(redraws == 0)
+        store.state.natInbound6 = "Confirmed"
+        store.state.routerCheck = "Checking…"
+        store.state.routerMappings = "{}"
+        precondition(redraws == 3 && draft.editedPanes(store.state) == [.seeding])
+
+        // Keep bindings alive across bridge updates and a hide/reveal cycle.
+        let queue = store.setting(\.maxConcurrent)
+        let folder = store.setting(\.completedDir)
+        let incoming = store.setting(\.incomingPeersEnabled)
+        let dht = store.setting(\.dhtEnabled)
+        draft.setCovered(true, in: store)
+        redraws = 0
+        store.state.maxConcurrent = "9"
+        store.state.natInbound4 = "Confirmed"
+        store.state.settingsTab = SettingsPane.bandwidth.rawValue
+        for _ in 1...1_000 { store.state.statusUpRate += 1 }
+        precondition(redraws == 0 && queue.wrappedValue == "9")
+        draft.setCovered(false, in: store)
+        draft.setCovered(false, in: store)
+        precondition(redraws == 1 && draft.value.seeding.minutes == "12")
+        draft.setCovered(true, in: store)
+        store.state.statusDownRate += 1
+        draft.setCovered(false, in: store)
+        precondition(redraws == 1)
+        store.state.activeSchedule = "Weekend"
+        precondition(redraws == 2 && store.libraryWindow.covered)
+        queue.wrappedValue = "7"
+        folder.wrappedValue = "/Volumes/Test"
+        incoming.wrappedValue = false
+        dht.wrappedValue = false
+        precondition(redraws == 6 && store.state.maxConcurrent == "7" && store.state.completedDir == "/Volumes/Test")
+        precondition(!store.state.incomingPeersEnabled && !store.state.dhtEnabled && store.state.statusUpRate == 1_000)
+        precondition(draft.editedPanes(store.state) == [.seeding, .downloads, .nat, .bitTorrent])
+        store.state.settingsTab = SettingsPane.bitTorrent.rawValue
+        redraws = 0
+        store.state.webTorrentAvailable.toggle()
+        store.state.settingsError = "Checking download folders…"
+        precondition(redraws == 2 && store.state.checkingFolders)
+        print("PASS: Settings follows its own visibility, live pane data and current bindings across library updates")
     }
 
     @MainActor static func testBandwidthProfiles() {

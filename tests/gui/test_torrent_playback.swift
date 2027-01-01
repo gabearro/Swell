@@ -20,6 +20,46 @@ private final class PreviewFixture: PreviewSink {
 }
 
 extension TorrentLibraryTests {
+    private static func testVideoResource(_ media: VerifiedMedia) {
+        let resource = VideoResource(port: 54321, media: media)
+        let url = resource.url
+        let size = media.size
+        precondition(url.host == "127.0.0.1" && url.port == 54321 && !url.absoluteString.contains("private"))
+        precondition(url != VideoResource(port: 54321, media: media).url)
+        func check(method: String = "GET", path: String? = nil, host: String = "127.0.0.1:54321",
+                   headers: String = "", _ status: Int, _ body: Range<Int>?) -> String {
+            let request = "\(method) \(path ?? url.path) HTTP/1.1\r\nHost: \(host)\(headers)"
+            let response = resource.response(to: Data(request.utf8))
+            let header = String(decoding: response.header, as: UTF8.self)
+            precondition(header.hasPrefix("HTTP/1.1 \(status) ") && response.body == body)
+            precondition(header.contains("Cache-Control: no-store") && header.hasSuffix("\r\n\r\n"))
+            return header
+        }
+        let meta = check(method: "HEAD", 200, nil)
+        precondition(meta.contains("Content-Length: \(size)\r\n") && meta.contains("Accept-Ranges: bytes"))
+        _ = check(200, 0..<size)
+        let beginning = check(headers: "\r\nRange: bytes=0-1", 206, 0..<2)
+        precondition(beginning.contains("Content-Length: 2\r\n") && beginning.contains("Content-Range: bytes 0-1/\(size)"))
+        _ = check(headers: "\r\nRange: bytes=524-", 206, 524..<size)
+        _ = check(headers: "\r\nrange: bytes=-16", 206, size-16..<size)
+        _ = check(headers: "\r\nRange: bytes=1-\(Int.max)", 206, 1..<size)
+        for value in ["bytes=-0", "bytes=-", "bytes=8-5", "bytes=\(size)-", "bytes=+1-3",
+                      "bytes=0-1,4-5", "bytes=9223372036854775808-", "items=0-1"] {
+            let failed = check(headers: "\r\nRange: \(value)", 416, nil)
+            precondition(failed.contains("Content-Range: bytes */\(size)\r\n"))
+        }
+        _ = check(method: "POST", 404, nil)
+        _ = check(path: "/api/v1/transfers", 404, nil)
+        _ = check(path: url.path + "?x", 404, nil)
+        _ = check(host: "example.com", 404, nil)
+        for field in ["Origin: https://example.com", "Referer: http://127.0.0.1:54322/",
+                      "Host: duplicate", "Content-Length: 1", "Transfer-Encoding: chunked",
+                      "Range: bytes=0-\r\nrange: bytes=1-", "Sec-Fetch-Site: cross-site"] {
+            _ = check(headers: "\r\n\(field)", 404, nil)
+        }
+        print("PASS: system video resource supports seeking and only serves one local playback URL")
+    }
+
     @MainActor private static func testMovieHeaders() async throws {
         func box(_ type: String, _ bytes: Data) -> Data {
             var size = UInt32(bytes.count + 8).bigEndian
@@ -73,6 +113,7 @@ extension TorrentLibraryTests {
         var file = TorrentFile(index: 8, path: "a/private clip.MP4", size: 131_075, priority: "normal")
         var row = Torrent(id: 21, state: "downloading", totalSize: file.size, pieceCount: 6)
         let media = VerifiedMedia(id: row.id, file: file)!
+        testVideoResource(media)
         precondition(media.url.scheme == "cps-verified" && !media.url.absoluteString.contains("private"))
         precondition(media.title == "private clip.MP4" && VerifiedMedia.canPlay(row, file))
         var state = GUIState()

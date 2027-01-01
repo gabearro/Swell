@@ -11,5 +11,5 @@ component LiveWorkspace(isDark: Bool) {
 }
 
 component TorrentSidebar(isDark: Bool) {
-  SidebarTransfers(store: store, torrents: torrents, selectedID: selectedTorrentId, isDark: isDark)
+  SidebarTransfers(store: store, selectedID: selectedTorrentId, isDark: isDark)
 }

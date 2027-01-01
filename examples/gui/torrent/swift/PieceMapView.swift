@@ -498,6 +498,17 @@ struct PieceMapView: View, Equatable {
     var layout = ""
     var store: GUIStore?
 
+    // The Pieces host can stay mounted across tab changes. Make visibility
+    // part of the task identity so a request deferred while hidden can retry.
+    var pendingLayoutOwner: Int? {
+        guard layout == "pending", let store, !store.libraryWindow.covered else { return nil }
+        let _ = (store.fieldChanges.changed_detailTab, store.fieldChanges.changed_selectedTorrentId)
+        guard store.state.detailTab == TransferTab.pieces.rawValue,
+              store.state.selectedTorrentId == transferID else { return nil }
+        let _ = store.fieldChanges.changed_pieceLayout
+        return store.state.pieceLayout == "pending" ? transferID : nil
+    }
+
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         // Paths, lengths and padding are immutable for this transfer. Ignore
         // changes to file priorities and progress. Files may arrive later.
@@ -1589,10 +1600,8 @@ struct PieceMapView: View, Equatable {
                     }
                     .lineLimit(1)
                     .monospacedDigit()
-                    .task(id: map.layout == "pending" ? map.transferID : nil) {
-                        guard map.layout == "pending", !Task.isCancelled, let store = map.store,
-                              store.state.detailTab == 4, store.state.selectedTorrentId == map.transferID,
-                              store.state.pieceLayout == "pending" else { return }
+                    .task(id: map.pendingLayoutOwner) {
+                        guard !Task.isCancelled, map.pendingLayoutOwner != nil, let store = map.store else { return }
                         store.send(.readPieceLayout)
                     }
                     Spacer(minLength: 0)

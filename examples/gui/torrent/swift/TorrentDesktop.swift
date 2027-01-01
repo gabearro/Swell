@@ -132,6 +132,25 @@ struct TransferAlerts {
     }
 }
 
+/// Remember what actually reached the status button. A hidden menu bar may
+/// miss several rates and then reappear while the current rate stays flat.
+@MainActor
+final class SwellMenuRateLabel {
+    private weak var rendered: NSButton?
+    private var rates = (0.0, 0.0)
+
+    func update(_ button: NSButton, down: Double, up: Double, visible: @autoclosure () -> Bool) {
+        guard rendered !== button || rates != (down, up), visible() else { return }
+        rendered = button
+        rates = (down, up)
+        let download = formatRate(down)
+        let rate = down > 0 ? " " + download : ""
+        if button.title != rate { button.title = rate }
+        let tooltip = "Swell · ↓ \(download) · ↑ \(formatRate(up))"
+        if button.toolTip != tooltip { button.toolTip = tooltip }
+    }
+}
+
 /// A single owner for all window-independent tasks. Closing and reopening
 /// the main window never attaches a second set of observers or feed jobs.
 @MainActor
@@ -147,9 +166,11 @@ final class TorrentDesktop: NSObject, ObservableObject {
     private var showWindow: (() -> Void)?
     private var subscriptions = Set<AnyCancellable>()
     private var item: NSStatusItem?
+    private var menuVisibility: AnyCancellable?
     private var popover: NSPopover?
     private var menuModel: SwellMenuModel?
     private let menuRates = SwellMenuRates()
+    private let menuRateLabel = SwellMenuRateLabel()
     private var alerts = TransferAlerts()
     private let activity = TransferActivityLease()
     private let defaults: UserDefaults
@@ -210,12 +231,11 @@ final class TorrentDesktop: NSObject, ObservableObject {
             .store(in: &subscriptions)
         store.$state
             .map { ($0.statusDownRate, $0.statusUpRate) }
-            .handleEvents(receiveOutput: { [weak self] rates in
+            .sink { [weak self] rates in
                 guard let self, item != nil else { return }
                 menuRates.record(down: rates.0, up: rates.1)
-            })
-            .removeDuplicates(by: ==)
-            .sink { [weak self] rates in self?.refreshRates(rates.0, rates.1) }
+                refreshRates(rates.0, rates.1)
+            }
             .store(in: &subscriptions)
         NotificationCenter.default.publisher(for: .torrentDriveWarning)
             .sink { [weak self] event in
@@ -243,6 +263,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
         activity.end()
         closePopover()
         menuRates.clear()
+        menuVisibility = nil
         if let item { NSStatusBar.system.removeStatusItem(item) }
         item = nil
     }
@@ -313,16 +334,17 @@ final class TorrentDesktop: NSObject, ObservableObject {
     }
 
     private func refreshRates(_ down: Double, _ up: Double) {
-        guard let button = item?.button else { return }
-        let rate = down > 0 ? " " + formatRate(down) : ""
-        if button.title != rate { button.title = rate }
-        button.toolTip = "Swell · ↓ \(formatRate(down)) · ↑ \(formatRate(up))"
+        guard let item, let button = item.button else { return }
+        menuRateLabel.update(button, down: down, up: up,
+            visible: item.isVisible && !button.isHiddenOrHasHiddenAncestor &&
+                button.window?.occlusionState.contains(.visible) == true)
     }
 
     private func updateMenuBar() {
         guard menuEnabled else {
             closePopover()
             menuRates.clear()
+            menuVisibility = nil
             if let item { NSStatusBar.system.removeStatusItem(item) }
             item = nil
             return
@@ -336,6 +358,12 @@ final class TorrentDesktop: NSObject, ObservableObject {
         status.button?.target = self
         status.button?.action = #selector(togglePopover)
         item = status
+        menuVisibility = NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)
+            .sink { [weak self] event in
+                guard let self, let window = event.object as? NSWindow, window === item?.button?.window,
+                      window.occlusionState.contains(.visible), let store else { return }
+                refreshRates(store.state.statusDownRate, store.state.statusUpRate)
+            }
         if let store {
             menuRates.record(down: store.state.statusDownRate, up: store.state.statusUpRate)
             refreshRates(store.state.statusDownRate, store.state.statusUpRate)
@@ -351,6 +379,7 @@ final class TorrentDesktop: NSObject, ObservableObject {
     @objc private func togglePopover() {
         guard !closing, let button = item?.button, let store, SwellStoreLifetime.active(store) else { return }
         if let popover, popover.isShown { closePopover(); return }
+        if store.libraryWindow.covered && store.state.pollActive { store.send(.poll) }
         let panel = NSPopover()
         panel.behavior = .transient
         panel.delegate = self

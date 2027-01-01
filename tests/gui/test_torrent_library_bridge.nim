@@ -673,6 +673,44 @@ proc historySelection() =
     doAssert empty.stringValue(id) == "[]"
   echo "PASS: navigation restores the transfer and tab in one patch, rejects missing targets"
 
+proc suspendedDisplay() =
+  reset()
+  for i in 0..1: doAssert registerTorrent("test " & $i, "", true, @[]) == i
+  for tab in [0, 2, 1, 4, 3]:
+    issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 0), input(fldDetailTab, tab)])
+    gTorrents[0].availability = "counts"
+    gTorrents[0].requests = "requests"
+    issue(tagSuspendLibraryDisplay)
+    issue(tagSuspendLibraryDisplay)
+    doAssert libraryCovered and gVisibleDetails.load(moAcquire) == 0
+    doAssert gTorrents[0].availability.len == 0 and gTorrents[0].requests.len == 0
+    doAssert gDetailTab == tab and gSelectedTorrentId == 0
+    # Commands outside the main window cannot restart sampling a hidden tab.
+    markDirty(dmDetails or dmActivity or dmSeedingReport)
+    let command = issue(tagHideRemoveConfirm)
+    for field in [fldFiles, fldPeers, fldTrackers, fldTransferActivity, fldSeedingReport]:
+      doAssert command.stringValue(field).len == 0
+    doAssert gVisibleDetails.load(moAcquire) == 0
+    markDirty(dmTorrents or dmDetails or dmActivity or dmSeedingReport or dmPlayback)
+    gRuntime.previewResult = "active playback"
+    let hidden = issue(tagPoll)
+    doAssert hidden.stringValue(fldPreviewResult) == "active playback"
+    doAssert parseJson(hidden.stringValue(fldTorrents)).len == 2
+    for field in [fldFiles, fldPeers, fldTrackers, fldTransferActivity, fldSeedingReport]:
+      doAssert hidden.stringValue(field).len == 0
+    let visible = issue(tagResumeLibraryDisplay)
+    doAssert not libraryCovered and gVisibleDetails.load(moAcquire) == detailMask(tab)
+    doAssert gDetailTab == tab and gSelectedTorrentId == 0
+    let field = [fldTransferActivity, fldFiles, fldPeers, fldTrackers, fldFiles][tab]
+    doAssert visible.stringValue(field).len != 0
+  issue(tagSuspendLibraryDisplay)
+  issue(tagNavigateTransfer, [input(fldSelectedTorrentId, 1), input(fldDetailTab, 2)])
+  doAssert gVisibleDetails.load(moAcquire) == 0
+  let restored = issue(tagResumeLibraryDisplay)
+  doAssert gSelectedTorrentId == 1 and gVisibleDetails.load(moAcquire) == dmPeers
+  doAssert restored.stringValue(fldPeers) == "[]"
+  echo "PASS: hidden windows stop display samples while playback and background state remain live"
+
 proc appendPatches() =
   reset()
   for i in 0..2:
@@ -1078,6 +1116,24 @@ proc testProgressNotifications() =
   while gProgressWakeScheduled: getEventLoop().tick()
   doAssert gNotifyPending.load(moAcquire)
   doAssert gEventQueue.drainAll().len == 1
+  gNotifyPending.store(false, moRelease)
+  gLibraryCovered.store(true, moRelease)
+  gNextProgressWake.store(getMonoTime().ticks + 5_000_000_000, moRelease)
+  for i in 1 ..< HiddenProgressBatch:
+    pushEvent(UiEvent(kind: uiProgress, torrentId: i))
+  doAssert not gNotifyPending.load(moAcquire) and not gProgressWakeScheduled
+  pushEvent(UiEvent(kind: uiProgress, torrentId: HiddenProgressBatch))
+  doAssert gNotifyPending.load(moAcquire)
+  doAssert gEventQueue.drainAll().len == HiddenProgressBatch
+  gNotifyPending.store(false, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  doAssert not gNotifyPending.load(moAcquire)
+  issue(tagPoll)
+  doAssert gEventQueue.count.load(moAcquire) == 0
+  pushEvent(UiEvent(kind: uiTorrentPaused, torrentId: 4))
+  doAssert gNotifyPending.load(moAcquire)
+  discard gEventQueue.drainAll()
+  gLibraryCovered.store(false, moRelease)
   echo "PASS: one trailing progress wake, immediate pause, no redundant wake after a drain"
 
 proc testLibraryProgressNotifications() =
@@ -1087,8 +1143,6 @@ proc testLibraryProgressNotifications() =
   let saved = gNotifyPipeWrite
   gNotifyPipeWrite = fds[1]
   doAssert gClients.len == 0
-  for i in 1 .. 26: gClients[i] = nil
-  gSelectedTorrentIdAtomic.store(7, moRelease)
   defer:
     gClients.clear()
     gNextProgressWake.store(0, moRelease)
@@ -1096,6 +1150,27 @@ proc testLibraryProgressNotifications() =
     gNotifyPipeWrite = saved
     discard posix.close(fds[0])
     discard posix.close(fds[1])
+
+  # A single seeder and a downloader should share the same wake policy
+  # as a large library even when their progress clocks are out of phase.
+  gClients[1] = nil
+  gClients[2] = nil
+  gSelectedTorrentIdAtomic.store(1, moRelease)
+  let first = getMonoTime().ticks
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  doAssert gNotifyPending.load(moAcquire)
+  doAssert gNextProgressWake.load(moAcquire) >= first + 500_000_000
+  issue(tagPoll)
+  gNextProgressWake.store(getMonoTime().ticks + 20_000_000, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 2))
+  doAssert gProgressWakeScheduled and not gNotifyPending.load(moAcquire)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  doAssert gNotifyPending.load(moAcquire) and gEventQueue.count.load(moAcquire) == 2
+  issue(tagPoll)
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert not gNotifyPending.load(moAcquire) and gEventQueue.count.load(moAcquire) == 0
+  for i in 3 .. 26: gClients[i] = nil
+  gSelectedTorrentIdAtomic.store(7, moRelease)
 
   # All 26 clocks share one wake. A menu action neither drains the
   # queue nor turns a background sample into an unthrottled poll.
@@ -1337,6 +1412,7 @@ restoredSeeds()
 drivesAndSources()
 peerReachabilityChecks()
 historySelection()
+suspendedDisplay()
 appendPatches()
 dropBatch()
 batchPressure()

@@ -43,11 +43,11 @@ trees it finds in adjacent `cps-runtime`, `cps-tls`, `cps-http`, `cps-bittorrent
 and `cps-native-gui` directories. For a build matching CI, use a parent
 directory without those checkouts and leave `GUI_CLI` unset.
 
-Swell 1.2.8 pins [CPS BitTorrent 1.2.3](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.3).
+Swell 1.2.10 pins [CPS BitTorrent 1.2.4](https://github.com/gabearro/cps-bittorrent/releases/tag/v1.2.4).
 The engine reads ahead during full file checks and can use spare verification
-workers to hash neighboring pieces. The [file verification benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.3/benchmarks/verification_scan.nim)
+workers to hash neighboring pieces. The [file verification benchmark](https://github.com/gabearro/cps-bittorrent/blob/v1.2.4/benchmarks/verification_scan.nim)
 measures a fresh open and a recheck on a volume you choose. The
-[transfer benchmarks](https://github.com/gabearro/cps-bittorrent/blob/v1.2.3/docs/development.md)
+[transfer benchmarks](https://github.com/gabearro/cps-bittorrent/blob/v1.2.4/docs/development.md)
 cover simultaneous uploads and downloads, seeding and delayed connections.
 
 ## Build and run
@@ -203,7 +203,10 @@ This creates three silent MP4 movies and an AVCHD transport stream, then
 serves them over loopback.
 It checks for decoded video frames before and after a seek during download,
 seeding and pause. It also checks the saved file byte for byte and confirms
-the transfer stays paused. The test needs a Mac with HEVC decoding support.
+the transfer stays paused. A substitute for Launch Services exercises
+file handoff, real HTTP range reads and seeking, cancellation, fallback,
+HEVC compatibility and rejection of changed bytes in a paused file.
+The test needs a Mac with HEVC decoding support.
 
 ## Benchmarks
 
@@ -216,12 +219,16 @@ nim c -d:release -r benchmarks/library_patch.nim
 nim c -d:release -r benchmarks/file_samples.nim
 tests/gui/run_swift_tests.sh --benchmark
 tests/gui/run_swift_tests.sh --seeding-store out/Swell.app
+tests/gui/run_swift_tests.sh --seeding-store out/Swell.app --download-kib 64 --covered
+tests/gui/run_swift_tests.sh --seeding-store out/Swell.app --mixed-receivers 3 --tab overview --seconds 48
 ```
 
 The seeding benchmark opens the generated SwiftUI library in a hidden
 window with a temporary home and 26 private loopback torrents. It staggers
 their start times, waits for file checks and peer connections, then measures
 process CPU as a percentage of one core, store updates and chart changes.
+On supported systems it also reports instructions per second, interrupt
+wakeups and the process memory footprint.
 The receivers check the contents of every block and measure throughput
 independently of the display. Compare builds on the same Mac with the same
 workload. Sample timing can put a partial second in either window.
@@ -229,6 +236,27 @@ workload. Sample timing can put a partial second in either window.
 Use `--receivers 0` for idle connections, `--receivers 3` for light demand
 or `--gap-ms 25` to saturate the 2 MiB/s upload limit. The default run
 lasts 30 seconds after warmup. Set `--seconds 60` for a longer sample.
+
+Use `--download-kib 64` for one paced source and a fresh download. The
+sender checks announced pieces against the saved data. Use `--tab peers`
+or `--tab overview` to choose the detail pane. The benchmark normally
+renders the library offscreen. With `--covered` it suspends library
+rendering and checks that the current state returns on reveal. Background
+history, alerts, media reads and transfer scheduling remain active.
+
+The library scene starts with rendering suspended until its own AppKit
+window becomes visible. Each menu-bar popover and Settings window has a
+separate lifetime. A hidden library still drains transfer events and
+records chart history. On reveal, apply the latest state before restoring
+view observations. The `--covered` case uses the scene's store and window
+attachment and checks that chart patches stop and history returns.
+
+Use `--mixed-receivers N` to seed to N of 22 connected peers at a combined
+7.3 MiB/s while a second transfer starts 10% complete and downloads at
+2 KiB/s. Use at least 40 seconds to see several 16 KiB download blocks.
+Vary N to compare a single busy receiver with several sharing the same
+bandwidth. The fixture uses TCP over loopback. A public swarm also incurs
+discovery, encryption, network latency and transport costs.
 
 The shutdown benchmark times
 the bridge separately, including a loopback tracker that ignores stopped

@@ -3,6 +3,10 @@ import SwiftUI
 
 extension TorrentLibraryTests {
     @MainActor static func testDetailRefresh() {
+        let launch = GUIStore.libraryScene()
+        precondition(launch.libraryWindow.covered && !launch.state.pollActive)
+        launch.libraryWindow.setCovered(false, in: launch)
+        precondition(!launch.libraryWindow.covered && !launch.state.pollActive)
         let store = GUIStore()
         var rows = [Torrent(id: 1, state: "seeding"), Torrent(id: 2, state: "downloading")]
         var files = [TorrentFile(path: "Example.iso")]
@@ -16,6 +20,37 @@ extension TorrentLibraryTests {
             Component_SelectedOverview(store: store, isDark: false, selected: rows[0], history: history, report: report)
         }
         let initial = overview(), table = pane(.peers)
+        var hidden = table
+        hidden.obscured = true
+        var later = pane(.pieces, id: 2)
+        later.obscured = true
+        precondition(hidden == later && hidden != table)
+        let host = TransferPanes.Container(frame: .zero)
+        host.present(hidden)
+        host.present(later)
+        precondition(host.subviews.isEmpty)
+        host.present(table)
+        precondition(host.subviews.count == 1)
+        host.present(later)
+        precondition(host.subviews.count == 1)
+        let pending = PieceMapView(data: "3", pieceCount: 1, isDark: false, transferID: 1,
+                                   layout: "pending", store: store)
+        store.state.selectedTorrentId = 1
+        store.state.pieceLayout = "pending"
+        store.state.detailTab = TransferTab.peers.rawValue
+        precondition(pending.pendingLayoutOwner == nil)
+        store.state.detailTab = TransferTab.pieces.rawValue
+        precondition(pending.pendingLayoutOwner == 1)
+        store.libraryWindow.setCovered(true, in: store)
+        precondition(pending.pendingLayoutOwner == nil)
+        store.libraryWindow.setCovered(false, in: store)
+        precondition(pending.pendingLayoutOwner == 1)
+        store.state.selectedTorrentId = 2
+        precondition(pending.pendingLayoutOwner == nil)
+        store.state.selectedTorrentId = 1
+        store.state.pieceLayout = "[]"
+        precondition(pending.pendingLayoutOwner == nil)
+        print("PASS: hidden detail hosts stay lazy and pending piece layout resumes only for its visible owner")
         rows[1].downloadRate += 1024
         precondition(initial == overview() && table == pane(.peers))
         precondition(initial != overview("new graph sample"))
@@ -36,8 +71,35 @@ extension TorrentLibraryTests {
         print("PASS: details react to their transfer and visible data independently")
     }
 
+    @MainActor private static func testOverviewLocation() {
+        let store = GUIStore()
+        let row = Torrent(id: 1, infoHash: "abc", state: "downloading",
+                          addedDate: "2026-12-01", downloadDir: "/Downloads")
+        let initial = OverviewLocation(store: store, torrent: row)
+        var active = row
+        active.progress = 0.6
+        active.downloadRate = 65536
+        active.downloaded = 1048576
+        precondition(initial == OverviewLocation(store: store, torrent: active))
+        precondition(initial != OverviewLocation(store: GUIStore(), torrent: row))
+        // Changes to the target, available commands or labels must get
+        // through even when the folder path itself stays the same.
+        let changes: [(inout Torrent) -> Void] = [
+            { $0.id += 1 }, { $0.infoHash = "def" }, { $0.addedDate = "2026-12-02" },
+            { $0.downloadDir = "/Moved" }, { $0.seedSource = "file" },
+            { $0.pendingAction = "removing" }, { $0.state = "moving" }
+        ]
+        for change in changes {
+            var updated = row
+            change(&updated)
+            precondition(initial != OverviewLocation(store: store, torrent: updated))
+        }
+        print("PASS: Overview folder controls track identity, location and action changes")
+    }
+
     @MainActor static func testTransferActivity() {
         testDetailRefresh()
+        testOverviewLocation()
         let wire = #"""
         {"id":5,"diagnosis":"Waiting for disk",
          "resumeReason":"Coarse file timestamps require verification.",

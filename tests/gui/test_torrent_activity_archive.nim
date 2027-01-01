@@ -39,6 +39,19 @@ proc main() =
     client.peers[key] = peer
     client.peerKeysCached.add(key)
 
+  # An interim tracker transition must survive without another peer scan
+  # for request statistics or an extra chart sample.
+  client.peers["hidden-0"].pendingRequests = 3
+  let interimMetrics = captureMetrics(client, start + 0.25, true)
+  doAssert interimMetrics == ActivityMetrics(available: true)
+  ts.recordActivity(UiEvent(kind: uiProgress, metrics: interimMetrics, sampledAt: start + 0.25,
+    interimProgress: true, trackerChanges: @[(host: "tracker.example", status: "working")]))
+  doAssert ts.history.samples.len == 1 and ts.history.events.len == 1
+  doAssert ts.history.events[0]["kind"].getStr == "tracker"
+  when declared(requestStats):
+    doAssert captureMetrics(client, start + 0.5, false).requests == 3
+  client.peers["hidden-0"].pendingRequests = 0
+
   proc deliver(i, hits, misses, attempts, successes: int, interim = false) =
     let at = start + i.float
     var metrics = captureMetrics(client, at, interim)
@@ -173,6 +186,26 @@ proc main() =
     doAssert empty["session"].getBiggestInt == previous and empty["serial"].getInt == 2
     doAssert archiveCommand("stop") == ""
   discard archiveCommand("start")
+  # Exercise the actual mailbox consumer. A protocol change moves ownership
+  # of the snapshot into the library row. An unchanged tick does not.
+  gTorrents.add(TorrentState(id: 64, name: "sample", status: tsSeeding, clientActive: true))
+  proc heartbeat(second, attempts, successes: int) =
+    let at = start + second.float
+    doAssert gEventQueue.send(UiEvent(kind: uiProgress, torrentId: 64, sampledAt: at,
+      sampleDue: at, metrics: ActivityMetrics(available: true, archive: captureBreakdown()),
+      protocol: ProtocolSnapshot(holepunchAttempts: attempts, holepunchSuccesses: successes)))
+  heartbeat(20, 100, 30)
+  discard processUiEvents()
+  let first = parseJson(archiveCommand("sample"))
+  doAssert first["attempts"].getInt == 100 and first["successes"].getInt == 30
+  heartbeat(21, 100, 30)
+  heartbeat(22, 102, 31)
+  discard processUiEvents()
+  heartbeat(23, 102, 31)
+  discard processUiEvents()
+  let delta = parseJson(archiveCommand("sample"))
+  doAssert delta["attempts"].getInt == 2 and delta["successes"].getInt == 1
+  echo "PASS: changed, coalesced and unchanged progress count only new hole punches"
   let pending = captureBreakdown()
   issue(tagAppShutdown)
   doAssert not recordingActivity() and captureBreakdown() == nil

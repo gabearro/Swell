@@ -1,9 +1,31 @@
 import AppKit
+import Combine
 import SwiftUI
 
 extension TorrentLibraryTests {
     @MainActor static func testLibraryEdits() throws {
         let store = GUIStore()
+        let composer = ComposerReview(observing: store)
+        var redraws = 0
+        let token = composer.objectWillChange.sink { redraws += 1 }
+        for i in 1...40 {
+            store.state.statusUpRate = Double(i)
+            store.state.transferActivity = "sample \(i)"
+        }
+        precondition(redraws == 0)
+        store.state.addDownloadDir = "/tmp"
+        store.state.addMagnetLink = "magnet:?xt=example"
+        store.state.addPaused.toggle()
+        precondition(redraws == 3)
+        store.libraryWindow.setCovered(true, in: store)
+        store.state.addPreviewSource = "verified source"
+        store.state.addSwarmJSON = "{}"
+        precondition(redraws == 3)
+        store.libraryWindow.setCovered(false, in: store)
+        store.state.addPreviewError = "Try another source."
+        precondition(redraws == 4)
+        token.cancel()
+        store.state = GUIState()
         let row = Torrent(id: 7, name: "Example", infoHash: String(repeating: "a", count: 40),
                           state: "paused", addedDate: "2026-12-01 10:00:00.123456", pieceCount: 128,
                           downloadDir: "/Volumes/Example")

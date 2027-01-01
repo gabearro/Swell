@@ -7,7 +7,7 @@ component TorrentApp {
   .frame(minWidth: 720, maxWidth: .infinity, minHeight: 500, maxHeight: .infinity)
   .background(isDark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(NSColor.windowBackgroundColor))
 
-  .modifier(TorrentDialogs(store: store, isDark: isDark, adding: showAddTorrent, removing: showRemoveConfirm, removalID: removalTargetId))
+  .modifier(TorrentDialogs(store: store, adding: showAddTorrent, removing: showRemoveConfirm, removalID: removalTargetId))
   .modifier(TorrentSettingsHosting(store: store))
   .modifier(TransferUndoHosting(store: store, revision: undoRevision, title: undoTitle))
   .modifier(TorrentDesktopHosting(store: store))
