@@ -130,9 +130,15 @@ extension TorrentLibraryTests {
         install(20)
         manager.beginUndoGrouping()
         manager.registerUndo(withTarget: editor) { $0.setString("") }
+        manager.setActionName("Type")
         for i in 21..<220 { install(i) }
         manager.endUndoGrouping()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        // The group-close observer reconciles on the main queue. A fixed
+        // 30 ms run can finish before that callback on a busy CI runner.
+        let deadline = Date().addingTimeInterval(5)
+        while manager.undoActionName != "Move in Queue" && Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
         precondition(manager.undoActionName == "Move in Queue")
         manager.undo()
         precondition(store.state.libraryValue == "219")
