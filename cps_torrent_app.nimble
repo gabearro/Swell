@@ -1,4 +1,4 @@
-version = "1.2.8"
+version = "1.2.9"
 author = "Gabriel Arrouye"
 description = "Swell is a native macOS app built with CPS BitTorrent and the native GUI DSL."
 license = "MIT"

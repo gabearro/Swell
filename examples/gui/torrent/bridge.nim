@@ -1280,7 +1280,7 @@ var
   gClientMaps: Table[int, PieceMapCache]  # Direct reads share the heartbeat's revision.
   # Owned by the same executor as gClients. All swarms share one redraw
   # deadline. User actions and transitions continue to notify immediately.
-  gNextProgressWake: int64
+  gNextProgressWake: Atomic[int64]  # The main-thread watchdog can read this deadline.
   gProgressWakeScheduled: bool
   gPeerBudget: PeerBudget[TorrentClient]
   gWorkerNetwork: PreparedNetwork
@@ -2139,24 +2139,34 @@ proc enqueueCommand(cmd: sink BridgeCommand, critical = false): bool {.discardab
   notifyEventLoop()
   true
 
-proc notifyProgress() =
-  # Different torrents can report a few milliseconds apart. Keep the
-  # first update immediate and one trailing wakeup for the entire library.
-  const intervalNs = 80_000_000'i64
-  if gProgressWakeScheduled: return
+const
+  SmallLibraryWakeNs = 80_000_000'i64
+  BackgroundWakeNs = 525_000_000'i64
+
+proc notifyProgress(selected = false) =
+  # Each transfer has its own 500 ms progress clock. With several active
+  # transfers, flush the whole batch on the visible row's tick so the
+  # detail view stays current without redrawing once per background row.
+  let large = gClients.len >= 4
+  let foreground = selected and large
+  if gProgressWakeScheduled and not foreground: return
   let now = getMonoTime().ticks
-  if now >= gNextProgressWake:
-    gNextProgressWake = now + intervalNs
+  let deadline = gNextProgressWake.load(moRelaxed)
+  if foreground or now >= deadline:
+    # Allow one 500 ms tick plus a little scheduling error. An idle,
+    # paused or missing selection cannot starve the other rows.
+    let interval = if large: BackgroundWakeNs else: SmallLibraryWakeNs
+    gNextProgressWake.store(now + interval, moRelease)
     notifySwift()
   else:
     gProgressWakeScheduled = true
-    let remainingMs = int((gNextProgressWake - now + 999_999) div 1_000_000)
+    let remainingMs = int((deadline - now + 999_999) div 1_000_000)
     getEventLoop().registerTimer(remainingMs, proc() =
       gProgressWakeScheduled = false
-      # Another immediate event may already have drained this batch.
-      if gEventQueue.count.load(moAcquire) > 0:
-        gNextProgressWake = getMonoTime().ticks + intervalNs
-        notifySwift()
+      # The selected row may have drained the batch and moved the
+      # deadline. Re-check both without arming a timer per transfer.
+      if gEventQueue.head.load(moAcquire) != nil:
+        notifyProgress()
     )
 
 proc pushEvent(evt: sink UiEvent) =
@@ -2165,11 +2175,12 @@ proc pushEvent(evt: sink UiEvent) =
   let transition = evt.kind notin {uiProgress, uiPieceMap, uiPeers, uiPeerConnected, uiPeerDisconnected, uiInfo, uiReactorLag} or
                    evt.fileInfo.len > 0
   let periodic = evt.kind == uiProgress and not transition
+  let selected = periodic and evt.torrentId == gSelectedTorrentIdAtomic.load(moAcquire)
   if not gEventQueue.send(evt, critical = transition):
     discard gDroppedEventCount.fetchAdd(1'u64, moRelaxed)
     return
   gDirty.store(true, moRelease)
-  if periodic: notifyProgress()
+  if periodic: notifyProgress(selected)
   else: notifySwift()
 
 # ============================================================
@@ -4439,7 +4450,7 @@ include ./index_worker
 
 proc commandProcessor(options: NetworkOptions): CpsVoidFuture {.cps.} =
   gClosingNetwork = false
-  gNextProgressWake = 0
+  gNextProgressWake.store(0, moRelease)
   gProgressWakeScheduled = false
   gCancelRelocations.store(false, moRelease)
   gWorkerPauseAfterDownload = options.pauseAfterDownload
@@ -5372,8 +5383,8 @@ proc finishDuplicate(evt: UiEvent, original: int): bool =
 proc requestPausedMetadata(allowUnknownMagnet = true)
 proc requestInactiveMetadata(ts: ptr TorrentState, allowUnknownMagnet: bool)
 
-proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
-  ## Drain event queue and update main-thread state.
+proc processUiEvents(indexedUpdates = false, seedClock = -1.0, drain = true): ProcessResult =
+  ## Run main-thread housekeeping and, when due, drain the event queue.
   ## Returns whether events occurred and whether the selected torrent was affected.
   ## Lock-free — uses atomic-exchange batch drain + atomic dirty flag.
   var handledAny = false
@@ -5387,7 +5398,7 @@ proc processUiEvents(indexedUpdates = false, seedClock = -1.0): ProcessResult =
   var rows: seq[int]
   var reviewedVolumes: seq[int]
   var drainRounds = 0
-  while drainRounds < 3:
+  while drain and drainRounds < 3:
     drainRounds += 1
     var events = gEventQueue.drainAll()
     let wasDirty = gDirty.exchange(false, moAcquireRelease)
@@ -6252,6 +6263,7 @@ proc bridgeResetForTest*() =
   gPeerSnapshots.clear()
   gDirty.store(false, moRelaxed)
   gNotifyPending.store(false, moRelaxed)
+  gNextProgressWake.store(0, moRelaxed)
   gDroppedEventCount.store(0'u64, moRelaxed)
   gDroppedCommandCount.store(0'u64, moRelaxed)
 
@@ -7720,8 +7732,18 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
       # The last patch never reached this store. Repair even a paused
       # graph, which might otherwise never receive a new sample.
       markDirty(dmActivity)
-    let pollTime = getMonoTime().ticks.float / 1e9
-    var pr = processUiEvents(request.indexedUpdates, pollTime)
+    let pollTicks = getMonoTime().ticks
+    let pollTime = pollTicks.float / 1e9
+    # Only Poll consumes the notification. Acknowledge it before the
+    # drain so a producer racing that drain or serialization can signal
+    # fresh work. Unrelated menu dispatches must neither clear a pending
+    # wake nor immediately publish an intentionally deferred batch.
+    let signaled = gNotifyPending.exchange(false, moAcquireRelease)
+    # A watchdog poll still runs housekeeping, but must not split a
+    # deferred batch. If a timer stalls or the pipe is unavailable, the
+    # watchdog can drain the entire queue without waiting for a signal.
+    let drain = signaled or gNotifyPipeWrite < 0 or pollTicks >= gNextProgressWake.load(moAcquire)
+    var pr = processUiEvents(request.indexedUpdates, pollTime, drain)
     if gRuntime.importRevision > 0 and gSavedRevision.load(moAcquire) >= gRuntime.importRevision:
       gRuntime.importRevision = 0
       gRuntime.importResult = ""
@@ -8120,15 +8142,6 @@ proc dispatch*(runtime: var BridgeRuntime, payload: ptr uint8, payloadLen: uint3
   if domain.diagnostics.len > 0:
     diagnosticsText.add " "
     diagnosticsText.add domain.diagnostics.join("; ")
-
-  # Reset notify flag AFTER all processing is complete (patch built).
-  # This prevents events arriving during buildPatchBinary from triggering
-  # redundant pipe writes that get blocked by dispatchInFlight on Swift side,
-  # causing bursty update patterns.
-  gNotifyPending.store(false, moRelease)
-  # Re-arm a notification coalesced during the final drain or serialization.
-  if not gRuntime.shuttingDown and gEventQueue.count.load(moAcquire) > 0:
-    notifySwift()
 
   if outp != nil:
     outp[].statePatch = writeBlob(patchBytes)

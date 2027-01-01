@@ -8,14 +8,14 @@ bash scripts/generate_app.sh "$work" "$work"
 cp "$work"/Swell/App/Generated/*.swift "$work"
 sed -i '' '/^#Preview {$/,/^}$/d; /^@main$/d' "$work/GUI.generated.swift"
 if [[ ${1:-} == --peer-store || ${1:-} == --download-store || ${1:-} == --transport-store ||
-      ${1:-} == --quit-store || ${1:-} == --queue-store || ${1:-} == --playback-store ]]; then
+      ${1:-} == --seeding-store || ${1:-} == --quit-store || ${1:-} == --queue-store || ${1:-} == --playback-store ]]; then
   # Use the bridge from the release under test, with a separate HOME per run.
   mode=$1
   bridge=${2:?Pass the path to the app bundle}
   shift 2
   export GUI_BRIDGE_DYLIB="$(cd "$bridge/Contents/Frameworks" && pwd)/libgui_bridge_latest.dylib"
   test -f "$GUI_BRIDGE_DYLIB"
-  if [[ $mode == --quit-store || $mode == --queue-store || $mode == --playback-store ]]; then
+  if [[ $mode == --seeding-store || $mode == --quit-store || $mode == --queue-store || $mode == --playback-store ]]; then
     test_name=${mode#--}
     test_name=${test_name%-store}
     xcrun swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \

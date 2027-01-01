@@ -214,7 +214,20 @@ benchmarks/shutdown 15 silent
 nim c -d:release -r benchmarks/library_patch.nim
 nim c -d:release -r benchmarks/file_samples.nim
 tests/gui/run_swift_tests.sh --benchmark
+tests/gui/run_swift_tests.sh --seeding-store out/Swell.app
 ```
+
+The seeding benchmark opens the generated SwiftUI library in a hidden
+window with a temporary home and 26 private loopback torrents. It staggers
+their start times, waits for file checks and peer connections, then measures
+process CPU as a percentage of one core, store updates and chart changes.
+The receivers check the contents of every block and measure throughput
+independently of the display. Compare builds on the same Mac with the same
+workload. Sample timing can put a partial second in either window.
+
+Use `--receivers 0` for idle connections, `--receivers 3` for light demand
+or `--gap-ms 25` to saturate the 2 MiB/s upload limit. The default run
+lasts 30 seconds after warmup. Set `--seconds 60` for a longer sample.
 
 The shutdown benchmark times
 the bridge separately, including a loopback tracker that ignores stopped

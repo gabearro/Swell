@@ -1059,12 +1059,12 @@ proc testProgressNotifications() =
     gNotifyPipeWrite = saved
     discard posix.close(fds[0])
     discard posix.close(fds[1])
-  gNextProgressWake = 0
+  gNextProgressWake.store(0, moRelease)
   pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
   doAssert gNotifyPending.load(moAcquire) and not gProgressWakeScheduled
   gNotifyPending.store(false, moRelease)
   discard gEventQueue.drainAll()
-  gNextProgressWake = getMonoTime().ticks + 100_000_000
+  gNextProgressWake.store(getMonoTime().ticks + 100_000_000, moRelease)
   for i in 1 .. 50: pushEvent(UiEvent(kind: uiProgress, torrentId: i))
   doAssert not gNotifyPending.load(moAcquire) and gProgressWakeScheduled
   pushEvent(UiEvent(kind: uiTorrentPaused, torrentId: 4))
@@ -1073,12 +1073,96 @@ proc testProgressNotifications() =
   gNotifyPending.store(false, moRelease)
   while gProgressWakeScheduled: getEventLoop().tick()
   doAssert not gNotifyPending.load(moAcquire)
-  gNextProgressWake = getMonoTime().ticks + 100_000_000
+  gNextProgressWake.store(getMonoTime().ticks + 100_000_000, moRelease)
   pushEvent(UiEvent(kind: uiProgress, torrentId: 2))
   while gProgressWakeScheduled: getEventLoop().tick()
   doAssert gNotifyPending.load(moAcquire)
   doAssert gEventQueue.drainAll().len == 1
   echo "PASS: one trailing progress wake, immediate pause, no redundant wake after a drain"
+
+proc testLibraryProgressNotifications() =
+  reset()
+  var fds: array[2, cint]
+  doAssert posix.pipe(fds) == 0
+  let saved = gNotifyPipeWrite
+  gNotifyPipeWrite = fds[1]
+  doAssert gClients.len == 0
+  for i in 1 .. 26: gClients[i] = nil
+  gSelectedTorrentIdAtomic.store(7, moRelease)
+  defer:
+    gClients.clear()
+    gNextProgressWake.store(0, moRelease)
+    gSelectedTorrentIdAtomic.store(-1, moRelease)
+    gNotifyPipeWrite = saved
+    discard posix.close(fds[0])
+    discard posix.close(fds[1])
+
+  # All 26 clocks share one wake. A menu action neither drains the
+  # queue nor turns a background sample into an unthrottled poll.
+  gNextProgressWake.store(getMonoTime().ticks + 100_000_000, moRelease)
+  for i in 1 .. 26:
+    if i != 7: pushEvent(UiEvent(kind: uiProgress, torrentId: i))
+  doAssert gProgressWakeScheduled and not gNotifyPending.load(moAcquire)
+  # Keep the simulated deadline in the future even on a busy runner.
+  # The first short timer is already scheduled on the test loop.
+  gNextProgressWake.store(getMonoTime().ticks + 60_000_000_000, moRelease)
+  issue(tagHideRemoveConfirm)
+  doAssert not gNotifyPending.load(moAcquire)
+  issue(tagPoll)  # timer-driven watchdog, no pipe signal
+  doAssert gEventQueue.count.load(moAcquire) == 25
+  # The visible row arrives before the timer. Its status and all other
+  # rows can paint immediately, without a second wake for the same data.
+  let start = getMonoTime().ticks
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 7))
+  doAssert gNotifyPending.load(moAcquire)
+  doAssert gNextProgressWake.load(moAcquire) >= start + 500_000_000
+  issue(tagHideRemoveConfirm)
+  doAssert gNotifyPending.load(moAcquire)
+  issue(tagPoll)
+  doAssert not gNotifyPending.load(moAcquire) and gEventQueue.count.load(moAcquire) == 0
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert not gNotifyPending.load(moAcquire)
+  # A newer background sample can arrive after the visible tick drained
+  # the batch, while the old timer is still armed. It must not be stranded.
+  gNextProgressWake.store(getMonoTime().ticks + 20_000_000, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 7))
+  issue(tagPoll)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 2))
+  doAssert gProgressWakeScheduled and not gNotifyPending.load(moAcquire)
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert gNotifyPending.load(moAcquire) and gEventQueue.count.load(moAcquire) == 1
+  issue(tagPoll)
+  # No active selection. A bounded trailing wake still covers every row.
+  gSelectedTorrentIdAtomic.store(-1, moRelease)
+  gNextProgressWake.store(getMonoTime().ticks + 20_000_000, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert gNotifyPending.load(moAcquire)
+  issue(tagPoll)
+  doAssert not gNotifyPending.load(moAcquire)
+  # The watchdog is also the fallback when the deadline has passed but
+  # the worker has not run the timer callback yet.
+  gNextProgressWake.store(getMonoTime().ticks + 20_000_000, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1))
+  gNextProgressWake.store(0, moRelease)
+  issue(tagPoll)
+  doAssert gEventQueue.count.load(moAcquire) == 0
+  while gProgressWakeScheduled: getEventLoop().tick()
+  doAssert not gNotifyPending.load(moAcquire)
+  # First layout goes straight through despite a pending deadline.
+  gNextProgressWake.store(getMonoTime().ticks + 60_000_000_000, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 1, fileInfo: @[(path: "one", length: 1'i64)]))
+  doAssert gNotifyPending.load(moAcquire)
+  issue(tagPoll)
+  doAssert not gNotifyPending.load(moAcquire)
+  # A bridge without a pipe must still work entirely by polling.
+  gNotifyPipeWrite = -1
+  gSelectedTorrentIdAtomic.store(7, moRelease)
+  pushEvent(UiEvent(kind: uiProgress, torrentId: 7))
+  issue(tagPoll)
+  doAssert gEventQueue.count.load(moAcquire) == 0
+  echo "PASS: selected progress flushes independent seed clocks, bounded fallback and poll-only acknowledgement"
 
 proc testBatchHistory() =
   reset()
@@ -1263,6 +1347,7 @@ when declared(MagnetLink): hybridSource()
 sourceReceipts()
 when declared(DownloadReservation): batchLocations()
 testProgressNotifications()
+testLibraryProgressNotifications()
 testBatchHistory()
 testScheduledHistory()
 testActivity()

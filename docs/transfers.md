@@ -177,7 +177,11 @@ file names arrive.
 **Overview** graphs transfer rates, verification, disk reads and writes,
 active requests, peers and write pressure. Open diagnostics for the current
 reason a transfer is waiting, recent checks, tracker changes, port mapping
-and hole punching. The chart keeps up to 120 readings in memory. A late
+and hole punching. With four or more active transfers, Swell groups routine
+background updates around the selected transfer’s readings. Pause, completion
+and other state changes still update immediately.
+
+The chart keeps up to 120 readings in memory. A late
 redraw preserves the readings collected in between. More than 2.5 seconds
 between samples leaves a gap. Choose **Sampling** in the event list to
 check for late network timers, missing samples or delayed updates.
